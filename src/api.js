@@ -339,6 +339,7 @@ async function signedTowerPgFetch(pathOrUrl, {
   rawBody = false,
   signal,
   diagnosticOperation,
+  beforeRequest,
   readAttempt = 0,
   readIdentity = null,
 } = {}) {
@@ -351,8 +352,8 @@ async function signedTowerPgFetch(pathOrUrl, {
   const expectedIdentity = readIdentity ?? identity;
   const assertCurrent = () => {
     signal?.throwIfAborted();
-    if (retryableRead && JSON.stringify([_baseUrl, getActiveSessionNpub(), getActiveWorkspaceKeyNpub()]) !== expectedIdentity) {
-      throw new DOMException('Read identity changed', 'AbortError');
+    if ((retryableRead || beforeRequest) && JSON.stringify([_baseUrl, getActiveSessionNpub(), getActiveWorkspaceKeyNpub()]) !== expectedIdentity) {
+      throw new DOMException(retryableRead ? 'Read identity changed' : 'Message signing identity changed', 'AbortError');
     }
   };
   const retry = async () => {
@@ -379,6 +380,7 @@ async function signedTowerPgFetch(pathOrUrl, {
     if (cleanAppNpub) headers['x-flightdeck-pg-app-npub'] = cleanAppNpub;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     assertCurrent();
+    beforeRequest?.();
     const timeoutSignal = createFetchTimeoutSignal(timeoutMs);
     const combined = signal && timeoutSignal ? combineTowerRequestSignals(signal, timeoutSignal) : signal || timeoutSignal;
 
@@ -2129,14 +2131,14 @@ export async function deleteTowerPgDocComment(workspaceId, docId, commentId, { b
   return json(resp, { requestUrl, method: 'DELETE', prefix: 'Tower PG API' });
 }
 
-export async function createTowerPgChannelMessage(workspaceId, channelId, body, { baseUrl = _baseUrl, appNpub = FLIGHT_DECK_PG_APP_NPUB } = {}) {
+export async function createTowerPgChannelMessage(workspaceId, channelId, body, { baseUrl = _baseUrl, appNpub = FLIGHT_DECK_PG_APP_NPUB, assertCanSend } = {}) {
   const encodedWorkspaceId = encodeURIComponent(String(workspaceId || '').trim());
   const encodedChannelId = encodeURIComponent(String(channelId || '').trim());
   if (!encodedWorkspaceId) throw new Error('Tower PG workspace id is required');
   if (!encodedChannelId) throw new Error('Tower PG channel id is required');
   const requestPath = `/api/v4/flightdeck-pg/workspaces/${encodedWorkspaceId}/channels/${encodedChannelId}/messages`;
   const requestUrl = resolveTowerPgUrl(requestPath, baseUrl);
-  const resp = await signedTowerPgFetch(requestPath, { method: 'POST', body, baseUrl, appNpub });
+  const resp = await signedTowerPgFetch(requestPath, { method: 'POST', body, baseUrl, appNpub, beforeRequest: assertCanSend });
   return json(resp, { requestUrl, method: 'POST', prefix: 'Tower PG API' });
 }
 

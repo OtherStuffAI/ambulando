@@ -1,5 +1,5 @@
 import { readPublicationHold } from './docs/publication-holds.js';
-import { getWorkspaceDb } from './db.js';
+import { getCurrentWorkspaceDbKey, getWorkspaceDb } from './db.js';
 import { requestTowerPgContext } from './api.js';
 import {
   createTowerPgChannelAudioNote,
@@ -623,11 +623,16 @@ export async function deleteTowerPgDocCommentFromLocal(store, comment) {
 }
 
 export async function createTowerPgMessageFromLocal(store, message, options = {}) {
+  message = { ...message };
+  const sourceDbKey = getCurrentWorkspaceDbKey();
+  const commandDb = message.pg_backend && trimText(message.pg_client_request_id) ? getWorkspaceDb() : null;
   const context = resolveTowerPgWorkspaceContext(store);
   if (!context.workspaceId || !message?.channel_id) throw new Error('Tower PG chat is not ready');
   const assertSource = () => {
     const current = resolveTowerPgWorkspaceContext(store);
-    if ((message.pg_workspace_id && message.pg_workspace_id !== context.workspaceId)
+    if (getCurrentWorkspaceDbKey() !== sourceDbKey
+      || (commandDb && getWorkspaceDb() !== commandDb)
+      || (message.pg_workspace_id && message.pg_workspace_id !== context.workspaceId)
       || ['workspaceId', 'baseUrl', 'appNpub', 'sessionNpub', 'generation'].some(key => current[key] !== context[key])) {
       throw new Error('Workspace changed before message could be sent. Retry in its original workspace.');
     }
@@ -638,10 +643,11 @@ export async function createTowerPgMessageFromLocal(store, message, options = {}
   if (trimText(message?.parent_message_id) && !threadId) {
     throw new Error('Tower PG reply thread id is missing');
   }
+  const messageBody = message.body;
   const metadata = message?.pg_metadata && typeof message.pg_metadata === 'object' && !Array.isArray(message.pg_metadata)
-    ? { ...message.pg_metadata }
+    ? JSON.parse(JSON.stringify(message.pg_metadata))
     : {};
-  const attachments = mergeChatStorageAttachments(message?.body, message?.attachments);
+  const attachments = JSON.parse(JSON.stringify(mergeChatStorageAttachments(messageBody, message?.attachments)));
   if (attachments.length > 0) {
     metadata.attachments = attachments;
   }
@@ -649,26 +655,82 @@ export async function createTowerPgMessageFromLocal(store, message, options = {}
   if (clientRecordId) metadata.client_record_id = clientRecordId;
   const clientRequestId = trimText(message?.pg_client_request_id);
   const threadTitle = trimText(message?.pg_thread_title);
-  const messageSignature = await buildAgentInstructionSignature({
-    body: message.body,
-    workspaceId: context.workspaceId,
-    channelId: message.channel_id,
-    threadId,
-  });
-  // Signing may wait for native/user approval. Diagnostics consent can be
-  // revoked while that prompt is open, so recheck immediately before delivery.
+  // Ordinary chat rows are the durable outbox. Freeze JSON (including the
+  // instruction signature) before POST; fresh NIP-98 headers still sign each
+  // delivery. Never rebuild metadata under an existing idempotency key.
+  const identity = {
+    workspaceId: context.workspaceId, channelId: message.channel_id,
+    baseUrl: context.baseUrl, appNpub: context.appNpub, sessionNpub: context.sessionNpub,
+  };
+  const validateCommand = command => {
+    if (command?.version !== 1 || typeof command.json !== 'string'
+      || Object.keys(identity).some(key => command[key] !== identity[key])) {
+      throw new Error('Saved message command does not match this account or destination. Retry in its original workspace.');
+    }
+    const payload = JSON.parse(command.json);
+    if ((payload.client_request_id || '') !== clientRequestId || payload.body !== messageBody
+      || (payload.thread_id || '') !== threadId
+      || (!threadId && payload.create_thread !== true)
+      || (threadId && payload.create_thread)
+      || (clientRecordId && payload.metadata?.client_record_id !== clientRecordId)
+      || !payload.message_signature || typeof payload.message_signature !== 'object') {
+      throw new Error('Saved message command differs from its original message. Recovery is required.');
+    }
+    return payload;
+  };
+  const assertPendingRow = row => {
+    const fields = ['record_id', 'channel_id', 'body', 'sender_npub', 'pg_client_request_id',
+      'pg_workspace_id', 'parent_message_id', 'pg_thread_id', 'thread_id', 'pg_client_record_id'];
+    if (!row || row.pg_backend !== true || row.pg_record_type || row.record_state === 'deleted'
+      || fields.some(key => (row[key] ?? null) !== (message[key] ?? null))) {
+      throw new Error('Pending message changed before delivery. Refresh before retrying.');
+    }
+  };
+  let command = message.pg_create_command;
+  if (commandDb) {
+    if (message.sender_npub !== context.sessionNpub) throw new Error('Pending message belongs to another account.');
+    const row = await commandDb.chat_messages.get(message.record_id);
+    assertSource();
+    assertPendingRow(row);
+    command = row.pg_create_command || command;
+  }
+  if (!command) {
+    const messageSignature = await buildAgentInstructionSignature({
+      body: messageBody, workspaceId: context.workspaceId,
+      channelId: message.channel_id, threadId,
+    });
+    assertSource();
+    command = { version: 1, ...identity, json: JSON.stringify({
+      body: messageBody,
+      message_signature: messageSignature,
+      ...(Object.keys(metadata).length ? { metadata } : {}),
+      ...(clientRequestId ? { client_request_id: clientRequestId } : {}),
+      ...(threadId ? { thread_id: threadId } : {
+        create_thread: true,
+        ...(threadTitle ? { thread_title: threadTitle } : {}),
+      }),
+    }) };
+  }
+  validateCommand(command);
+  if (commandDb) {
+    command = await commandDb.transaction('rw', commandDb.chat_messages, async () => {
+      assertSource();
+      const row = await commandDb.chat_messages.get(message.record_id);
+      assertPendingRow(row);
+      assertSource();
+      // Concurrent preparations of the same command must adopt one winner.
+      const frozen = row.pg_create_command || command;
+      validateCommand(frozen);
+      await commandDb.chat_messages.update(message.record_id, { pg_create_command: frozen });
+      return frozen;
+    });
+  }
+  const payload = validateCommand(command);
+  // Signing/persistence may wait. Recheck consent and account before delivery.
   await options.assertCanSend?.();
   assertSource();
-  const result = await createTowerPgChannelMessage(context.workspaceId, message.channel_id, {
-    body: message.body,
-    message_signature: messageSignature,
-    ...(Object.keys(metadata).length ? { metadata } : {}),
-    ...(clientRequestId ? { client_request_id: clientRequestId } : {}),
-    ...(threadId ? { thread_id: threadId } : {
-      create_thread: true,
-      ...(threadTitle ? { thread_title: threadTitle } : {}),
-    }),
-  }, pgRequestOptions(context));
+  const result = await createTowerPgChannelMessage(context.workspaceId, message.channel_id,
+    payload, { ...pgRequestOptions(context), assertCanSend: assertSource });
   const threadById = new Map();
   const returnedThreadId = trimText(result.thread?.id || result.message?.thread_id);
   if (returnedThreadId) {

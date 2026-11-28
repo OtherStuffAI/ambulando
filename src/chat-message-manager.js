@@ -2749,7 +2749,13 @@ export const chatMessageManagerMixin = {
       ...(pgMode && canonicalMentions.length > 0 ? { pg_metadata: { mentions: canonicalMentions } } : {}),
     };
 
-    if (pgMode && retrySourceMessage?.pg_metadata) localRow.pg_metadata = { ...retrySourceMessage.pg_metadata };
+    if (pgMode && retrySourceMessage) {
+      // A retry with no metadata must remain without metadata, even if another
+      // open thread currently has an inherited agent recipient.
+      delete localRow.pg_metadata;
+      if (retrySourceMessage.pg_metadata) localRow.pg_metadata = JSON.parse(JSON.stringify(retrySourceMessage.pg_metadata));
+      if (retrySourceMessage.pg_create_command) localRow.pg_create_command = JSON.parse(JSON.stringify(retrySourceMessage.pg_create_command));
+    }
     const replacedRecordId = String(options?.replaceRecordId || '').trim();
     await persistMessage(() => replacedRecordId
       ? replaceMessageRecord(replacedRecordId, localRow) : upsertMessage(localRow));
@@ -3043,7 +3049,13 @@ export const chatMessageManagerMixin = {
       } : {}),
       ...(pgParentThreadId ? { pg_thread_id: pgParentThreadId } : {}),
     };
-    if (pgMode && retrySourceMessage?.pg_metadata) localRow.pg_metadata = { ...retrySourceMessage.pg_metadata };
+    if (pgMode && retrySourceMessage) {
+      // A retry with no metadata must remain without metadata, even if another
+      // open thread currently has an inherited agent recipient.
+      delete localRow.pg_metadata;
+      if (retrySourceMessage.pg_metadata) localRow.pg_metadata = JSON.parse(JSON.stringify(retrySourceMessage.pg_metadata));
+      if (retrySourceMessage.pg_create_command) localRow.pg_create_command = JSON.parse(JSON.stringify(retrySourceMessage.pg_create_command));
+    }
     const replacedRecordId = String(options?.replaceRecordId || '').trim();
     await persistReply(() => replacedRecordId
       ? replaceMessageRecord(replacedRecordId, localRow) : upsertMessage(localRow));
@@ -3271,7 +3283,9 @@ export const chatMessageManagerMixin = {
   },
 
   async resendFailedMessage(recordId) {
-    const message = this.getChatMessageById(recordId) || await getMessageById(recordId);
+    if (!getCurrentWorkspaceDbKey()) return false;
+    // Read the outbox first: the rendered row may predate command preparation.
+    const message = await getMessageById(recordId);
     if (!this.canResendMessage(message)) return false;
     const normalizedId = String(recordId).trim();
     this.messageResendPendingIds = [...(this.messageResendPendingIds || []), normalizedId];

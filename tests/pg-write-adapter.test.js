@@ -853,7 +853,7 @@ describe('PG write adapter', () => {
       client_request_id: 'create-thread-attempt-1',
       create_thread: true,
       thread_title: 'Explicit first ten words',
-    }, { baseUrl: 'https://tower.example', appNpub: 'flightdeck_pg' });
+    }, { baseUrl: 'https://tower.example', appNpub: 'flightdeck_pg', assertCanSend: expect.any(Function) });
     expect(message).toMatchObject({ record_id: 'message-1', parent_message_id: null, pg_thread_id: 'thread-1' });
   });
 
@@ -925,7 +925,7 @@ describe('PG write adapter', () => {
       metadata: { client_record_id: 'local-reply-1' },
       client_request_id: 'reply-attempt-1',
       thread_id: 'thread-1',
-    }, { baseUrl: 'https://tower.example', appNpub: 'flightdeck_pg' });
+    }, { baseUrl: 'https://tower.example', appNpub: 'flightdeck_pg', assertCanSend: expect.any(Function) });
   });
 
   it('preserves an internal Agent Direct recipient without creating mention metadata', async () => {
@@ -1284,7 +1284,7 @@ describe('PG write adapter', () => {
       message_signature: { signed_event_id: 'signature-1' },
       metadata: { client_record_id: 'local-reply-1' },
       thread_id: 'thread-1',
-    }, { baseUrl: 'https://tower.example', appNpub: 'flightdeck_pg' });
+    }, { baseUrl: 'https://tower.example', appNpub: 'flightdeck_pg', assertCanSend: expect.any(Function) });
     expect(message).toMatchObject({
       record_id: 'reply-1',
       parent_message_id: 'root-message-1',
@@ -1800,4 +1800,152 @@ it('fences a detached Doc at the final update transport, including a newer hold 
   await updateTowerPgDocFromLocal(store(), { ...document, pg_publication_hold_generation: reviewed.generation });
   expect(api.updateTowerPgDoc).toHaveBeenCalledTimes(1);
   expect(api.updateTowerPgDoc.mock.calls[0][2].metadata).not.toHaveProperty('pg_publication_hold_generation');
+});
+
+describe('durable exact message commands', () => {
+  const row = (reply = true) => ({
+    record_id: 'frozen-local', channel_id: 'channel-1', body: 'Only human text',
+    pg_backend: true, pg_workspace_id: 'workspace-1', pg_client_request_id: 'frozen-local',
+    sender_npub: 'npub1operator-a', sync_status: 'failed',
+    ...(reply ? { parent_message_id: 'root', pg_thread_id: 'original-thread' } : {}),
+    pg_metadata: { ambulando_artefact_context: { schemaVersion: 1, open: [{ recordID: 'record', revision: '7', historical: true }] } },
+    attachments: [{ storage_id: 'stored-file', filename: 'original.txt' }],
+  });
+  beforeEach(async () => {
+    const db = openWorkspaceDb('pg-frozen-command-tests'); await db.open();
+    await db.chat_messages.clear();
+    vi.clearAllMocks();
+  });
+
+  it.each([false, true])('replays exact signed JSON after lost response and database reopen (reply=%s)', async reply => {
+    const { getWorkspaceDb, getMessageById, upsertMessage } = await import('../src/db.js');
+    const api = await import('../src/api.js');
+    const signatures = await import('../src/message-instruction-signatures.js');
+    const original = row(reply);
+    await upsertMessage(original);
+    let firstJson;
+    api.createTowerPgChannelMessage.mockImplementationOnce(async (_w, _c, payload) => {
+      firstJson = JSON.stringify(payload);
+      expect((await getMessageById(original.record_id)).pg_create_command.json).toBe(firstJson);
+      throw new Error('Lost response after commit');
+    });
+    await expect(createTowerPgMessageFromLocal(store(), original)).rejects.toThrow('Lost response');
+    const frozen = (await getMessageById(original.record_id)).pg_create_command;
+    getWorkspaceDb().close();
+    await openWorkspaceDb('pg-frozen-command-tests').open();
+    const reloaded = await getMessageById(original.record_id);
+    // Mutable UI metadata/delivery helpers cannot replace the frozen command.
+    reloaded.pg_metadata.ambulando_artefact_context.open[0].revision = '99';
+    reloaded.attachments = [];
+    reloaded.pg_thread_title = 'Different current title';
+    api.createTowerPgChannelMessage.mockImplementationOnce(async (_w, _c, payload) => {
+      expect(JSON.stringify(payload)).toBe(firstJson);
+      return { message: { id: 'canonical', body: payload.body, channel_id: 'channel-1', thread_id: 'original-thread', row_version: 1 } };
+    });
+    await createTowerPgMessageFromLocal(store(), reloaded);
+    expect(signatures.buildAgentInstructionSignature).toHaveBeenCalledTimes(1);
+    expect((await getMessageById(original.record_id)).pg_create_command).toEqual(frozen);
+  });
+
+  it('captures nested metadata before waiting for instruction approval', async () => {
+    const { upsertMessage } = await import('../src/db.js');
+    const api = await import('../src/api.js');
+    const signatures = await import('../src/message-instruction-signatures.js');
+    const original = row(); await upsertMessage(original);
+    signatures.buildAgentInstructionSignature.mockImplementationOnce(async () => {
+      original.pg_metadata.ambulando_artefact_context.open[0].revision = '99';
+      return { signed_event_id: 'approved' };
+    });
+    api.createTowerPgChannelMessage.mockRejectedValueOnce(new Error('offline'));
+    await expect(createTowerPgMessageFromLocal(store(), original)).rejects.toThrow('offline');
+    expect(api.createTowerPgChannelMessage.mock.calls[0][2].metadata.ambulando_artefact_context.open[0].revision).toBe('7');
+  });
+
+  it('blocks transport if the durable freeze transaction fails', async () => {
+    const { getWorkspaceDb, upsertMessage } = await import('../src/db.js');
+    const api = await import('../src/api.js');
+    const original = row(); await upsertMessage(original);
+    const transaction = vi.spyOn(getWorkspaceDb(), 'transaction').mockRejectedValueOnce(new Error('quota exceeded'));
+    try {
+      await expect(createTowerPgMessageFromLocal(store(), original)).rejects.toThrow('quota exceeded');
+      expect(api.createTowerPgChannelMessage).not.toHaveBeenCalled();
+    } finally { transaction.mockRestore(); }
+  });
+
+  it.each(['account', 'backend', 'app', 'workspace', 'channel', 'body', 'thread', 'version'])('rejects a frozen %s mismatch before signing or transport', async change => {
+    const { getMessageById, upsertMessage } = await import('../src/db.js');
+    const api = await import('../src/api.js');
+    const signatures = await import('../src/message-instruction-signatures.js');
+    const original = row(); await upsertMessage(original);
+    api.createTowerPgChannelMessage.mockRejectedValueOnce(new Error('offline'));
+    await expect(createTowerPgMessageFromLocal(store(), original)).rejects.toThrow('offline');
+    const reloaded = await getMessageById(original.record_id);
+    const s = store();
+    if (change === 'account') s.session.npub = 'npub1other';
+    if (change === 'backend') s.currentWorkspace.directHttpsUrl = 'https://different.example';
+    if (change === 'app') s.currentWorkspace.appNpub = 'different-app';
+    if (change === 'workspace') s.currentWorkspace.workspaceId = 'different-workspace';
+    if (change === 'channel') reloaded.channel_id = 'channel-2';
+    if (change === 'body') reloaded.body = 'Mutated';
+    if (change === 'thread') reloaded.pg_thread_id = 'another-thread';
+    if (change === 'version') {
+      reloaded.pg_create_command.version = 2;
+      await upsertMessage(reloaded);
+    }
+    vi.clearAllMocks();
+    await expect(createTowerPgMessageFromLocal(s, reloaded)).rejects.toThrow();
+    expect(signatures.buildAgentInstructionSignature).not.toHaveBeenCalled();
+    expect(api.createTowerPgChannelMessage).not.toHaveBeenCalled();
+  });
+
+  it('adopts one durable winner when the same command is prepared concurrently', async () => {
+    const { getMessageById, upsertMessage } = await import('../src/db.js');
+    const api = await import('../src/api.js');
+    const original = row(); await upsertMessage(original);
+    api.createTowerPgChannelMessage.mockRejectedValue(new Error('offline'));
+    await Promise.allSettled([createTowerPgMessageFromLocal(store(), original), createTowerPgMessageFromLocal(store(), original)]);
+    expect(api.createTowerPgChannelMessage).toHaveBeenCalledTimes(2);
+    const json = (await getMessageById(original.record_id)).pg_create_command.json;
+    for (const call of api.createTowerPgChannelMessage.mock.calls) expect(JSON.stringify(call[2])).toBe(json);
+  });
+});
+
+it.each([false, true])('stops a prepared message after a database-only switch during signing (switch back=%s)', async switchBack => {
+  const { getMessageById, upsertMessage, deleteWorkspaceDb } = await import('../src/db.js');
+  const api = await import('../src/api.js');
+  const signatures = await import('../src/message-instruction-signatures.js');
+  const sourceKey = 'frozen-source-db-fence';
+  const destinationKey = 'frozen-other-db-fence';
+  await openWorkspaceDb(sourceKey).open();
+  const message = { record_id: 'fence', pg_client_request_id: 'fence', channel_id: 'channel-1', body: 'Original', pg_backend: true, pg_workspace_id: 'workspace-1', sender_npub: 'npub1operator-a' };
+  await upsertMessage(message);
+  signatures.buildAgentInstructionSignature.mockImplementationOnce(async () => {
+    await openWorkspaceDb(destinationKey).open();
+    if (switchBack) await openWorkspaceDb(sourceKey).open();
+    return { signed_event_id: 'late-signature' };
+  });
+  vi.clearAllMocks();
+  try {
+    await expect(createTowerPgMessageFromLocal(store(), message)).rejects.toThrow('Workspace changed');
+    expect(api.createTowerPgChannelMessage).not.toHaveBeenCalled();
+    if (!switchBack) expect(await getMessageById('fence')).toBeUndefined();
+    await openWorkspaceDb(sourceKey).open();
+    expect(await getMessageById('fence')).not.toHaveProperty('pg_create_command');
+  } finally { await deleteWorkspaceDb(sourceKey); await deleteWorkspaceDb(destinationKey); }
+});
+
+it.each(['body', 'channel_id', 'pg_thread_id', 'pg_workspace_id', 'sender_npub', 'pg_backend', 'pg_record_type'])('rejects pending row %s replacement while instruction signing waits', async field => {
+  const { getWorkspaceDb, upsertMessage } = await import('../src/db.js');
+  const api = await import('../src/api.js');
+  const signatures = await import('../src/message-instruction-signatures.js');
+  await openWorkspaceDb('frozen-pending-replacement').open();
+  const original = { record_id: 'pending', pg_client_request_id: 'pending', channel_id: 'channel-1', pg_thread_id: 'thread', body: 'Original', pg_backend: true, pg_workspace_id: 'workspace-1', sender_npub: 'npub1operator-a' };
+  await upsertMessage(original);
+  vi.clearAllMocks();
+  signatures.buildAgentInstructionSignature.mockImplementationOnce(async () => {
+    await getWorkspaceDb().chat_messages.update('pending', { [field]: field === 'pg_backend' ? false : 'replacement' });
+    return { signed_event_id: 'late-signature' };
+  });
+  await expect(createTowerPgMessageFromLocal(store(), original)).rejects.toThrow('Pending message changed');
+  expect(api.createTowerPgChannelMessage).not.toHaveBeenCalled();
 });

@@ -1629,3 +1629,38 @@ it('mints distinct workspace-key NIP-98 events for reads within the same second'
   expect(decode(first).id).not.toBe(decode(second).id);
   expect(decode(first).tags).toEqual(decode(second).tags);
 });
+
+it('rechecks captured message authority after NIP-98 approval and before POST', async () => {
+  const api = await import('../src/api.js');
+  const { createNip98AuthHeader } = await import('../src/auth/nostr.js');
+  const originalFetch = globalThis.fetch;
+  const fetchMock = vi.fn();
+  globalThis.fetch = fetchMock;
+  let current = true;
+  createNip98AuthHeader.mockImplementationOnce(async () => { current = false; return 'late-NIP98'; });
+  try {
+    await expect(api.createTowerPgChannelMessage('workspace', 'channel', { body: 'Frozen human text', metadata: { context: { revision: '7' } } }, {
+      baseUrl: 'http://127.0.0.1:3100', assertCanSend: () => { if (!current) throw new Error('Account changed during NIP-98 approval'); },
+    })).rejects.toThrow('Account changed');
+    expect(fetchMock).not.toHaveBeenCalled();
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+it('blocks a message when the signing account changes even before the store catches up', async () => {
+  const api = await import('../src/api.js');
+  const { createNip98AuthHeader } = await import('../src/auth/nostr.js');
+  const { getActiveSessionNpub } = await import('../src/crypto/group-keys.js');
+  const { getActiveWorkspaceKeySecretForAuth } = await import('../src/crypto/workspace-keys.js');
+  const originalFetch = globalThis.fetch;
+  const fetchMock = vi.fn();
+  globalThis.fetch = fetchMock;
+  getActiveWorkspaceKeySecretForAuth.mockReturnValue(null);
+  getActiveSessionNpub.mockReturnValue('npub1source');
+  createNip98AuthHeader.mockImplementationOnce(async () => { getActiveSessionNpub.mockReturnValue('npub1different'); return 'late-NIP98'; });
+  try {
+    await expect(api.createTowerPgChannelMessage('workspace', 'channel', { body: 'Frozen human text' }, {
+      baseUrl: 'http://127.0.0.1:3100', assertCanSend: () => {},
+    })).rejects.toThrow('Message signing identity changed');
+    expect(fetchMock).not.toHaveBeenCalled();
+  } finally { globalThis.fetch = originalFetch; getActiveSessionNpub.mockReturnValue('npub1session'); }
+});

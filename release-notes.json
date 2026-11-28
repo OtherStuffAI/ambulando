@@ -6016,6 +6016,19 @@
       "label": "Discard completion validation checkpoint",
       "notes": [],
       "noUserVisibleChanges": true
+    },
+    {
+      "buildNumber": 2768,
+      "label": "Preserve exact failed-message retries",
+      "notes": [
+        "Failed chat messages and replies now retain their original signed request before delivery, so retries preserve the same text, attachments, metadata and destination after reopening."
+      ]
+    },
+    {
+      "buildNumber": 2769,
+      "label": "Message signing identity validation checkpoint",
+      "notes": [],
+      "noUserVisibleChanges": true
     }
   ]
 }

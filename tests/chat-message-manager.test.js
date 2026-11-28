@@ -5650,3 +5650,76 @@ it('keeps a rejected new-thread draft and attachments in its original workspace 
     expect(s.deckThreadCreateRequestId).toBe('original-request');
   } finally { await deleteWorkspaceDb(source); await deleteWorkspaceDb(destination); }
 });
+
+it.each([false, true])('retains the real signed command through manager failure/reload/retry (reply=%s)', async reply => {
+  const key = `chat-real-frozen-command-${reply}`;
+  openWorkspaceDb(key); await clearRuntimeData();
+  isTowerPgBackendMode.mockReturnValue(true);
+  const actual = await vi.importActual('../src/pg-write-adapter.js');
+  const api = await import('../src/api.js');
+  const signatures = await import('../src/message-instruction-signatures.js');
+  const { finalizeEvent, generateSecretKey, verifyEvent } = await import('nostr-tools');
+  const signingKey = generateSecretKey();
+  const realBuild = signatures.buildAgentInstructionSignature;
+  const signing = vi.spyOn(signatures, 'buildAgentInstructionSignature').mockImplementation(input =>
+    realBuild(input, async event => finalizeEvent(event, signingKey)));
+  let frozenJson;
+  const server = new Map();
+  const transport = vi.spyOn(api, 'createTowerPgChannelMessage').mockImplementation(async (_w, _c, payload) => {
+    const json = JSON.stringify(payload);
+    const pending = await getMessageById(payload.client_request_id);
+    expect(pending.pg_create_command.json).toBe(json);
+    expect(verifyEvent(payload.message_signature.nostr_event)).toBe(true);
+    if (!server.size) {
+      frozenJson = json;
+      server.set(payload.client_request_id, 'accepted');
+      throw new Error('Response lost after commit');
+    }
+    expect(json).toBe(frozenJson);
+    return { message: { id: 'accepted', channel_id: 'channel-1', thread_id: reply ? 'original-thread' : 'created-thread', body: payload.body, metadata: payload.metadata, row_version: 1 } };
+  });
+  createTowerPgMessageFromLocal.mockImplementation(actual.createTowerPgMessageFromLocal);
+  const root = { record_id: 'root', channel_id: 'channel-1', pg_thread_id: 'original-thread', parent_message_id: null, body: 'Root', sync_status: 'synced' };
+  const seed = { session: { npub: 'npub1viewer' }, currentWorkspace: { workspaceId: 'workspace-1', directHttpsUrl: 'http://127.0.0.1:3100', appNpub: 'test-app' }, channels: [{ record_id: 'channel-1' }], selectedChannelId: 'channel-1', currentWorkspaceKey: key };
+  try {
+    const initial = createStore({ ...seed, messages: reply ? [root] : [], activeThreadId: reply ? 'root' : null, messageInput: 'Human text', threadInput: 'Human text' });
+    expect(await (reply ? initial.sendThreadReply() : initial.sendMessage())).toBe(false);
+    const failed = (await getMessagesByChannel('channel-1')).find(r => r.sync_status === 'failed');
+    expect(failed.pg_create_command.json).toBe(frozenJson);
+    // The rendered copy is deliberately stale; retry must consult durable state.
+    const { pg_create_command: _snapshot, ...stale } = failed;
+    const otherRoot = { ...root, record_id: 'other-root', pg_thread_id: 'other-thread', pg_metadata: { inherited_agent_recipient_npub: 'npub1unrelated-agent' } };
+    messageDb.getWorkspaceDb().close();
+    await openWorkspaceDb(key).open();
+    const reloaded = createStore({ ...seed, messages: [stale, otherRoot], activeThreadId: 'other-root', threadInput: 'Another draft', messageInput: 'Another draft' });
+    expect(await reloaded.resendFailedMessage(failed.record_id)).toBe(true);
+    expect(signing).toHaveBeenCalledTimes(1);
+    expect(server.size).toBe(1);
+    expect(transport).toHaveBeenCalledTimes(2);
+    expect(reloaded.threadInput).toBe('Another draft');
+    expect(reloaded.messageInput).toBe('Another draft');
+    expect(await getMessageById(failed.record_id)).toBeUndefined();
+    expect(await getMessageById('accepted')).toMatchObject({ body: 'Human text', sync_status: 'synced' });
+    expect(JSON.parse(frozenJson).metadata).not.toHaveProperty('agent_direct_recipient_npub');
+  } finally {
+    signing.mockRestore(); transport.mockRestore();
+    await deleteWorkspaceDb(key);
+  }
+});
+
+it('does not rebuild a rendered failed command after canonical acknowledgement removed its durable row', async () => {
+  const key = 'chat-stale-rendered-retry';
+  await openWorkspaceDb(key).open(); await clearRuntimeData();
+  isTowerPgBackendMode.mockReturnValue(true);
+  const failed = { record_id: 'failed', pg_client_request_id: 'failed', channel_id: 'channel', body: 'Original',
+    sender_npub: 'npub1viewer', pg_backend: true, sync_status: 'failed', record_state: 'active' };
+  await upsertMessage(failed);
+  await messageDb.replaceMessageRecord('failed', { ...failed, record_id: 'accepted', pg_client_record_id: 'failed', pg_record_type: 'message', sync_status: 'synced' });
+  const s = createStore({ session: { npub: 'npub1viewer' }, messages: [failed] });
+  try {
+    expect(await s.resendFailedMessage('failed')).toBe(false);
+    expect(createTowerPgMessageFromLocal).not.toHaveBeenCalled();
+    expect(await getMessageById('failed')).toBeUndefined();
+    expect(await getMessageById('accepted')).toMatchObject({ sync_status: 'synced' });
+  } finally { await deleteWorkspaceDb(key); }
+});
