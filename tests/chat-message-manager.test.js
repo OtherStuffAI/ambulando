@@ -2441,7 +2441,7 @@ describe('sendMessage', () => {
     } finally { await deleteWorkspaceDb(workspaceDbKey); }
   });
 
-  it('retains the create-mode draft and removes its optimistic root when Tower rejects creation', async () => {
+  it('retains the create-mode draft and durable root when Tower rejects creation', async () => {
     const workspaceDbKey = 'chat-message-manager-create-thread-rejected';
     openWorkspaceDb(workspaceDbKey);
     await clearRuntimeData();
@@ -2463,8 +2463,8 @@ describe('sendMessage', () => {
 
       expect(store.threadInput).toBe('Please keep this draft');
       expect(store.error).toBe('Tower rejected thread');
-      expect(await getMessagesByChannel('channel-1')).toEqual([]);
-      expect(store.messages).toEqual([]);
+      expect(await getMessagesByChannel('channel-1')).toEqual([expect.objectContaining({ body: 'Please keep this draft', sync_status: 'failed', pg_thread_create_draft: expect.any(String) })]);
+      expect(store.messages).toEqual([expect.objectContaining({ sync_status: 'failed' })]);
     } finally {
       await deleteWorkspaceDb(workspaceDbKey);
     }
@@ -5643,7 +5643,7 @@ it('keeps a rejected new-thread draft and attachments in its original workspace 
     expect(await sending).toBe(false);
     expect(s.threadInput).toBe('Destination text'); expect(s.threadAudioDrafts).toEqual([]);
     expect(await getMessagesByChannel('channel')).toEqual([]);
-    openWorkspaceDb(source); expect(await getMessageById('original-request')).toBeUndefined();
+    openWorkspaceDb(source); expect(await getMessageById('original-request')).toMatchObject({ sync_status: 'failed', pg_thread_create_draft: expect.any(String) });
     expect(s.chatComposerDrafts[key]).toMatchObject({ value: 'Keep my new thread', requestId: 'original-request', fileDrafts: [file], audioDrafts: [voice] });
     s.currentWorkspaceKey = source; s.currentWorkspace = { workspaceId: 'source' }; s.restoreChatComposerDraft('thread');
     expect(s.threadInput).toBe('Keep my new thread'); expect(s.threadFileDrafts).toEqual([file]); expect(s.threadAudioDrafts).toEqual([voice]);
@@ -5651,8 +5651,11 @@ it('keeps a rejected new-thread draft and attachments in its original workspace 
   } finally { await deleteWorkspaceDb(source); await deleteWorkspaceDb(destination); }
 });
 
-it.each([false, true])('retains the real signed command through manager failure/reload/retry (reply=%s)', async reply => {
+it.each([false, true, 'create', 'create-explicit'])('retains the real signed command through manager failure/reload/retry (reply=%s)', async reply => {
   const key = `chat-real-frozen-command-${reply}`;
+  const create = typeof reply === 'string';
+  const explicit = reply === 'create-explicit';
+  const isReply = reply === true;
   openWorkspaceDb(key); await clearRuntimeData();
   isTowerPgBackendMode.mockReturnValue(true);
   const actual = await vi.importActual('../src/pg-write-adapter.js');
@@ -5676,27 +5679,57 @@ it.each([false, true])('retains the real signed command through manager failure/
       throw new Error('Response lost after commit');
     }
     expect(json).toBe(frozenJson);
-    return { message: { id: 'accepted', channel_id: 'channel-1', thread_id: reply ? 'original-thread' : 'created-thread', body: payload.body, metadata: payload.metadata, row_version: 1 } };
+    return { message: { id: 'accepted', channel_id: 'channel-1', thread_id: isReply ? 'original-thread' : 'created-thread', body: payload.body, metadata: payload.metadata, row_version: 1 } };
   });
   createTowerPgMessageFromLocal.mockImplementation(actual.createTowerPgMessageFromLocal);
   const root = { record_id: 'root', channel_id: 'channel-1', pg_thread_id: 'original-thread', parent_message_id: null, body: 'Root', sync_status: 'synced' };
   const seed = { session: { npub: 'npub1viewer' }, currentWorkspace: { workspaceId: 'workspace-1', directHttpsUrl: 'http://127.0.0.1:3100', appNpub: 'test-app' }, channels: [{ record_id: 'channel-1' }], selectedChannelId: 'channel-1', currentWorkspaceKey: key };
   try {
-    const initial = createStore({ ...seed, messages: reply ? [root] : [], activeThreadId: reply ? 'root' : null, messageInput: 'Human text', threadInput: 'Human text' });
-    expect(await (reply ? initial.sendThreadReply() : initial.sendMessage())).toBe(false);
+    const initial = createStore({ ...seed, messages: isReply ? [root] : [], activeThreadId: isReply ? 'root' : null, messageInput: 'Human text', threadInput: 'Human text' });
+    const createOptions = { composerContext: 'thread-create', clientRequestId: 'create-request', threadTitle: 'Original title', returnMessage: true };
+    expect(await (create ? initial.sendMessage(createOptions) : isReply ? initial.sendThreadReply() : initial.sendMessage())).toBe(false);
     const failed = (await getMessagesByChannel('channel-1')).find(r => r.sync_status === 'failed');
     expect(failed.pg_create_command.json).toBe(frozenJson);
     // The rendered copy is deliberately stale; retry must consult durable state.
     const { pg_create_command: _snapshot, ...stale } = failed;
     const otherRoot = { ...root, record_id: 'other-root', pg_thread_id: 'other-thread', pg_metadata: { inherited_agent_recipient_npub: 'npub1unrelated-agent' } };
+    await upsertMessage(otherRoot);
     messageDb.getWorkspaceDb().close();
     await openWorkspaceDb(key).open();
     const reloaded = createStore({ ...seed, messages: [stale, otherRoot], activeThreadId: 'other-root', threadInput: 'Another draft', messageInput: 'Another draft' });
-    expect(await reloaded.resendFailedMessage(failed.record_id)).toBe(true);
+    if (create) {
+      expect(reloaded.canResendMessage(failed)).toBe(true);
+      expect(await reloaded.retryUnsyncedOutgoingMessages({ refresh: false })).toEqual({ attempted: 0, sent: 0, failed: 0 });
+      reloaded.threadInput = 'Edited after uncertain send';
+      expect(await reloaded.sendMessage(createOptions)).toBe(false);
+      expect(reloaded.error).toContain('original thread send is retained');
+      expect(reloaded.threadInput).toBe('Edited after uncertain send');
+      expect(transport).toHaveBeenCalledTimes(1);
+      reloaded.threadInput = 'Human text';
+      for (const title of ['Changed title']) {
+        expect(await reloaded.sendMessage({ ...createOptions, threadTitle: title })).toBe(false);
+        expect(transport).toHaveBeenCalledTimes(1);
+      }
+      reloaded.threadFileDrafts = [{ status: 'ready', kind: 'file', storage_object_id: 'new-file' }];
+      expect(await reloaded.sendMessage(createOptions)).toBe(false);
+      expect(reloaded.threadFileDrafts[0].storage_object_id).toBe('new-file');
+      reloaded.threadFileDrafts = [];
+      if (explicit) {
+        reloaded.threadInput = 'Newer unsent draft';
+        expect(await reloaded.resendFailedMessage(failed.record_id)).toBe(true);
+        expect(reloaded.threadInput).toBe('Newer unsent draft');
+      } else {
+        expect(await reloaded.sendMessage(createOptions)).toMatchObject({ record_id: 'accepted' });
+        expect(reloaded.threadInput).toBe('');
+      }
+      expect(await reloaded.sendMessage({ ...createOptions, body: 'Human text' })).toBe(false);
+      expect(reloaded.error).toContain('already sent');
+      expect(transport).toHaveBeenCalledTimes(2);
+    } else expect(await reloaded.resendFailedMessage(failed.record_id)).toBe(true);
     expect(signing).toHaveBeenCalledTimes(1);
     expect(server.size).toBe(1);
     expect(transport).toHaveBeenCalledTimes(2);
-    expect(reloaded.threadInput).toBe('Another draft');
+    expect(reloaded.threadInput).toBe(explicit ? 'Newer unsent draft' : create ? '' : 'Another draft');
     expect(reloaded.messageInput).toBe('Another draft');
     expect(await getMessageById(failed.record_id)).toBeUndefined();
     expect(await getMessageById('accepted')).toMatchObject({ body: 'Human text', sync_status: 'synced' });
@@ -5722,4 +5755,109 @@ it('does not rebuild a rendered failed command after canonical acknowledgement r
     expect(await getMessageById('failed')).toBeUndefined();
     expect(await getMessageById('accepted')).toMatchObject({ sync_status: 'synced' });
   } finally { await deleteWorkspaceDb(key); }
+});
+
+it.each(['title', 'files', 'mentions', 'saved-title'])('keeps newer new-thread %s edits when the original send succeeds', async change => {
+  const key = `new-thread-edits-${change}`;
+  await openWorkspaceDb(key).open(); await clearRuntimeData();
+  isTowerPgBackendMode.mockReturnValue(true);
+  let finish;
+  createTowerPgMessageFromLocal.mockImplementation((_store, row) => new Promise(resolve => {
+    finish = () => resolve({ ...row, record_id: 'accepted', pg_thread_id: 'thread', sync_status: 'synced' });
+  }));
+  const s = createStore({ session: { npub: 'viewer' }, currentWorkspaceKey: key, currentWorkspace: { workspaceId: 'workspace' },
+    selectedChannelId: 'channel', channels: [{ record_id: 'channel' }], deckThreadComposerOpen: true,
+    deckThreadComposerChannelId: 'channel', threadInput: 'Original text', threadTitleDraft: 'Original title',
+    deckThreadCreateRequestId: 'request', threadFileDrafts: [] });
+  const draftKey = s.getChatComposerDraftKey('thread');
+  try {
+    const sending = s.sendMessage({ composerContext: 'thread-create', clientRequestId: 'request', threadTitle: 'Original title', returnMessage: true });
+    await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+    if (change === 'files') s.threadFileDrafts.push({ status: 'ready', storage_object_id: 'new-object' });
+    else if (change === 'mentions') s.selectedAgentMentionsByComposer.thread.push({ type: 'person', npub: 'new-person' });
+    else s.threadTitleDraft = 'Newer title';
+    s.saveChatComposerDraft('thread');
+    const newer = JSON.parse(JSON.stringify(s.chatComposerDrafts[draftKey]));
+    if (change === 'saved-title') {
+      s.selectedChannelId = 'elsewhere'; s.channelSelectionGeneration = 1;
+      s.threadTitleDraft = ''; s.threadInput = 'Other destination';
+    }
+    finish();
+    const result = await sending;
+    expect(change === 'saved-title' ? result.record_id : result).toBe(change === 'saved-title' ? 'accepted' : false);
+    expect(s.chatComposerDrafts[draftKey]).toEqual(newer);
+    expect(await getMessageById('accepted')).toMatchObject({ body: 'Original text', sync_status: 'synced' });
+    if (change !== 'saved-title') expect(s.error).toContain('newer draft has been kept');
+  } finally { await deleteWorkspaceDb(key); }
+});
+
+it('atomically retains one new-thread draft when independent composers submit the same request ID', async () => {
+  const key = 'new-thread-concurrent-drafts';
+  await openWorkspaceDb(key).open(); await clearRuntimeData(); isTowerPgBackendMode.mockReturnValue(true);
+  createTowerPgMessageFromLocal.mockImplementation(async (_store, row) => ({ ...row, record_id: 'accepted', pg_thread_id: 'thread', sync_status: 'synced' }));
+  const seed = { session: { npub: 'viewer' }, currentWorkspaceKey: key, currentWorkspace: { workspaceId: 'workspace' },
+    selectedChannelId: 'channel', channels: [{ record_id: 'channel' }], threadTitleDraft: 'Title' };
+  const left = createStore({ ...seed, threadInput: 'First draft' });
+  const right = createStore({ ...seed, threadInput: 'Different draft' });
+  try {
+    const options = { composerContext: 'thread-create', clientRequestId: 'same-request', threadTitle: 'Title', returnMessage: true };
+    const results = await Promise.all([left.sendMessage(options), right.sendMessage(options)]);
+    expect(results.filter(Boolean)).toHaveLength(1);
+    expect(createTowerPgMessageFromLocal).toHaveBeenCalledTimes(1);
+    const winner = await getMessageById('same-request', { includeClientRecordId: true });
+    expect(winner.record_id).toBe('accepted');
+    expect(['First draft', 'Different draft']).toContain(winner.body);
+    const loser = results[0] ? right : left;
+    expect(loser.threadInput).toBe(results[0] ? 'Different draft' : 'First draft');
+  } finally { await deleteWorkspaceDb(key); }
+});
+
+it('does not overwrite an existing unmarked request or recreate a reconciled canonical alias', async () => {
+  const key = 'new-thread-legacy-and-alias';
+  await openWorkspaceDb(key).open(); await clearRuntimeData(); isTowerPgBackendMode.mockReturnValue(true);
+  const original = { record_id: 'request', pg_client_request_id: 'request', channel_id: 'channel',
+    sender_npub: 'viewer', pg_workspace_id: 'workspace', body: 'Original', pg_backend: true, sync_status: 'failed' };
+  const s = createStore({ session: { npub: 'viewer' }, currentWorkspaceKey: key, currentWorkspace: { workspaceId: 'workspace' },
+    selectedChannelId: 'channel', channels: [{ record_id: 'channel' }], threadInput: 'Changed draft', threadFileDrafts: [] });
+  const options = { composerContext: 'thread-create', clientRequestId: 'request', returnMessage: true };
+  try {
+    await upsertMessage(original);
+    expect(await s.sendMessage(options)).toBe(false);
+    expect(await getMessageById('request')).toMatchObject(original);
+    await messageDb.replaceMessageRecord('request', { ...original, record_id: 'canonical', pg_client_record_id: 'request', pg_record_type: 'message', pg_thread_id: 'thread', sync_status: 'synced' });
+    expect(await s.sendMessage(options)).toBe(false);
+    expect(s.error).toContain('already sent');
+    expect(s.threadInput).toBe('Changed draft');
+    expect(await getMessageById('request')).toBeUndefined();
+    expect(createTowerPgMessageFromLocal).not.toHaveBeenCalled();
+  } finally { await deleteWorkspaceDb(key); }
+});
+
+it('keeps an explicitly retryable first message when navigation wins the durable insert', async () => {
+  const key = 'new-thread-insert-navigation';
+  await openWorkspaceDb(key).open(); await clearRuntimeData(); isTowerPgBackendMode.mockReturnValue(true);
+  const originalTransaction = messageDb.withWorkspaceMessageTransaction;
+  let inserted, release;
+  const observed = new Promise(resolve => { inserted = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  let first = true;
+  const transaction = vi.spyOn(messageDb, 'withWorkspaceMessageTransaction').mockImplementation(async (...args) => {
+    const result = await originalTransaction(...args);
+    if (first) { first = false; inserted(); await gate; }
+    return result;
+  });
+  const s = createStore({ session: { npub: 'viewer' }, currentWorkspaceKey: key, currentWorkspace: { workspaceId: 'workspace' },
+    selectedChannelId: 'channel', channels: [{ record_id: 'channel' }], threadInput: 'Original text' });
+  try {
+    const sending = s.sendMessage({ composerContext: 'thread-create', clientRequestId: 'request' });
+    await observed;
+    s.selectedChannelId = 'elsewhere'; s.threadInput = 'Other draft';
+    release();
+    expect(await sending).toBe(false);
+    const retained = await getMessageById('request');
+    expect(retained).toMatchObject({ sync_status: 'failed', body: 'Original text' });
+    expect(s.canResendMessage(retained)).toBe(true);
+    expect(s.threadInput).toBe('Other draft');
+    expect(createTowerPgMessageFromLocal).not.toHaveBeenCalled();
+  } finally { release(); transaction.mockRestore(); await deleteWorkspaceDb(key); }
 });

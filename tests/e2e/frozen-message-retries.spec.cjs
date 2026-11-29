@@ -16,6 +16,7 @@ test.beforeAll(async () => {
   const result = await build({ bundle: true, write: false, format: 'esm', logLevel: 'silent',
     define: { __FLIGHT_DECK_PG_APP_NPUB__: JSON.stringify('npub1test') },
     stdin: { resolveDir: path.resolve(__dirname, '../..'), contents: `
+      export { chatMessageManagerMixin } from './src/chat-message-manager.js';
       export { createTowerPgMessageFromLocal } from './src/pg-write-adapter.js';
       export { openWorkspaceDb, deleteWorkspaceDb, upsertMessage, getMessageById } from './src/db.js';
       export { storeCredentials } from './src/auth/secure-store.js';
@@ -25,7 +26,7 @@ test.beforeAll(async () => {
   moduleText = result.outputFiles[0].text;
 });
 
-for (const width of [390, 1440]) test(`signed browser command survives reload and lost response at ${width}px`, async ({ page, baseURL }) => {
+for (const width of [390, 1440]) for (const create of [false, true]) test(`signed browser command survives reload and lost response at ${width}px (new thread=${create})`, async ({ page, baseURL }) => {
   const { verifyEvent } = await import('nostr-tools');
   const origin = new URL(baseURL).origin;
   const requests = [];
@@ -55,7 +56,7 @@ for (const width of [390, 1440]) test(`signed browser command survives reload an
     return route.fulfill({ contentType: url.pathname.endsWith('.js') ? 'text/javascript' : 'text/html',
       body: url.pathname.endsWith('.js') ? moduleText : '<title>Synthetic local frozen-command probe</title>' });
   });
-  const initialize = async () => page.evaluate(async width => {
+  const initialize = async () => page.evaluate(async ({ width, create }) => {
     const m = await import('/__frozen-command.js');
     const secret = new Uint8Array(32); secret[31] = 1;
     await m.storeCredentials({ method: 'ephemeral', pubkey: m.getPublicKey(secret) });
@@ -63,11 +64,29 @@ for (const width of [390, 1440]) test(`signed browser command survives reload an
     await m.openWorkspaceDb(`browser-frozen-${width}`).open();
     window.probe = { m, store: { session: { npub: m.nip19.npubEncode(m.getPublicKey(secret)) },
       currentWorkspace: { workspaceId: '00000000-0000-4000-8000-000000000001', directHttpsUrl: location.origin, appNpub: 'npub1test' } } };
-  }, width);
+    if (create) {
+      const store = window.probe.store;
+      Object.defineProperties(store, Object.getOwnPropertyDescriptors(m.chatMessageManagerMixin));
+      Object.assign(store, { currentWorkspaceKey: `browser-frozen-${width}`, selectedChannelId: '00000000-0000-4000-8000-000000000002',
+        channels: [{ record_id: '00000000-0000-4000-8000-000000000002' }],
+        threadInput: 'Discuss this saved revision', threadTitleDraft: 'Original title', threadFileDrafts: [], threadAudioDrafts: [],
+        selectedAgentMentionsByComposer: { thread: [] }, messages: [], chatComposerDrafts: {},
+        containsInlineImageUploadToken: () => false,
+      });
+      for (const key of ['scheduleChatFeedScrollToBottom', 'scheduleComposerAutosize', 'syncChatPreviewState',
+        'scheduleChatPreviewMeasurement', 'scheduleStorageImageHydration', 'reconcileOpenThreadIdentity']) store[key] = () => {};
+      store.refreshMessages = async () => {};
+    }
+  }, { width, create });
   await page.goto(`${origin}/__frozen-command`);
   await initialize();
-  const first = await page.evaluate(async () => {
+  const first = await page.evaluate(async create => {
     const { m, store } = window.probe;
+    if (create) {
+      const result = await store.sendMessage({ composerContext: 'thread-create', clientRequestId: 'pending', threadTitle: 'Original title', returnMessage: true });
+      const row = await m.getMessageById('pending');
+      return { failed: result === false, snapshot: row?.pg_create_command?.json, error: store.error };
+    }
     const row = { record_id: 'pending', pg_client_request_id: 'pending', pg_workspace_id: '00000000-0000-4000-8000-000000000001',
       channel_id: '00000000-0000-4000-8000-000000000002', parent_message_id: 'root', pg_thread_id: '00000000-0000-4000-8000-000000000003', pg_backend: true,
       sender_npub: store.session.npub, body: 'Discuss this saved revision', sync_status: 'failed',
@@ -77,21 +96,37 @@ for (const width of [390, 1440]) test(`signed browser command survives reload an
     await m.upsertMessage(row);
     try { await m.createTowerPgMessageFromLocal(store, row); return { failed: false }; }
     catch { return { failed: true, snapshot: (await m.getMessageById('pending')).pg_create_command.json }; }
-  });
+  }, create);
   expect(first.failed).toBe(true);
   expect(first.snapshot).toBe(requests[0]);
   await page.reload();
   await initialize();
-  const accepted = await page.evaluate(async width => {
+  const accepted = await page.evaluate(async ({ width, create }) => {
     const { m, store } = window.probe;
+    if (create) {
+      const options = { composerContext: 'thread-create', clientRequestId: 'pending', threadTitle: 'Original title', returnMessage: true };
+      store.threadInput = 'Newer draft must not be sent';
+      if (await store.sendMessage(options) !== false || !store.error.includes('original thread send is retained')) throw new Error('Changed draft was not blocked');
+      let result;
+      if (width === 1440) {
+        if (!await store.resendFailedMessage('pending')) throw new Error('Explicit original resend failed');
+        if (store.threadInput !== 'Newer draft must not be sent') throw new Error('Explicit resend changed the current draft');
+        result = await m.getMessageById('accepted');
+      } else {
+        store.threadInput = 'Discuss this saved revision';
+        result = await store.sendMessage(options);
+      }
+      await m.deleteWorkspaceDb(`browser-frozen-${width}`);
+      return result.record_id;
+    }
     const row = await m.getMessageById('pending');
     row.pg_metadata.ambulando_artefact_context.open[0].revision = '99';
     const result = await m.createTowerPgMessageFromLocal(store, row);
     await m.deleteWorkspaceDb(`browser-frozen-${width}`);
     return result.record_id;
-  }, width);
+  }, { width, create });
   expect(accepted).toBe('accepted');
   expect(requests).toHaveLength(2);
   expect(requests[1]).toBe(requests[0]);
-  console.log(JSON.stringify({ scenario: 'browser-frozen-command', width, requests: requests.length, bytes: Buffer.byteLength(requests[0]), exactReplay: true }));
+  console.log(JSON.stringify({ scenario: 'browser-frozen-command', width, newThread: create, requests: requests.length, bytes: Buffer.byteLength(requests[0]), exactReplay: true }));
 });

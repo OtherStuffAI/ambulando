@@ -1660,8 +1660,10 @@ export async function replacePgMessagesForChannel(channelId, messages = [], opti
   });
 }
 
-export async function getMessageById(recordId) {
-  const row = await wsDb().chat_messages.get(recordId);
+export async function getMessageById(recordId, { includeClientRecordId = false } = {}) {
+  const db = wsDb();
+  const row = await db.chat_messages.get(recordId)
+    || (includeClientRecordId ? await db.chat_messages.where('pg_client_record_id').equals(recordId).first() : undefined);
   if (!row) return row;
   const { cache_active, cache_parent, cache_time, cache_recent, cache_has_files, ...message } = row;
   return message;

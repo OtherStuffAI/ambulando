@@ -6029,6 +6029,19 @@
       "label": "Message signing identity validation checkpoint",
       "notes": [],
       "noUserVisibleChanges": true
+    },
+    {
+      "buildNumber": 2770,
+      "label": "Safe new-thread retries",
+      "notes": [
+        "Failed new-thread sends retain their original signed request. Retry unchanged drafts safely; changed drafts stay intact, and the original message can be retried explicitly."
+      ]
+    },
+    {
+      "buildNumber": 2771,
+      "label": "New-thread recovery validation checkpoint",
+      "notes": [],
+      "noUserVisibleChanges": true
     }
   ]
 }

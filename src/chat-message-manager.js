@@ -21,7 +21,6 @@ import {
   updateExistingMessageSyncStatus,
   upsertMessage,
   replaceMessageRecord,
-  deleteMessageRuntimeState,
   upsertChannel,
   deleteChannelRuntimeState,
   clearAgentActivity,
@@ -2656,7 +2655,12 @@ export const chatMessageManagerMixin = {
       return false;
     }
     const sourceDraftKey = this.getChatComposerDraftKey(composer);
+    const sourceThreadTitle = this.threadTitleDraft;
+    const sourceFileDraftSnapshot = JSON.stringify(fileDraftSource || []);
+    const sourceAudioDraftSnapshot = JSON.stringify(audioDraftSource || []);
+    const sourceMentionSnapshot = JSON.stringify(this.selectedAgentMentionsByComposer?.[composer] || []);
     if (isThreadCreate && !hasBodyOverride) this.saveChatComposerDraft(composer);
+    const sourceSavedDraftSnapshot = JSON.stringify(this.chatComposerDrafts?.[sourceDraftKey]);
     const preserveAudio = notice => retainChatSendAudio(this, sourceDraftKey, drafts, notice);
     const sendContext = resolveTowerPgWorkspaceContext(this);
     if (pgMode && channel.pg_workspace_id && sendContext.workspaceId && channel.pg_workspace_id !== sendContext.workspaceId) {
@@ -2725,7 +2729,7 @@ export const chatMessageManagerMixin = {
       });
       attachments = [...attachments, ...audioResult.attachments];
     }
-    const localRow = {
+    let localRow = {
       record_id: msgId,
       channel_id: channel.record_id,
       parent_message_id: null,
@@ -2755,10 +2759,44 @@ export const chatMessageManagerMixin = {
       delete localRow.pg_metadata;
       if (retrySourceMessage.pg_metadata) localRow.pg_metadata = JSON.parse(JSON.stringify(retrySourceMessage.pg_metadata));
       if (retrySourceMessage.pg_create_command) localRow.pg_create_command = JSON.parse(JSON.stringify(retrySourceMessage.pg_create_command));
+      if (retrySourceMessage.pg_thread_create_draft) localRow.pg_thread_create_draft = retrySourceMessage.pg_thread_create_draft;
     }
     const replacedRecordId = String(options?.replaceRecordId || '').trim();
-    await persistMessage(() => replacedRecordId
-      ? replaceMessageRecord(replacedRecordId, localRow) : upsertMessage(localRow));
+    if (pgMode && isThreadCreate) {
+      // This composer keeps its request ID on failure/dismissal. Keep its
+      // durable command too: rebuilding under that ID can conflict with a
+      // request Tower accepted before its response was lost.
+      const draftSnapshot = JSON.stringify({ body, title: localRow.pg_thread_title || '',
+        attachments, metadata: localRow.pg_metadata || null,
+        audio: sourceAudioDraftSnapshot });
+      const retained = await persistMessage(async () => {
+        const existing = await getMessageById(msgId, { includeClientRecordId: true });
+        if (existing) return existing;
+        localRow.pg_thread_create_draft = draftSnapshot;
+        await upsertMessage(localRow);
+        return null;
+      });
+      if (!isSendCurrent()) {
+        await persistMessage(() => updateExistingMessageSyncStatus(msgId, 'failed'));
+        return false;
+      }
+      if (retained) {
+        if (retained.sync_status === 'synced' && retained.pg_thread_id) {
+          this.error = 'This thread was already sent. Open it from Deck. Your current draft has been kept.';
+          return false;
+        }
+        if (retained.sender_npub !== localRow.sender_npub || retained.channel_id !== localRow.channel_id
+          || retained.pg_workspace_id !== localRow.pg_workspace_id || retained.record_state === 'deleted'
+          || retained.pg_thread_create_draft !== draftSnapshot) {
+          this.error = 'The original thread send is retained. Use Resend on that failed message, or restore its original text, title and attachments. Your current edits have been kept.';
+          return false;
+        }
+        localRow = retained;
+      }
+    } else {
+      await persistMessage(() => replacedRecordId
+        ? replaceMessageRecord(replacedRecordId, localRow) : upsertMessage(localRow));
+    }
     patchMessage(localRow, replacedRecordId);
     if (isSendCurrent()) this.scheduleChatFeedScrollToBottom();
     const clearComposer = () => {
@@ -2795,8 +2833,16 @@ export const chatMessageManagerMixin = {
         });
         patchMessage(accepted, localRow.record_id);
         if (isThreadCreate) {
+          if (isSendCurrent() && (this.threadInput !== input || this.threadTitleDraft !== sourceThreadTitle
+            || JSON.stringify(this.threadFileDrafts || []) !== sourceFileDraftSnapshot
+            || JSON.stringify(this.threadAudioDrafts || []) !== sourceAudioDraftSnapshot
+            || JSON.stringify(this.selectedAgentMentionsByComposer?.[composer] || []) !== sourceMentionSnapshot)) {
+            this.saveChatComposerDraft(composer);
+            this.error = 'The original thread was sent. Your newer draft has been kept. Open the sent thread from Deck.';
+            return false;
+          }
           if (isSendCurrent()) clearComposer();
-          else if (this.chatComposerDrafts?.[sourceDraftKey]?.value === input) {
+          else if (JSON.stringify(this.chatComposerDrafts?.[sourceDraftKey]) === sourceSavedDraftSnapshot) {
             const savedDrafts = { ...this.chatComposerDrafts };
             delete savedDrafts[sourceDraftKey];
             this.chatComposerDrafts = savedDrafts;
@@ -2840,16 +2886,8 @@ export const chatMessageManagerMixin = {
             console.warn('[flightdeck] PG message refresh failed after send', refreshError);
           });
       } catch (error) {
-        if (isThreadCreate) {
-          await persistMessage(() => deleteMessageRuntimeState(msgId));
-          if (isSendCurrent()) {
-            this.messages = this.messages.filter((message) => message.record_id !== msgId);
-            this.syncChatPreviewState?.();
-          }
-        } else {
-          const failed = await persistMessage(() => updateExistingMessageSyncStatus(msgId, 'failed'));
-          if (failed) patchMessage(failed);
-        }
+        const failed = await persistMessage(() => updateExistingMessageSyncStatus(msgId, 'failed'));
+        if (failed) patchMessage(failed);
         preserveAudio('Message delivery failed. Its voice note is retained; review it before resending.');
         if (isSendCurrent() && drafts.length > 0) this[isThreadCreate ? 'threadAudioDrafts' : 'messageAudioDrafts'] = drafts;
         if (isSendWorkspaceCurrent()) this.markTowerReachabilityOperationFailed?.('chat-message-send-failed');
@@ -3322,7 +3360,9 @@ export const chatMessageManagerMixin = {
         .equals('failed')
         .toArray();
       const candidates = rows
-        .filter((message) => this.canResendMessage(message))
+        // A new-thread draft remains editable after failure. Only an explicit
+        // retry may replay its identified original command.
+        .filter((message) => !message.pg_thread_create_draft && this.canResendMessage(message))
         .sort((left, right) => String(left.updated_at || '').localeCompare(String(right.updated_at || '')));
 
       let sent = 0;

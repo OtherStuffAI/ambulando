@@ -32,8 +32,25 @@ persisted chat row keep their existing one-shot behavior.
 
 This is a prerequisite of thread artefact Send, not its completion. The web does
 not yet capture panel context or hold retained editors through canonical saves
-and durable enqueue. The special new-thread draft composer still removes its
-optimistic row on failure and retains the composer draft; a later fresh Send is
-a new command. Voice notes still use the existing subsequent attachment path.
-No claim is made that those flows have a complete frozen durable outbox. Native
+and durable enqueue. The new-thread composer now retains its failed row and frozen command. Its
+request ID stays associated with the original draft. A single workspace-bound
+transaction inserts a first draft or adopts the existing row; a second composer
+cannot overwrite it. Send retries only an unchanged body, title, attachments,
+mentions and audio draft snapshot. Changed drafts remain editable and receive a
+recovery notice, without posting or inventing a new request key. Existing rows
+without the new local marker fail closed. Canonical client-record aliases block
+recreating an already acknowledged request even after reconciliation.
+
+New-thread rows are excluded from automatic reconnect retries because their
+composer remains editable. The existing failed-message Resend action sends the
+identified original command and preserves the current composer. After reload,
+that durable failed row can still be retried, although the separate composer
+text/title/attachment draft remains in memory and is not restored across page
+reload. Newer current or saved composer edits made during transport are not
+cleared when the original message is accepted. No destructive discard or resend
+as a new command flow is introduced.
+
+Voice notes still use the subsequent attachment path; replaying the text command
+does not recover a missing voice upload. No complete frozen voice outbox is
+claimed. Native
 whole-thread restoration and live cross-client/agent acceptance remain separate.
