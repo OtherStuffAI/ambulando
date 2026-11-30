@@ -6042,6 +6042,12 @@
       "label": "New-thread recovery validation checkpoint",
       "notes": [],
       "noUserVisibleChanges": true
+    },
+    {
+      "buildNumber": 2772,
+      "label": "Ambulando App Data release manifest, capabilities routing and held families checkpoint",
+      "notes": [],
+      "noUserVisibleChanges": true
     }
   ]
 }
