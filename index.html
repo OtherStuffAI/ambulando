@@ -5088,8 +5088,8 @@
                 <template x-for="draft in $store.chat.threadFileDrafts.filter(d => d.kind !== 'image')" :key="draft.draft_id">
                   <div class="chat-file-draft" :class="{ 'chat-file-draft-error': draft.status === 'error' }">
                     <div class="chat-file-draft-copy"><strong x-text="draft.filename"></strong><span x-text="$store.chat.formatAttachmentSize(draft.size_bytes) + ' · ' + (draft.status === 'uploading' ? 'Uploading…' : draft.status === 'error' ? draft.error : 'Ready to send')"></span><span class="chat-file-draft-preview" x-show="draft.text_attachment && draft.preview_line" x-text="draft.preview_line"></span></div>
-                    <button type="button" x-show="draft.text_attachment" @click="$store.chat.openTextAttachmentDraft(draft.draft_id, 'thread')">Open</button>
-                    <button type="button" x-show="draft.status === 'error'" @click="$store.chat.uploadChatFileDraft(draft.draft_id, 'thread')">Retry</button>
+                    <button type="button" x-show="draft.text_attachment && !draft.recovery_missing" @click="$store.chat.openTextAttachmentDraft(draft.draft_id, 'thread')">Open</button>
+                    <button type="button" x-show="draft.status === 'error' && !draft.recovery_missing" @click="$store.chat.uploadChatFileDraft(draft.draft_id, 'thread')">Retry</button>
                     <button type="button" aria-label="Remove attachment" @click="$store.chat.removeChatFileDraft(draft.draft_id, 'thread')">&times;</button>
                   </div>
                 </template>

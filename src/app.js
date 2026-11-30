@@ -9380,7 +9380,9 @@ export function initApp() {
 
     syncMentionComposerDraft(el) {
       forgetTextPasteUndo(this, String(el?.dataset?.chatComposer || ''));
-      return this.syncMentionComposerModel(el, { deferReactive: true });
+      const value = this.syncMentionComposerModel(el, { deferReactive: true });
+      if (el?.dataset?.chatComposer === 'thread') void this.persistNewThreadDraft?.();
+      return value;
     },
 
     hasMentionComposerDraftText(composer) {
@@ -10149,6 +10151,7 @@ export function initApp() {
     setChatFileDrafts(context = 'message', drafts = []) {
       if (context === 'thread') this.threadFileDrafts = drafts;
       else this.messageFileDrafts = drafts;
+      if (context === 'thread' && !this.composerSendPending?.thread && !this.deckThreadComposerBusy) void this.persistNewThreadDraft?.();
     },
 
     handleChatAttachmentSelection(event, context = 'message') {

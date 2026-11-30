@@ -92,7 +92,7 @@ export async function restorePersistedTextDrafts(store, context) {
   let rows = [];
   try { rows = await listTextAttachmentDrafts(key, db); } catch { return []; }
   if (db !== currentDb() || key !== store.getChatComposerDraftKey(context)) return [];
-  const present = new Set(store.getChatFileDrafts(context).map((draft) => draft.draft_id));
+  const present = new Set(store.getChatFileDrafts(context).filter(draft => !draft.recovery_missing).map((draft) => draft.draft_id));
   const restored = [];
   for (const row of rows) {
     if (present.has(row.draft_id) || !row.bytes) continue;
@@ -120,6 +120,7 @@ export async function restorePersistedTextDrafts(store, context) {
     });
   }
   if (!restored.length) return [];
-  store.setChatFileDrafts(context, [...store.getChatFileDrafts(context), ...restored]);
+  const recoveredIds = new Set(restored.map(draft => draft.draft_id));
+  store.setChatFileDrafts(context, [...store.getChatFileDrafts(context).filter(draft => !recoveredIds.has(draft.draft_id)), ...restored]);
   return restored;
 }

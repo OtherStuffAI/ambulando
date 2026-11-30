@@ -1,3 +1,4 @@
+import { persistNewThreadDraft, clearNewThreadDraft, restoreNewThreadDraft, prepareNewThreadDraftClear, flushNewThreadDrafts } from './new-thread-drafts.js';
 import { inlineCounterState } from './text-attachments.js';
 import { withCanvasChatOrigin } from './canvas/chat-references.js';
 import { cleanSharedText, isNoteToSelf } from './note-to-self.js';
@@ -575,7 +576,12 @@ export const chatMessageManagerMixin = {
     if (!value && mentions.length === 0 && !createState) delete drafts[key];
     else drafts[key] = { ...drafts[key], value, mentions: [...mentions], ...(createState || {}) };
     this.chatComposerDrafts = drafts;
+    if (createState) void persistNewThreadDraft(this);
   },
+
+  restoreNewThreadDraft() { return restoreNewThreadDraft(this); },
+  persistNewThreadDraft() { return persistNewThreadDraft(this); },
+  flushNewThreadDrafts() { return flushNewThreadDrafts(this); },
 
   restoreChatComposerDraft(context = 'message', destination = {}) {
     const key = this.getChatComposerDraftKey(context, destination);
@@ -600,12 +606,13 @@ export const chatMessageManagerMixin = {
       this.threadAudioDrafts = [...(draft?.audioDrafts || [])];
     }
     this.scheduleComposerAutosize?.(context);
-    void this.restoreTextAttachmentDrafts?.(context);
+    if (context !== 'thread' || !this.deckThreadComposerOpen) void this.restoreTextAttachmentDrafts?.(context);
   },
 
   clearCurrentChatComposerDraft(context = 'message') {
     const key = this.getChatComposerDraftKey(context);
     if (!key || !this.chatComposerDrafts?.[key]) return;
+    if (context === 'thread' && this.deckThreadComposerOpen) void clearNewThreadDraft(this, this.chatComposerDrafts[key]);
     const drafts = { ...this.chatComposerDrafts };
     delete drafts[key];
     this.chatComposerDrafts = drafts;
@@ -2661,6 +2668,8 @@ export const chatMessageManagerMixin = {
     const sourceMentionSnapshot = JSON.stringify(this.selectedAgentMentionsByComposer?.[composer] || []);
     if (isThreadCreate && !hasBodyOverride) this.saveChatComposerDraft(composer);
     const sourceSavedDraftSnapshot = JSON.stringify(this.chatComposerDrafts?.[sourceDraftKey]);
+    const clearAcceptedDraft = isThreadCreate && !hasBodyOverride
+      ? prepareNewThreadDraftClear(this, this.chatComposerDrafts?.[sourceDraftKey]) : () => Promise.resolve(false);
     const preserveAudio = notice => retainChatSendAudio(this, sourceDraftKey, drafts, notice);
     const sendContext = resolveTowerPgWorkspaceContext(this);
     if (pgMode && channel.pg_workspace_id && sendContext.workspaceId && channel.pg_workspace_id !== sendContext.workspaceId) {
@@ -2833,14 +2842,20 @@ export const chatMessageManagerMixin = {
         });
         patchMessage(accepted, localRow.record_id);
         if (isThreadCreate) {
-          if (isSendCurrent() && (this.threadInput !== input || this.threadTitleDraft !== sourceThreadTitle
-            || JSON.stringify(this.threadFileDrafts || []) !== sourceFileDraftSnapshot
-            || JSON.stringify(this.threadAudioDrafts || []) !== sourceAudioDraftSnapshot
-            || JSON.stringify(this.selectedAgentMentionsByComposer?.[composer] || []) !== sourceMentionSnapshot)) {
+          const keepNewerDraft = () => {
+            const liveInput = readLiveChatDraft(this, composer, sourceDraftKey)?.value ?? this.threadInput;
+            if (!isSendCurrent() || (liveInput === input && this.threadTitleDraft === sourceThreadTitle
+              && JSON.stringify(this.threadFileDrafts || []) === sourceFileDraftSnapshot
+              && JSON.stringify(this.threadAudioDrafts || []) === sourceAudioDraftSnapshot
+              && JSON.stringify(this.selectedAgentMentionsByComposer?.[composer] || []) === sourceMentionSnapshot)) return false;
             this.saveChatComposerDraft(composer);
             this.error = 'The original thread was sent. Your newer draft has been kept. Open the sent thread from Deck.';
-            return false;
-          }
+            return true;
+          };
+          if (keepNewerDraft()) return false;
+          await clearAcceptedDraft();
+          // Journal I/O yields: the user may have navigated or typed meanwhile.
+          if (keepNewerDraft()) return false;
           if (isSendCurrent()) clearComposer();
           else if (JSON.stringify(this.chatComposerDrafts?.[sourceDraftKey]) === sourceSavedDraftSnapshot) {
             const savedDrafts = { ...this.chatComposerDrafts };

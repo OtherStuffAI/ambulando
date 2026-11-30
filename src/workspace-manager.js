@@ -1477,11 +1477,24 @@ export const workspaceManagerMixin = {
       }
       if (this._workspaceSelectionRequest !== selectionGeneration) return;
     }
+    if (previousWorkspaceKey !== nextWorkspaceKey && this.flushNewThreadDrafts) {
+      if (!await this.flushNewThreadDrafts()) {
+        this.workspaceSelectionError = 'Could not save the new-thread draft. Keep this workspace open and retry.';
+        return;
+      }
+      if (this._workspaceSelectionRequest !== selectionGeneration) return;
+    }
     if (previousWorkspaceKey !== nextWorkspaceKey && this.deckThreadComposerOpen) {
       if (this.deckThreadComposerBusy || this.composerSendPending?.thread) {
         this.workspaceSelectionError = 'Wait for the new thread to finish sending before switching workspaces.';
         return;
       }
+      // Finish the captured local journal before closing its database.
+      if (isTowerPgBackendMode() && this.currentWorkspace?.workspaceId && this.persistNewThreadDraft && !await this.persistNewThreadDraft()) {
+        this.workspaceSelectionError = 'Could not save the new-thread draft. Keep this workspace open and retry.';
+        return;
+      }
+      if (this._workspaceSelectionRequest !== selectionGeneration) return;
       // Save while the outgoing workspace and channel metadata still own it.
       this.resetDeckThreadCreateState?.({ preserveDraft: true });
       this.deckThreadReturnContext = null;

@@ -6048,6 +6048,19 @@
       "label": "Ambulando App Data release manifest, capabilities routing and held families checkpoint",
       "notes": [],
       "noUserVisibleChanges": true
+    },
+    {
+      "buildNumber": 2773,
+      "label": "New-thread draft recovery",
+      "notes": [
+        "Reopen a new-thread draft after reload with its text, title, mentions and original request identity. Attachments that cannot be recovered remain visible and block Send until removed and reattached."
+      ]
+    },
+    {
+      "buildNumber": 2774,
+      "label": "Draft recovery validation checkpoint",
+      "noUserVisibleChanges": true,
+      "notes": []
     }
   ]
 }

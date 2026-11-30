@@ -1001,6 +1001,7 @@ export const autopilotOverviewManagerMixin = {
   editDeckThreadCreateTitle(value) {
     this.deckThreadTitleManuallyEdited = true;
     this.threadTitleDraft = String(value || '').slice(0, 120);
+    void this.persistNewThreadDraft?.();
   },
 
   async beginDeckThreadCreate(channelId, { routed = false } = {}) {
@@ -1022,6 +1023,9 @@ export const autopilotOverviewManagerMixin = {
     }
     this.deckThreadComposerOpen = true;
     this.restoreChatComposerDraft?.('thread');
+    await this.restoreNewThreadDraft?.();
+    if (!this.deckThreadComposerOpen || this.deckThreadComposerChannelId !== normalizedChannelId) return false;
+    void this.restoreTextAttachmentDrafts?.('thread');
     const focusComposer = () => document.querySelector?.('[data-chat-composer="thread"]')?.focus?.();
     if (typeof document !== 'undefined') {
       if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focusComposer);

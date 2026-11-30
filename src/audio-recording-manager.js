@@ -306,6 +306,7 @@ export const audioRecordingManagerMixin = {
     else if (context === 'task-comment') this.taskCommentAudioDrafts = drafts;
     else if (context === 'doc-comment') this.docCommentAudioDrafts = drafts;
     else if (context === 'doc-reply') this.docCommentReplyAudioDrafts = drafts;
+    if (context === 'thread' && !this.composerSendPending?.thread && !this.deckThreadComposerBusy) void this.persistNewThreadDraft?.();
   },
 
   async openAudioRecorder(context) {

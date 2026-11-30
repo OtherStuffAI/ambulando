@@ -1363,3 +1363,31 @@ describe('downloaded workspace activation', () => {
     expect(store.verifyPgWorkspaceForSelection).toHaveBeenCalledTimes(2);
   });
 });
+
+describe('new-thread journal workspace boundary', () => {
+  it.each(['closed', 'dismissed', 'active-failure'])('handles %s composer without losing the outgoing journal', async scenario => {
+    const db = await import('../src/db.js');
+    const first = { workspaceKey: 'pg:first', workspaceId: 'first', workspaceOwnerNpub: 'npub1first', directHttpsUrl: 'https://tower.example', pgSessionNpub: 'npub1user', pgBackendMode: true };
+    const next = { ...first, workspaceKey: 'pg:next', workspaceId: 'next', workspaceOwnerNpub: 'npub1next' };
+    const persist = vi.fn().mockResolvedValue(false);
+    let release;
+    const flush = vi.fn(() => scenario === 'dismissed' ? new Promise(resolve => { release = resolve; }) : Promise.resolve(true));
+    const store = await buildStore({ knownWorkspaces: [first, next], selectedWorkspaceKey: first.workspaceKey,
+      localWorkspaceCoreLoadedForKey: first.workspaceKey, deckThreadComposerOpen: scenario === 'active-failure',
+      persistNewThreadDraft: persist, flushNewThreadDrafts: flush, resetDeckThreadCreateState: vi.fn() });
+    db.openWorkspaceDb.mockClear();
+    const switching = store.selectWorkspace(next.workspaceKey, { pgVerified: true });
+    if (scenario === 'dismissed') {
+      await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+      expect(db.openWorkspaceDb).not.toHaveBeenCalled(); release(true);
+    }
+    await switching;
+    if (scenario === 'active-failure') {
+      expect(persist).toHaveBeenCalledOnce(); expect(store.selectedWorkspaceKey).toBe(first.workspaceKey);
+      expect(db.openWorkspaceDb).not.toHaveBeenCalled(); expect(store.workspaceSelectionError).toContain('Could not save');
+    } else {
+      expect(persist).not.toHaveBeenCalled(); expect(store.selectedWorkspaceKey).toBe(next.workspaceKey);
+      expect(db.openWorkspaceDb).toHaveBeenCalledWith(next.workspaceKey);
+    }
+  });
+});

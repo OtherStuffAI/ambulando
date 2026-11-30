@@ -44,9 +44,8 @@ recreating an already acknowledged request even after reconciliation.
 New-thread rows are excluded from automatic reconnect retries because their
 composer remains editable. The existing failed-message Resend action sends the
 identified original command and preserves the current composer. After reload,
-that durable failed row can still be retried, although the separate composer
-text/title/attachment draft remains in memory and is not restored across page
-reload. Newer current or saved composer edits made during transport are not
+that durable failed row can still be retried. The separate composer now has a
+local recovery journal described below. Newer current or saved composer edits made during transport are not
 cleared when the original message is accepted. No destructive discard or resend
 as a new command flow is introduced.
 
@@ -54,3 +53,26 @@ Voice notes still use the subsequent attachment path; replaying the text command
 does not recover a missing voice upload. No complete frozen voice outbox is
 claimed. Native
 whole-thread restoration and live cross-client/agent acceptance remain separate.
+
+
+## New-thread composer recovery
+
+Dexie version 49 adds the local-only `chat_composer_drafts` journal. It is not a
+sync family and survives sync-state resets. Its key includes database, backend,
+app, workspace, signed-in actor and composer destination. Text, title, selected
+mentions and request identity recover when reopening Create thread after reload.
+Captured writes serialize and compare revisions, so stale windows cannot replace
+another window's saved draft. Late restores cannot overwrite live typing or a
+changed account/database/generation. Storage failures retain the open composer
+and report the missing local save. Closing the modal does not cancel its queued
+write; accepted-send cleanup only removes the matching original snapshot.
+
+Uploaded file references can recover without copying File objects or Blob URLs.
+Unuploaded files and voice bytes are not stored in this journal: after reload,
+explicit failed-attachment placeholders block Send until removed and reattached.
+Existing pasted-text byte recovery can replace its matching placeholder. These
+markers never claim an upload succeeded. Frozen message commands remain separate
+and unchanged; attachment snapshots whose transient fields differ after recovery
+may require the original failed message's Resend action. This is not a complete
+voice outbox or cross-device composer sync. A tab closed before IndexedDB commits
+cannot guarantee recovery of its final keystroke.

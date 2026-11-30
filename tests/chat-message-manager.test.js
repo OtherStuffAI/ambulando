@@ -5861,3 +5861,53 @@ it('keeps an explicitly retryable first message when navigation wins the durable
     expect(createTowerPgMessageFromLocal).not.toHaveBeenCalled();
   } finally { release(); transaction.mockRestore(); await deleteWorkspaceDb(key); }
 });
+
+it.each([false, true])('clears the accepted composer journal through real send orchestration (navigate=%s)', async navigate => {
+  const key = `journal-send-${navigate}`;
+  await openWorkspaceDb(key).open(); await clearRuntimeData(); isTowerPgBackendMode.mockReturnValue(true);
+  let finish;
+  createTowerPgMessageFromLocal.mockImplementation((_store, row) => new Promise(resolve => {
+    finish = () => resolve({ ...row, record_id: 'accepted', pg_thread_id: 'thread', sync_status: 'synced' });
+  }));
+  const s = createStore({ session: { npub: 'viewer' }, currentWorkspaceKey: key,
+    currentWorkspace: { workspaceId: 'workspace', directHttpsUrl: 'http://localhost:3100' },
+    selectedChannelId: 'channel', channels: [{ record_id: 'channel' }], deckThreadComposerOpen: true,
+    deckThreadComposerChannelId: 'channel', threadInput: 'Original text', threadTitleDraft: 'Original title',
+    deckThreadCreateRequestId: 'request', threadFileDrafts: [] });
+  try {
+    const sending = s.sendMessage({ composerContext: 'thread-create', clientRequestId: 'request', threadTitle: 'Original title', returnMessage: true });
+    await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+    await vi.waitFor(async () => expect(await messageDb.getWorkspaceDb().chat_composer_drafts.count()).toBe(1));
+    if (navigate) {
+      s.deckThreadComposerOpen = false; s.selectedChannelId = 'other'; s.channelSelectionGeneration = 1;
+    }
+    finish(); expect((await sending).record_id).toBe('accepted');
+    await vi.waitFor(async () => expect(await messageDb.getWorkspaceDb().chat_composer_drafts.count()).toBe(0));
+  } finally { await deleteWorkspaceDb(key); }
+});
+
+it.each(['typing', 'navigation'])('rechecks %s after accepted-journal deletion yields', async change => {
+  const key = `journal-clear-race-${change}`;
+  await openWorkspaceDb(key).open(); await clearRuntimeData(); isTowerPgBackendMode.mockReturnValue(true);
+  createTowerPgMessageFromLocal.mockImplementation(async (_store, row) => ({ ...row, record_id: 'accepted', pg_thread_id: 'thread', sync_status: 'synced' }));
+  const s = createStore({ session: { npub: 'viewer' }, currentWorkspaceKey: key,
+    currentWorkspace: { workspaceId: 'workspace', directHttpsUrl: 'http://localhost:3100' },
+    selectedChannelId: 'channel', channels: [{ record_id: 'channel' }], deckThreadComposerOpen: true,
+    deckThreadComposerChannelId: 'channel', threadInput: 'Original text', threadTitleDraft: 'Original title',
+    deckThreadCreateRequestId: 'request', threadFileDrafts: [] });
+  const table = messageDb.getWorkspaceDb().chat_composer_drafts, remove = table.delete.bind(table);
+  const spy = vi.spyOn(table, 'delete').mockImplementation(async id => {
+    const result = await remove(id);
+    s.threadTitleDraft = 'Newer title'; s.threadInput = 'Newer input';
+    if (change === 'navigation') { s.selectedChannelId = 'other'; s.channelSelectionGeneration = 1; }
+    return result;
+  });
+  try {
+    const result = await s.sendMessage({ composerContext: 'thread-create', clientRequestId: 'request', threadTitle: 'Original title', returnMessage: true });
+    expect(change === 'typing' ? result : result.record_id).toBe(change === 'typing' ? false : 'accepted');
+    expect(s.threadInput).toBe('Newer input'); expect(s.threadTitleDraft).toBe('Newer title');
+    if (change === 'typing') {
+      await vi.waitFor(async () => expect((await table.toArray())[0]?.value.value).toBe('Newer input'));
+    }
+  } finally { spy.mockRestore(); await deleteWorkspaceDb(key); }
+});

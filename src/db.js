@@ -400,6 +400,9 @@ function* workspaceDbRegistration(workspaceDbKey, db = new Dexie(`wingman-fd-ws-
   // state row per (backend, app, workspace, actor) holding cursor and unsent intent.
   db.version(48).stores({ wiki_creation_intents: '&key, sourceId' });
   yield;
+  // Local composer journal survives sync cursor resets; never sent to Tower.
+  db.version(49).stores({ chat_composer_drafts: '&key' });
+  yield;
   db.version(47).stores({ notification_items: '&key, context, [context+occurred_ms]', notification_inbox: '&key, context' });
   yield;
   db.version(37).stores({ hosting_billing: '&key' });
