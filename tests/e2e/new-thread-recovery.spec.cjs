@@ -95,6 +95,26 @@ for (const width of [390, 1120]) test(`new-thread composer recovers after actual
   await expect(editor.locator('[data-mention-token]')).toHaveCount(1);
   await expect(dialog.getByPlaceholder('Thread title')).toHaveValue('Recovered title');
   expect(await page.evaluate(() => Alpine.store('chat').deckThreadCreateRequestId)).toBe(requestId);
+  // Completed voice uploads recover as the same ready recording, without
+  // retaining recorder bytes or origin-bound object URLs.
+  const voice = { draft_id: '00000000-0000-4000-8000-000000000010', kind: 'audio', title: 'Uploaded voice review',
+    storage_object_id: '00000000-0000-4000-8000-000000000011', mime_type: 'audio/webm;codecs=opus',
+    duration_seconds: 3.5, size_bytes: 1200, media_encryption: null, transcript_status: 'pending', transcript_preview: null };
+  await page.evaluate(async voice => {
+    const s = Alpine.store('chat');
+    s.setAudioDraftsForContext('thread', [{ ...voice, blob: new Blob(['private']), preview_url: 'blob:private' }]);
+    await s.persistNewThreadDraft();
+  }, voice);
+  await initialize();
+  await expect(dialog.getByText(voice.title, { exact: true })).toBeVisible();
+  expect(await page.evaluate(() => Alpine.store('chat').threadAudioDrafts)).toEqual([voice]);
+  expect(await page.evaluate(async () => JSON.stringify(await window.draftTestDb.rows()))).not.toContain('private');
+  await expect(dialog.getByRole('button', { name: 'Start thread', exact: true })).toBeEnabled();
+  await dialog.locator('.audio-card-remove').click();
+  await expect(dialog.getByText(voice.title, { exact: true })).toBeHidden();
+  await expect.poll(() => page.evaluate(async () => (await window.draftTestDb.rows())[0]?.value.audioDrafts.length)).toBe(0);
+  await initialize();
+  await expect(dialog.getByText(voice.title, { exact: true })).toBeHidden();
   // A missing raw attachment remains an actionable item and blocks Start.
   await page.evaluate(async () => {
     const s = Alpine.store('chat');

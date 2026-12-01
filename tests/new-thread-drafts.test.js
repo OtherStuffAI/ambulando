@@ -18,7 +18,7 @@ function store() {
   };
   s.restoreChatComposerDraft = () => {
     const d = s.chatComposerDrafts[s.getChatComposerDraftKey()];
-    Object.assign(s, { threadInput: d.value, threadTitleDraft: d.title, deckThreadCreateRequestId: d.requestId, threadFileDrafts: d.fileDrafts });
+    Object.assign(s, { threadInput: d.value, threadTitleDraft: d.title, deckThreadCreateRequestId: d.requestId, threadFileDrafts: d.fileDrafts, threadAudioDrafts: d.audioDrafts });
   };
   return s;
 }
@@ -144,4 +144,73 @@ it('drains a dismissed composer write before its workspace database closes', asy
   const s = await setup(); const writing = persistNewThreadDraft(s); s.deckThreadComposerOpen = false;
   expect(await flushNewThreadDrafts(s)).toBe(true); expect(await writing).toBe(true);
   expect((await getWorkspaceDb().chat_composer_drafts.toArray())[0].value.value).toBe('original');
+});
+
+const uploadedVoice = () => ({ draft_id: '00000000-0000-4000-8000-000000000010', kind: 'audio', title: 'Reviewed recording',
+  storage_object_id: '00000000-0000-4000-8000-000000000011', mime_type: 'audio/webm;codecs=opus',
+  duration_seconds: 3.5, size_bytes: 1200, media_encryption: null, transcript_status: 'pending', transcript_preview: null });
+
+it('recovers completed uploaded voice intent exactly, excluding transient fields', async () => {
+  const s = await setup(); const voice = uploadedVoice();
+  s.threadAudioDrafts = [{ ...voice, blob: new Blob(['private']), preview_url: 'blob:private', upload_url: 'https://private' }];
+  await persistNewThreadDraft(s);
+  const row = (await getWorkspaceDb().chat_composer_drafts.toArray())[0];
+  expect(row.schemaVersion).toBe(2); expect(JSON.stringify(row)).not.toContain('private');
+  const fresh = store(); expect(await restoreNewThreadDraft(fresh)).toBe(true);
+  expect(fresh.threadAudioDrafts).toEqual([voice]); expect(fresh.threadFileDrafts).toEqual([]);
+  expect(fresh.error).toBeUndefined();
+  // Clearing is based on the exact recovered media, just like text/title.
+  expect(await clearNewThreadDraft(fresh, fresh.chatComposerDrafts[fresh.getChatComposerDraftKey()])).toBe(true);
+  expect(await getWorkspaceDb().chat_composer_drafts.count()).toBe(0);
+});
+
+it('retains known encrypted audio metadata without unknown nested fields', async () => {
+  const s = await setup(); const encryption = { scheme: 'aes-gcm', key_b64: btoa('k'.repeat(32)), iv_b64: btoa('i'.repeat(12)) };
+  s.threadAudioDrafts = [{ ...uploadedVoice(), media_encryption: { ...encryption, blob: 'private' } }];
+  await persistNewThreadDraft(s); const fresh = store(); await restoreNewThreadDraft(fresh);
+  expect(fresh.threadAudioDrafts[0].media_encryption).toEqual(encryption);
+  expect(JSON.stringify((await getWorkspaceDb().chat_composer_drafts.toArray())[0])).not.toContain('private');
+});
+
+it.each([
+  { storage_object_id: '' }, { storage_object_id: 'blob:invalid' }, { draft_id: null }, { kind: 'file' },
+  { title: {} }, { mime_type: 'text/plain' }, { mime_type: 'audio/webm\n' },
+  { size_bytes: 0 }, { size_bytes: '1200' }, { size_bytes: -1 }, { size_bytes: Infinity },
+  { duration_seconds: -1 }, { duration_seconds: '3' }, { duration_seconds: NaN },
+  { media_encryption: {} }, { media_encryption: { scheme: 'aes-gcm', key_b64: 'bad', iv_b64: 'bad' } },
+  { transcript_status: 'uploading' }, { transcript_preview: {} }, { status: 'uploading' }, { recovery_missing: true },
+])('keeps incomplete/corrupt media actionable rather than recoverable (%j)', async patch => {
+  const s = await setup(); s.threadAudioDrafts = [{ ...uploadedVoice(), ...patch }];
+  await persistNewThreadDraft(s); const fresh = store(); await restoreNewThreadDraft(fresh);
+  expect(fresh.threadAudioDrafts).toEqual([]);
+  expect(fresh.threadFileDrafts).toEqual([expect.objectContaining({ status: 'error', recovery_missing: true })]);
+  expect(fresh.error).toContain('not recovered');
+});
+
+it('revalidates media corrupted on disk and preserves a legacy missing-voice marker', async () => {
+  const s = await setup(); s.threadAudioDrafts = [uploadedVoice()]; await persistNewThreadDraft(s);
+  const table = getWorkspaceDb().chat_composer_drafts; const row = (await table.toArray())[0];
+  row.value.audioDrafts[0].size_bytes = null; await table.put(row);
+  const fresh = store(); await restoreNewThreadDraft(fresh);
+  expect(fresh.threadAudioDrafts).toEqual([]); expect(fresh.threadFileDrafts[0].recovery_missing).toBe(true);
+  row.schemaVersion = 1; row.value.audioDrafts = []; row.value.fileDrafts = fresh.threadFileDrafts; await table.put(row);
+  const legacy = store(); expect(await restoreNewThreadDraft(legacy)).toBe(true);
+  expect(legacy.threadAudioDrafts).toEqual([]); expect(legacy.threadFileDrafts).toEqual(fresh.threadFileDrafts);
+});
+
+it('does not clear newer recordings or apply a late restore over a new recording', async () => {
+  const s = await setup(); s.threadAudioDrafts = [uploadedVoice()]; await persistNewThreadDraft(s);
+  const original = { ...s.chatComposerDrafts[s.getChatComposerDraftKey()], value: s.threadInput, title: s.threadTitleDraft,
+    titleManuallyEdited: true, requestId: 'request', mentions: s.selectedAgentMentionsByComposer.thread,
+    fileDrafts: [], audioDrafts: s.threadAudioDrafts };
+  const other = store(); await restoreNewThreadDraft(other);
+  other.threadAudioDrafts = [{ ...uploadedVoice(), draft_id: '00000000-0000-4000-8000-000000000012' }];
+  await persistNewThreadDraft(other); expect(await clearNewThreadDraft(s, original)).toBe(false);
+  const fresh = store(); const table = getWorkspaceDb().chat_composer_drafts;
+  const get = table.get.bind(table); let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const spy = vi.spyOn(table, 'get').mockImplementation(async key => { await held; return get(key); });
+  const restoring = restoreNewThreadDraft(fresh); await Promise.resolve();
+  fresh.threadAudioDrafts = [{ ...uploadedVoice(), title: 'New live recording' }]; release();
+  expect(await restoring).toBe(false); expect(fresh.threadAudioDrafts[0].title).toBe('New live recording'); spy.mockRestore();
 });

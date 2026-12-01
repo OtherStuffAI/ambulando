@@ -67,12 +67,30 @@ changed account/database/generation. Storage failures retain the open composer
 and report the missing local save. Closing the modal does not cancel its queued
 write; accepted-send cleanup only removes the matching original snapshot.
 
-Uploaded file references can recover without copying File objects or Blob URLs.
-Unuploaded files and voice bytes are not stored in this journal: after reload,
-explicit failed-attachment placeholders block Send until removed and reattached.
+Uploaded file and completed voice references can recover without copying File
+objects, recorder bytes or Blob URLs. Journal format 2 retains a completed voice
+upload's draft/storage identity, title, audio MIME type, duration, byte count,
+known encryption metadata and pending transcription intent. It validates this
+shape both before persistence and on recovery; incomplete or corrupt media becomes
+an explicit failed-attachment placeholder that blocks Send until removed and
+reattached. Format 1 missing-voice placeholders remain missing: the client never
+guesses an uploaded reference from them. Older clients reject format 2 rather
+than silently sending an unsupported recovered draft. Unknown formats retain the
+saved row and report that recovery is unavailable.
+
+Raw/unuploaded files and recordings are not stored in this journal.
 Existing pasted-text byte recovery can replace its matching placeholder. These
 markers never claim an upload succeeded. Frozen message commands remain separate
 and unchanged; attachment snapshots whose transient fields differ after recovery
 may require the original failed message's Resend action. This is not a complete
 voice outbox or cross-device composer sync. A tab closed before IndexedDB commits
 cannot guarantee recovery of its final keystroke.
+
+
+A normal unchanged recovered Send uses the existing subsequent audio-note
+materialization against the accepted message/thread IDs. It does not re-upload
+the recording. This is local draft recovery, not a frozen audio command or atomic
+message-plus-audio outbox. If newer composer edits win after text acceptance, the
+existing Send path can return before audio materialization; retained recordings
+remain pending in that draft. Audio upload/materialization failures, interrupted
+post-message work and live multi-client acceptance remain separate limitations.

@@ -31,6 +31,33 @@ function fileReference(file, index) {
   if (file.status === 'ready' && file.storage_object_id && !file.recovery_missing) return { ...result, draft_id: file.draft_id || `saved-file-${index}`, status: 'ready', preview_url: '' };
   return { ...result, draft_id: file.draft_id || `missing-file-${index}`, status: 'error', error: missingMessage, recovery_missing: true };
 }
+// Only completed uploads enter the audio draft list. Recover their reference,
+// never recorder bytes, upload URLs or arbitrary extension fields.
+function audioReference(note) {
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (!note || note.kind !== 'audio' || !uuid.test(note.draft_id) || !uuid.test(note.storage_object_id)
+    || typeof note.title !== 'string' || typeof note.mime_type !== 'string'
+    || !/^audio\/[a-z0-9.+-]+(?:;[a-z0-9= .,+-]+)?$/i.test(note.mime_type)
+    || !Number.isSafeInteger(note.size_bytes) || note.size_bytes <= 0
+    || !(note.duration_seconds === null || (Number.isFinite(note.duration_seconds) && note.duration_seconds > 0))
+    || note.transcript_status !== 'pending' || note.transcript_preview !== null
+    || (note.status !== undefined && note.status !== 'ready') || note.recovery_missing) return null;
+  const encryption = note.media_encryption;
+  if (encryption !== null && (!encryption || encryption.scheme !== 'aes-gcm'
+    || typeof encryption.key_b64 !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(encryption.key_b64)
+    || typeof encryption.iv_b64 !== 'string' || !/^[A-Za-z0-9+/]{16}$/.test(encryption.iv_b64))) return null;
+  return {
+    draft_id: note.draft_id, kind: 'audio', title: note.title, storage_object_id: note.storage_object_id,
+    mime_type: note.mime_type, duration_seconds: note.duration_seconds, size_bytes: note.size_bytes,
+    media_encryption: encryption === null ? null : { scheme: 'aes-gcm', key_b64: encryption.key_b64, iv_b64: encryption.iv_b64 },
+    transcript_status: note.transcript_status, transcript_preview: null,
+  };
+}
+function missingAudio(note, index) {
+  return { draft_id: typeof note?.draft_id === 'string' ? note.draft_id : `missing-voice-${index}`,
+    kind: 'file', filename: typeof note?.title === 'string' ? note.title : 'Voice recording',
+    status: 'error', error: missingMessage, recovery_missing: true };
+}
 function snapshot(store, draft = null) {
   const live = draft ? null : readLiveChatDraft(store, 'thread', store.getChatComposerDraftKey('thread'));
   const source = draft || {
@@ -42,11 +69,9 @@ function snapshot(store, draft = null) {
     value: String(source.value || ''), title: String(source.title || ''), titleManuallyEdited: Boolean(source.titleManuallyEdited),
     requestId: String(source.requestId || ''),
     mentions: (source.mentions || []).map(({ type, npub, label }) => ({ type, npub, label })),
-    fileDrafts: [...(source.fileDrafts || []).map(fileReference), ...(source.audioDrafts || []).map((note, index) => ({
-      draft_id: note.draft_id || `missing-voice-${index}`, kind: 'file', filename: note.title || 'Voice recording',
-      status: 'error', error: missingMessage, recovery_missing: true,
-    }))],
-    audioDrafts: [],
+    fileDrafts: [...(source.fileDrafts || []).map(fileReference), ...(source.audioDrafts || []).flatMap((note, index) =>
+      audioReference(note) ? [] : [missingAudio(note, index)])],
+    audioDrafts: (source.audioDrafts || []).map(audioReference).filter(Boolean),
   };
 }
 function report(store, captured, error) {
@@ -76,7 +101,7 @@ export function persistNewThreadDraft(store) {
     const prior = await c.db.chat_composer_drafts.get(c.key);
     if ((prior?.revision || null) !== c.state.revision) throw Error('Another window has a newer saved draft. Reopen it before replacing it.');
     const revision = crypto.randomUUID();
-    await c.db.chat_composer_drafts.put({ key: c.key, revision, schemaVersion: 1, value });
+    await c.db.chat_composer_drafts.put({ key: c.key, revision, schemaVersion: 2, value });
     c.state.revision = revision;
     return true;
   });
@@ -97,15 +122,19 @@ export async function restoreNewThreadDraft(store) {
     if (memory && row && JSON.stringify(snapshot(store, memory)) !== JSON.stringify(row.value) && row.revision !== c.state.revision) throw Error('Another window has a newer saved draft. Your current edits are kept here.');
     c.state.revision = row?.revision || null;
     if (!row) return false;
-    if (row.schemaVersion !== 1 || !row.value || typeof row.value.value !== 'string' || typeof row.value.title !== 'string'
+    if (![1, 2].includes(row.schemaVersion) || !row.value || typeof row.value.value !== 'string' || typeof row.value.title !== 'string'
       || typeof row.value.requestId !== 'string' || !row.value.requestId || !Array.isArray(row.value.mentions)
       || !Array.isArray(row.value.fileDrafts) || row.value.fileDrafts.some(file => !file || typeof file.draft_id !== 'string'
         || !['ready', 'error'].includes(file.status)) || !Array.isArray(row.value.audioDrafts)) throw Error('The saved draft format is unavailable. Keep this window open.');
     // A dismissed/reopened modal already has a newer in-memory draft.
     if (store.chatComposerDrafts?.[c.draftKey]) return false;
-    store.chatComposerDrafts = { ...(store.chatComposerDrafts || {}), [c.draftKey]: row.value };
+    // Revalidate durable media at read time too. Legacy journals contain only
+    // missing-voice markers; they cannot establish a completed audio upload.
+    const recovered = snapshot(store, { ...row.value, audioDrafts: row.schemaVersion === 2 ? row.value.audioDrafts : [] });
+    if (row.schemaVersion === 1 && row.value.audioDrafts.length) throw Error('The saved draft format is unavailable. Keep this window open.');
+    store.chatComposerDrafts = { ...(store.chatComposerDrafts || {}), [c.draftKey]: recovered };
     store.restoreChatComposerDraft('thread');
-    if (row.value.fileDrafts?.some(file => file.recovery_missing)) store.error = missingMessage;
+    if (recovered.fileDrafts.some(file => file.recovery_missing)) store.error = missingMessage;
     return true;
   } catch (error) { report(store, c, error); return false; }
 }

@@ -6061,6 +6061,13 @@
       "label": "Draft recovery validation checkpoint",
       "noUserVisibleChanges": true,
       "notes": []
+    },
+    {
+      "buildNumber": 2775,
+      "label": "Recover uploaded voice drafts",
+      "notes": [
+        "New-thread drafts recover completed voice uploads after reload, keeping the same recording reference and media details. Incomplete recordings remain visible as failed attachments until removed and reattached."
+      ]
     }
   ]
 }

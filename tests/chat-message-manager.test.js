@@ -5911,3 +5911,44 @@ it.each(['typing', 'navigation'])('rechecks %s after accepted-journal deletion y
     }
   } finally { spy.mockRestore(); await deleteWorkspaceDb(key); }
 });
+
+
+it.each([false, true])('sends recovered uploaded voice intent and preserves a new recording during cleanup (newer=%s)', async newer => {
+  const key = `journal-voice-send-${newer}`;
+  await openWorkspaceDb(key).open(); await clearRuntimeData(); isTowerPgBackendMode.mockReturnValue(true);
+  const voice = { draft_id: '00000000-0000-4000-8000-000000000010', kind: 'audio', title: 'Original recording',
+    storage_object_id: '00000000-0000-4000-8000-000000000011', mime_type: 'audio/webm;codecs=opus',
+    duration_seconds: 3.5, size_bytes: 1200, media_encryption: null, transcript_status: 'pending', transcript_preview: null };
+  const seed = { session: { npub: 'viewer' }, currentWorkspaceKey: key,
+    currentWorkspace: { workspaceId: 'workspace', directHttpsUrl: 'http://localhost:3100' },
+    selectedChannelId: 'channel', channels: [{ record_id: 'channel' }], deckThreadComposerOpen: true,
+    deckThreadComposerChannelId: 'channel', threadInput: 'Original text', threadTitleDraft: 'Original title',
+    deckThreadCreateRequestId: 'request', threadFileDrafts: [] };
+  const initial = createStore({ ...seed, threadAudioDrafts: [voice] });
+  await initial.persistNewThreadDraft();
+  const s = createStore(seed); expect(await s.restoreNewThreadDraft()).toBe(true);
+  expect(s.threadAudioDrafts).toEqual([voice]);
+  createTowerPgMessageFromLocal.mockImplementation(async (_store, row) => ({ ...row, record_id: 'accepted', pg_thread_id: 'thread', sync_status: 'synced' }));
+  s.materializeAudioDrafts = vi.fn(async () => ({ attachments: [{ kind: 'audio', audio_note_record_id: 'audio', title: voice.title }] }));
+  const table = messageDb.getWorkspaceDb().chat_composer_drafts, remove = table.delete.bind(table);
+  const nextVoice = { ...voice, draft_id: '00000000-0000-4000-8000-000000000012', title: 'New recording' };
+  const spy = vi.spyOn(table, 'delete').mockImplementation(async id => {
+    const result = await remove(id);
+    if (newer) { s.threadAudioDrafts = [voice, nextVoice]; s.saveChatComposerDraft('thread'); }
+    return result;
+  });
+  try {
+    const result = await s.sendMessage({ composerContext: 'thread-create', clientRequestId: 'request', threadTitle: 'Original title', returnMessage: true });
+    if (newer) {
+      expect(result).toBe(false); expect(s.threadAudioDrafts).toEqual([voice, nextVoice]);
+      await vi.waitFor(async () => expect((await table.toArray())[0]?.value.audioDrafts).toEqual([voice, nextVoice]));
+      expect(s.error).toContain('newer draft');
+      // Existing early return leaves audio pending when a newer draft wins.
+      expect(s.materializeAudioDrafts).not.toHaveBeenCalled();
+    } else {
+      expect(result).toMatchObject({ record_id: 'accepted', attachments: [expect.objectContaining({ audio_note_record_id: 'audio' })] });
+      expect(s.materializeAudioDrafts).toHaveBeenCalledWith(expect.objectContaining({ drafts: [voice], target_record_id: 'accepted', channelId: 'channel', threadId: 'thread' }));
+      expect(s.threadAudioDrafts).toEqual([]); expect(await table.count()).toBe(0);
+    }
+  } finally { spy.mockRestore(); await deleteWorkspaceDb(key); }
+});
