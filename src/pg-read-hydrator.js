@@ -1,4 +1,6 @@
 import { decodeDocumentContent } from './docs/stored-content.js';
+import { markE1Row } from './e1/row-fields.js';
+import { primeE1ExpectationsForStore } from './e1/workspace-mode.js';
 import { createDiagnosticOperation, finishDiagnosticOperation, emitDiagnostic } from './diagnostics-events.js';
 import { resolveTowerPgWorkspaceContext } from './pg-workspace-context.js';
 export { resolveTowerPgWorkspaceContext } from './pg-workspace-context.js';
@@ -621,7 +623,7 @@ export function mapPgMessageToLocal(message, {
   const metadata = Array.isArray(message?.mentions)
     ? { ...sourceMetadata, mentions: message.mentions }
     : sourceMetadata;
-  return {
+  return markE1Row('message', {
     record_id: recordId,
     owner_npub: trimText(workspaceOwnerNpub),
     channel_id: trimText(message?.channel_id),
@@ -661,6 +663,23 @@ export function mapPgMessageToLocal(message, {
     pg_inherited: message?.inherited === true,
     read_only: message?.read_only === true || message?.inherited === true,
     pg_metadata: metadata,
+  }, message);
+}
+
+/** Task fields carried in record metadata (clear for plaintext rows, decrypted for E1 rows). */
+export function taskMetadataFields(metadata = {}, parentTaskId = null) {
+  return {
+    board_order: Number.isFinite(Number(metadata.board_order)) ? Number(metadata.board_order) : null,
+    parent_task_id: trimText(parentTaskId || metadata.parent_task_id) || null,
+    scheduled_for: trimText(metadata.scheduled_for) || null,
+    tags: typeof metadata.tags === 'string' ? metadata.tags : '',
+    predecessor_task_ids: Array.isArray(metadata.predecessor_task_ids) ? metadata.predecessor_task_ids : null,
+    flow_id: trimText(metadata.flow_id) || null,
+    flow_run_id: trimText(metadata.flow_run_id) || null,
+    flow_step: trimText(metadata.flow_step) || null,
+    source_links: Array.isArray(metadata.source_links) ? metadata.source_links : [],
+    references: Array.isArray(metadata.references) ? metadata.references : [],
+    deliverable_links: Array.isArray(metadata.deliverable_links) ? metadata.deliverable_links : [],
   };
 }
 
@@ -674,7 +693,7 @@ export function mapPgTaskToLocal(task, {
     ? task.metadata
     : {};
   const assignedToNpubs = normalizePgTaskAssignmentNpubs(task, actorNpubByActorId);
-  return {
+  return markE1Row('task', {
     record_id: trimText(task?.id || task?.record_id),
     pg_attention: task?.attention || null,
     activity_version: activityVersion(task?.activity_version),
@@ -683,13 +702,10 @@ export function mapPgTaskToLocal(task, {
     description: trimText(task?.description),
     state: trimText(task?.state) || 'new',
     priority: trimText(task?.priority) || 'sand',
-    board_order: Number.isFinite(Number(metadata.board_order)) ? Number(metadata.board_order) : null,
-    parent_task_id: trimText(task?.parent_task_id || metadata.parent_task_id) || null,
+    ...taskMetadataFields(metadata, task?.parent_task_id),
     board_group_id: null,
     assigned_to_npubs: assignedToNpubs,
     assigned_to_npub: assignedToNpubs[0] || null,
-    scheduled_for: trimText(metadata.scheduled_for) || null,
-    tags: typeof metadata.tags === 'string' ? metadata.tags : '',
     scope_id: scopeId || null,
     scope_l1_id: scopeId || null,
     scope_l2_id: null,
@@ -697,13 +713,6 @@ export function mapPgTaskToLocal(task, {
     scope_l4_id: null,
     scope_l5_id: null,
     scope_policy_group_ids: null,
-    predecessor_task_ids: Array.isArray(metadata.predecessor_task_ids) ? metadata.predecessor_task_ids : null,
-    flow_id: trimText(metadata.flow_id) || null,
-    flow_run_id: trimText(metadata.flow_run_id) || null,
-    flow_step: trimText(metadata.flow_step) || null,
-    source_links: Array.isArray(metadata.source_links) ? metadata.source_links : [],
-    references: Array.isArray(metadata.references) ? metadata.references : [],
-    deliverable_links: Array.isArray(metadata.deliverable_links) ? metadata.deliverable_links : [],
     shares: [],
     group_ids: [],
     sync_status: 'synced',
@@ -724,7 +733,7 @@ export function mapPgTaskToLocal(task, {
       || trimText(actorNpubByActorId.get(trimText(task?.updated_by_actor_id))),
     pg_metadata: metadata,
     pg_client_record_id: trimText(metadata.client_record_id),
-  };
+  }, task);
 }
 
 export function mergePgHydratedTasksWithLocal(hydratedTasks = [], localTasks = []) {
@@ -863,7 +872,7 @@ export function mapPgDocToLocal(doc, { workspaceOwnerNpub } = {}) {
     ? doc.canonical_version
     : {};
   const canonicalRowVersion = rowVersion(canonicalVersion.row_version || doc?.row_version || doc?.version);
-  return {
+  return markE1Row('doc', {
     record_id: recordId,
     pg_attention: doc?.attention || null,
     activity_version: activityVersion(doc?.activity_version),
@@ -916,10 +925,10 @@ export function mapPgDocToLocal(doc, { workspaceOwnerNpub } = {}) {
       ? Number(canonicalVersion.size_bytes)
       : (Number.isFinite(Number(storageObject.size_bytes)) ? Number(storageObject.size_bytes) : null),
     pg_metadata: metadata,
-  };
+  }, doc);
 }
 
-function resolveStoredDocumentContent(raw, fallback = {}) {
+export function resolveStoredDocumentContent(raw, fallback = {}) {
   try {
     const model = decodeDocumentContent(raw, { allowLegacyModel: true });
     if (model) {
@@ -951,7 +960,7 @@ function resolveStoredDocumentContent(raw, fallback = {}) {
 
 async function hydratePgDocStorageContent(row, deps = {}) {
   const objectId = trimText(row?.content_storage_object_id);
-  if (!objectId || row?.pg_record_type !== 'doc') return row;
+  if (!objectId || row?.pg_record_type !== 'doc' || row?.pg_e1 || row?.e1_unsigned) return row;
   const readStorageObject = deps.downloadStorageObject || downloadStorageObject;
   try {
     const bytes = await readStorageObject(objectId);
@@ -977,6 +986,9 @@ async function hydratePgDocStorageContents(rows, deps = {}) {
 }
 
 async function hydratePgDocBodyContent(row, bodyResult = null) {
+  // Encrypted bodies are verified and decrypted by the E1 pass, never decoded here;
+  // unsigned bodies in an expected-encrypted workspace are never decoded at all.
+  if (row?.pg_e1 || row?.e1_unsigned) return row;
   const encoded = trimText(bodyResult?.body?.base64_data);
   if (!encoded) return hydratePgDocStorageContent(row);
   try {
@@ -1474,6 +1486,8 @@ function mapPgSyncGroup(group = {}, workspaceOwnerNpub = '') {
 }
 
 export async function hydrateTowerPgSyncBundle(store, bundle = {}, deps = {}) {
+  // Mappers quarantine unsigned rows of expected-encrypted workspaces before Dexie.
+  await primeE1ExpectationsForStore(store);
   if (bundle.auxiliary_sync_action) return (await import('./pg-priority-sync.js')).commitAuxiliarySyncState(bundle.auxiliary_sync_action);
   if (bundle.large_record_action) return (await import('./pg-large-records.js')).materializeLargeRecord(store, bundle.large_record_action, bundle.local_apply_options);
   if (bundle.device_lock) return (await import('./pg-device-checkpoints.js')).commitDeviceLease(bundle.device_lock);
@@ -2852,6 +2866,7 @@ export async function hydrateTowerPgChannel(store, channelId, deps = {}) {
 }
 
 export async function hydrateTowerPgDoc(store, docId, deps = {}) {
+  await primeE1ExpectationsForStore(store);
   const context = resolveTowerPgWorkspaceContext(store);
   const recordId = trimText(docId);
   if (!context.workspaceId || !context.workspaceOwnerNpub || !context.baseUrl || !recordId) return null;
@@ -2881,9 +2896,11 @@ export async function hydrateTowerPgDoc(store, docId, deps = {}) {
     canonical_version: result?.canonical_version || doc.canonical_version || null,
   }, { workspaceOwnerNpub: context.workspaceOwnerNpub });
   if (!row.record_id) return null;
-  const hydrated = result?.body
-    ? await hydratePgDocBodyContent(row, result)
-    : await hydratePgDocStorageContent(row, deps);
+  const hydrated = row.pg_e1
+    ? await (await import('./e1/materialize.js')).decryptE1DocumentForHydration(row, result, { sessionNpub: store?.session?.npub, ...deps })
+    : result?.body
+      ? await hydratePgDocBodyContent(row, result)
+      : await hydratePgDocStorageContent(row, deps);
   if (hydrated.content_sha256_hex && !hydrated.pg_canonical_body_sha256_hex) {
     hydrated.pg_canonical_body_sha256_hex = hydrated.content_sha256_hex;
   }

@@ -1,4 +1,5 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
+
 const sign = vi.hoisted(() => vi.fn(async (url, method, body) => `reader ${method} ${url} ${body ? JSON.stringify(body) : ''}`));
 const workspaceSign = vi.hoisted(() => vi.fn(() => 'must-not-use-workspace-key'));
 vi.mock('../src/auth/nostr.js', () => ({ createNip98AuthHeader: sign, createNip98AuthHeaderForSecret: workspaceSign }));
@@ -8,6 +9,11 @@ import { openWorkspaceDb } from '../src/db.js';
 import { prepareFeedCommand } from '../src/feed/tower.js';
 import { TowerSyncService } from '../src/tower-sync-service.js';
 import { feedContextKey, feedRowKey } from '../src/feed/store.js';
+import { installLegacyStandardWorkspaceGate } from './helpers/e1-standard-workspace.js';
+
+// Pre-E1 API suite: workspaces resolve through the real E1 resolver and central
+// gate from an explicit legacy-standard capability statement.
+installLegacyStandardWorkspaceGate();
 let db;
 beforeEach(async () => { db = await openWorkspaceDb(`feed-api-${crypto.randomUUID()}`); });
 afterEach(async () => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.clearAllMocks(); await db.delete(); });

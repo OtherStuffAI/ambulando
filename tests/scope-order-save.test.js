@@ -1,4 +1,11 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+
+// Pre-E1 suite: every workspace here is an explicitly resolved standard workspace.
+// E1 state resolution and the central request gate are covered by tests/e1-*.test.js.
+vi.mock('../src/e1/workspace-mode.js', async (importOriginal) => ({
+  ...(await importOriginal()),
+  resolveWorkspaceE1State: async () => ({ state: 'standard', source: 'test_standard_workspace' }),
+}));
 import { liveQuery } from 'dexie';
 const auth = vi.hoisted(() => ({ reader: vi.fn(async () => 'reader-auth'), owner: vi.fn(async () => 'owner-auth') }));
 vi.mock('../src/auth/nostr.js', () => ({ createNip98AuthHeader: auth.reader, createNip98AuthHeaderForSecret: auth.owner }));

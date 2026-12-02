@@ -1,0 +1,8 @@
+{
+  "contract": "ambulando-e1-private-payloads",
+  "version": 1,
+  "note": "Synthetic plaintext payloads (the bytes inside an E1 container). Identities are synthetic test keys.",
+  "message": "{\"v\":1,\"family\":\"message\",\"body\":\"Please review @[Helper](mention:agent:npub183e2mk60muy6l98se9xhl6f28p48uux03gwctytrs6aj2dw8kxcsw0rcm2) today\",\"mentions\":[{\"type\":\"agent\",\"npub\":\"npub183e2mk60muy6l98se9xhl6f28p48uux03gwctytrs6aj2dw8kxcsw0rcm2\",\"label\":\"Helper\"}],\"thread_title\":\"Launch review\",\"metadata\":{}}",
+  "task": "{\"v\":1,\"family\":\"task\",\"title\":\"Draft launch notes\",\"description\":\"Collect changes since the last release.\",\"priority\":\"rock\",\"mentions\":[],\"metadata\":{\"board_order\":3,\"parent_task_id\":null,\"tags\":\"release\",\"scheduled_for\":null,\"assigned_to_npub\":null,\"predecessor_task_ids\":null,\"flow_id\":null,\"flow_run_id\":null,\"flow_step\":null,\"source_links\":[],\"references\":[],\"deliverable_links\":[],\"mentions\":[]}}",
+  "document": "{\"v\":1,\"family\":\"document\",\"title\":\"Launch plan\",\"body\":\"{\\\"format\\\":\\\"document_content_v1\\\",\\\"content_model\\\":{\\\"content\\\":\\\"# Launch plan\\\\n\\\\nShip on Friday.\\\",\\\"content_format\\\":\\\"markdown\\\",\\\"content_blocks\\\":[]}}\",\"mentions\":[],\"metadata\":{}}"
+}

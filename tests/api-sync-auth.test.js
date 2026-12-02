@@ -1,4 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { installLegacyStandardWorkspaceGate } from './helpers/e1-standard-workspace.js';
+
+// Pre-E1 API suite: workspaces resolve through the real E1 resolver and central
+// gate from an explicit legacy-standard capability statement.
+installLegacyStandardWorkspaceGate();
+
 
 let workspaceSecret = null;
 let workspaceNpub = null;

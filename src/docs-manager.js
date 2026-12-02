@@ -1,5 +1,7 @@
 import { liveQuery } from 'dexie';
 import { readPublicationHold, releasePublicationHold } from './docs/publication-holds.js';
+import { resolveE1WriteMode } from './e1/runtime.js';
+import { unsupportedCapability } from './e1/errors.js';
 import { captureDocumentDomSelection, captureDocumentPreviewSelection, documentCommentSelection } from './docs/comment-selection.js';
 import { CanvasReferenceCatalog, canvasChatSuggestions, parseCanvasChatReference } from './canvas/chat-references.js';
 import { hydrateCanvasList } from './canvas/sync-service.js';
@@ -327,6 +329,20 @@ function buildDocumentStorageFileName(title, recordId) {
     .slice(0, 80) || 'document';
   const safeRecordId = String(recordId || '').trim().slice(0, 36) || 'record';
   return `${safeTitle}-${safeRecordId}.document.json`;
+}
+
+function buildE1DeferredDocumentContentPayload(contentModel, bodyText) {
+  return {
+    content: String(contentModel.content || '').slice(0, DOCUMENT_INLINE_PREVIEW_CHARS),
+    content_format: contentModel.content_format,
+    content_blocks: [],
+    content_storage_object_id: null,
+    content_storage_format: null,
+    content_storage_content_type: null,
+    content_size_bytes: null,
+    content_sha256_hex: null,
+    e1_document_body: bodyText,
+  };
 }
 
 function buildStoredDocumentContentPayload(contentModel, storage) {
@@ -868,6 +884,16 @@ export const docsManagerMixin = {
   async prepareDocumentContentForEnvelope(payload, contentModel, encryptableGroupIds = [], record = null, options = {}) {
     const existingObjectId = String(record?.content_storage_object_id || payload?.content_storage_object_id || '').trim();
     const storagePayload = buildStoredDocumentContent(contentModel);
+    // Callers without a PG storage context (the legacy envelope builder) are still
+    // checked against the selected Tower workspace: unknown state refuses here and
+    // an encrypted workspace has no qualified legacy body upload.
+    const e1Context = options.pgStorageContext?.workspaceId ? options.pgStorageContext : resolveTowerPgWorkspaceContext(this);
+    if (e1Context?.workspaceId && (await resolveE1WriteMode(e1Context)).encrypted) {
+      if (!options.pgStorageContext?.workspaceId) throw unsupportedCapability('Saving documents through this path');
+      // Encrypted workspaces never upload plaintext bodies or title-bearing file names.
+      // The record write seals this body with the title and uploads only ciphertext.
+      return buildE1DeferredDocumentContentPayload(contentModel, JSON.stringify(storagePayload));
+    }
     const bytes = new TextEncoder().encode(JSON.stringify(storagePayload));
     const sha256Hex = await sha256HexForBytes(bytes);
     if (existingObjectId && String(record?.content_sha256_hex || payload?.content_sha256_hex || '').trim() === sha256Hex) {

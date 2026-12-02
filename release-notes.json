@@ -6107,6 +6107,12 @@
       "notes": [
         "Deck files can now be dismissed, restored and marked unread or read like other updates. Editing a file or adding a new revision brings it back; comments alone do not."
       ]
+    },
+    {
+      "buildNumber": 2785,
+      "label": "Encrypted workspace pilot safeguards",
+      "notes": [],
+      "noUserVisibleChanges": true
     }
   ]
 }

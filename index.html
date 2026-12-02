@@ -4560,6 +4560,7 @@
                         </div>
                       </template>
                       <div class="chat-post-markdown" x-show="!$store.chat.isWorkroomAnnouncement(msg) && !$store.chat.isHangCallInvitation(msg)" x-stable-html="$store.chat.renderMarkdown(msg.body)"></div>
+                      <div class="chat-e1-instruction-notice" x-show="msg?.e1_instruction?.state === 'stale'" x-cloak role="status"><span>The agent was not asked: the request expired before it was delivered.</span> <button type="button" x-show="$store.chat.canResendE1Instruction(msg)" @click.stop.prevent="$store.chat.resendE1Instruction(msg.record_id)">Ask again</button></div>
 
                       <div class="chat-file-attachment-list" x-show="$store.chat.standaloneChatFileAttachments(msg).length > 0">
                         <template x-for="attachment in $store.chat.standaloneChatFileAttachments(msg)" :key="attachment.storage_object_id">
@@ -4819,6 +4820,7 @@
                           </div>
                         </template>
                         <div class="chat-post-markdown" x-show="!$store.chat.isHangCallInvitation($store.chat.getThreadParentMessage())" x-stable-html="$store.chat.renderMarkdown($store.chat.getThreadParentMessage()?.body || '')"></div>
+                      <div class="chat-e1-instruction-notice" x-show="$store.chat.getThreadParentMessage()?.e1_instruction?.state === 'stale'" x-cloak role="status"><span>The agent was not asked: the request expired before it was delivered.</span> <button type="button" x-show="$store.chat.canResendE1Instruction($store.chat.getThreadParentMessage())" @click.stop.prevent="$store.chat.resendE1Instruction($store.chat.getThreadParentMessage().record_id)">Ask again</button></div>
                       </div>
                       <button
                         type="button"
@@ -4927,6 +4929,7 @@
                           </div>
                         </template>
                         <div class="chat-post-markdown" x-show="!$store.chat.isHangCallInvitation(reply)" x-stable-html="$store.chat.renderMarkdown(reply.body)"></div>
+                      <div class="chat-e1-instruction-notice" x-show="reply?.e1_instruction?.state === 'stale'" x-cloak role="status"><span>The agent was not asked: the request expired before it was delivered.</span> <button type="button" x-show="$store.chat.canResendE1Instruction(reply)" @click.stop.prevent="$store.chat.resendE1Instruction(reply.record_id)">Ask again</button></div>
                       </div>
                       <button
                         type="button"

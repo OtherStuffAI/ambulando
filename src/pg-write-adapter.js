@@ -18,9 +18,12 @@ import {
   deleteTowerPgTask,
   deleteTowerPgThread,
   getTowerPgChannelDocs,
+  getTowerPgE1Receipt,
+  getTowerPgMessage,
   getTowerPgThread,
   moveTowerPgDoc,
   moveTowerPgTask,
+  submitTowerPgE1Instruction,
   updateTowerPgDoc,
   updateTowerPgDocComment,
   updateTowerPgFile,
@@ -40,6 +43,7 @@ import {
   mapPgTaskCommentToLocal,
   mapPgThreadToLocal,
   resolveTowerPgWorkspaceContext,
+  taskMetadataFields,
 } from './pg-read-hydrator.js';
 import { recordFamilyHash } from './translators/chat.js';
 import {
@@ -54,6 +58,23 @@ import { canonicalDocumentAgentMentions } from './document-agent-mentions.js';
 import { canonicalActorMentions } from './mention-composer.js';
 import { canonicalAgentMentionsFromSelection } from './agent-direct-chat.js';
 import { createDiagnosticOperation, finishDiagnosticOperation, emitDiagnostic } from './diagnostics-events.js';
+import { getE1Signer, resolveE1WriteMode } from './e1/runtime.js';
+import { E1Refusal } from './e1/errors.js';
+import { createTowerE1Transport } from './e1/transport.js';
+import { instructionStateFor } from './e1/content.js';
+import { verifyWriteManifestEvent } from './e1/sdk.js';
+import {
+  buildE1InstructionResend,
+  buildE1MessageCommand,
+  createE1Task,
+  e1MessageRequestBody,
+  ensureE1MessageInstruction,
+  overlayAcceptedPlaintext,
+  refuseUnsupportedE1Operation,
+  updateE1Task,
+  validateE1MessageCommand,
+  writeE1Document,
+} from './e1/pg-writes.js';
 
 function trimText(value) {
   return String(value ?? '').trim();
@@ -107,6 +128,11 @@ function pgRequestOptions(context) {
     baseUrl: context.baseUrl,
     appNpub: context.appNpub,
   };
+}
+
+/** Encrypted workspaces refuse operations without a qualified E1 route, keeping drafts. */
+async function refuseInEncryptedWorkspace(context, what) {
+  if ((await resolveE1WriteMode(context)).encrypted) refuseUnsupportedE1Operation(what);
 }
 
 function isAmbiguousCreateFailure(error) {
@@ -250,6 +276,22 @@ export async function createTowerPgTaskFromLocal(store, task) {
   });
   if (!channel?.record_id) throw new Error('Selected PG channel does not match the task scope');
   const mentions = canonicalTaskAgentMentions(task.description);
+  const e1Mode = await resolveE1WriteMode(context);
+  if (e1Mode.encrypted) {
+    const { result: e1Result, sealed, payload } = await createE1Task({
+      context, channel, task, threadId: recordContext.threadId || null,
+      metadata: pgTaskMetadata(task), mentions,
+      keyring: e1Mode.keyring, signer: await getE1Signer(context), requestOptions: pgRequestOptions(context),
+    });
+    const mapped = mapPgTaskToLocal(e1Result.task, { workspaceOwnerNpub: context.workspaceOwnerNpub });
+    return overlayAcceptedPlaintext(mapped, sealed.mEvent, {
+      title: task.title || 'Untitled task',
+      description: task.description || '',
+      priority: task.priority || 'sand',
+      ...taskMetadataFields(payload.metadata),
+      pg_metadata: { ...payload.metadata, mentions },
+    });
+  }
   const result = await createTowerPgChannelTask(context.workspaceId, channel.record_id, {
     title: task.title,
     description: task.description || null,
@@ -268,6 +310,20 @@ export async function createTowerPgDocFromLocal(store, document) {
   if (!context.workspaceId || !context.workspaceOwnerNpub || !context.baseUrl) throw new Error('Tower PG workspace is not ready');
   const { recordContext, channel } = resolveTowerPgChannelForRecord(store, document);
   if (!channel?.record_id) throw new Error('Selected PG channel does not match the document scope');
+  const e1Mode = await resolveE1WriteMode(context);
+  if (e1Mode.encrypted) {
+    const mentions = canonicalDocumentAgentMentions(document.content);
+    const { result, sealed, payload } = await writeE1Document({
+      context, channel, document, operation: 'create', mentions,
+      metadata: pgMetadataWithThread(document.pg_metadata || document.metadata, recordContext.threadId),
+      keyring: e1Mode.keyring, signer: await getE1Signer(context), requestOptions: pgRequestOptions(context),
+    });
+    return overlayAcceptedPlaintext(mapPgDocToLocal(result.doc, { workspaceOwnerNpub: context.workspaceOwnerNpub }), sealed.mEvent, {
+      title: payload.title || 'Untitled document',
+      content: document.content || '',
+      pg_metadata: { ...payload.metadata, mentions },
+    });
+  }
   const body = {
     title: document.title || 'Untitled document',
     storage_object_id: document.content_storage_object_id || document.storage_object_id,
@@ -314,6 +370,35 @@ export async function createTowerPgDocFromLocal(store, document) {
 export async function updateTowerPgDocFromLocal(store, document, previousDocument = null) {
   const context = resolveTowerPgWorkspaceContext(store);
   if (!context.workspaceId || !document?.record_id) throw new Error('Tower PG doc is not ready');
+  const e1Mode = await resolveE1WriteMode(context);
+  if (e1Mode.encrypted) {
+    const { channel } = resolveTowerPgChannelForRecord(store, previousDocument || document);
+    if (!channel?.record_id) throw new Error('Selected PG channel does not match the document scope');
+    const mentions = canonicalDocumentAgentMentions(document.content);
+    const saveFields = {
+      row_version: document.pg_save_base_row_version ?? previousDocument?.version ?? document.version ?? undefined,
+      ...(document.pg_save_base_available !== undefined ? { base_available: document.pg_save_base_available !== false } : {}),
+      ...(document.pg_save_base_version_id ? { base_version_id: document.pg_save_base_version_id } : {}),
+      // The canonical body is the stored container, so its hash is the verified content digest.
+      ...((previousDocument || document).e1_revision?.content_digest ? { base_body_sha256_hex: (previousDocument || document).e1_revision.content_digest } : {}),
+    };
+    const leased = document.pg_save_requires_lease === false
+      ? saveFields
+      : addPgEditLeaseToSaveBody(store, previousDocument || document, 'document', saveFields);
+    const hold = await readPublicationHold(getWorkspaceDb(), context.workspaceId, document.record_id);
+    if (hold && document.pg_publication_hold_generation !== hold.generation) throw new Error('Detached document draft requires reviewed explicit Save.');
+    const { result, sealed, payload } = await writeE1Document({
+      context, channel, document, previousDocument, operation: 'update', mentions, saveFields: leased,
+      metadata: pgMetadataWithThread(document.pg_metadata || document.metadata, document.pg_thread_id || document.thread_id),
+      keyring: e1Mode.keyring, signer: await getE1Signer(context), requestOptions: pgRequestOptions(context),
+    });
+    const accepted = overlayAcceptedPlaintext(mapPgDocToLocal({ ...result.doc, canonical_version: result.canonical_version || null }, { workspaceOwnerNpub: context.workspaceOwnerNpub }), sealed.mEvent, {
+      title: payload.title || 'Untitled document',
+      content: document.content || '',
+      pg_metadata: { ...payload.metadata, mentions },
+    });
+    return store.acceptSelectedPgDocSaveCanonical?.(accepted, document) || accepted;
+  }
   const bodySave = Boolean(document.content_storage_object_id || document.storage_object_id);
   const saveBody = {
     row_version: document.pg_save_base_row_version ?? previousDocument?.version ?? document.version ?? undefined,
@@ -345,6 +430,7 @@ export async function updateTowerPgDocFromLocal(store, document, previousDocumen
 
 export async function deleteTowerPgDocFromLocal(store, document) {
   const context = resolveTowerPgWorkspaceContext(store);
+  await refuseInEncryptedWorkspace(context, 'Deleting encrypted documents');
   if (!context.workspaceId || !document?.record_id) throw new Error('Tower PG doc is not ready');
   const result = await deleteTowerPgDoc(context.workspaceId, document.record_id, {
     rowVersion: document.version || undefined,
@@ -355,6 +441,7 @@ export async function deleteTowerPgDocFromLocal(store, document) {
 
 export async function moveTowerPgDocFromLocal(store, document, destinationChannelId, destinationScopeId = null) {
   const context = resolveTowerPgWorkspaceContext(store);
+  await refuseInEncryptedWorkspace(context, 'Moving encrypted documents');
   if (!context.workspaceId || !document?.record_id) throw new Error('Tower PG doc is not ready');
   const result = await moveTowerPgDoc(context.workspaceId, document.record_id, {
     destination_channel_id: trimText(destinationChannelId),
@@ -371,6 +458,7 @@ export async function moveTowerPgDocFromLocal(store, document, destinationChanne
 
 export async function createTowerPgFileFromLocal(store, file) {
   const context = resolveTowerPgWorkspaceContext(store);
+  await refuseInEncryptedWorkspace(context, 'Files');
   if (!context.workspaceId || !context.workspaceOwnerNpub || !context.baseUrl) throw new Error('Tower PG workspace is not ready');
   const { recordContext, channel } = resolveTowerPgChannelForRecord(store, file);
   if (!channel?.record_id) throw new Error('Selected PG channel does not match the file scope');
@@ -386,6 +474,7 @@ export async function createTowerPgFileFromLocal(store, file) {
 
 export async function updateTowerPgFileFromLocal(store, file, previous = null) {
   const context = resolveTowerPgWorkspaceContext(store);
+  await refuseInEncryptedWorkspace(context, 'Files');
   if (!context.workspaceId || !context.workspaceOwnerNpub || !context.baseUrl || !file?.record_id) throw new Error('Tower PG file is not ready');
   const { recordContext, channel } = resolveTowerPgChannelForRecord(store, file);
   if (!channel?.record_id) throw new Error('Selected PG channel does not match the file scope');
@@ -404,6 +493,7 @@ export async function updateTowerPgFileFromLocal(store, file, previous = null) {
 
 export async function createTowerPgFileFolderFromLocal(store, folder) {
   const context = resolveTowerPgWorkspaceContext(store);
+  await refuseInEncryptedWorkspace(context, 'Folders');
   if (!context.workspaceId || !context.workspaceOwnerNpub || !context.baseUrl) throw new Error('Tower PG workspace is not ready');
   const { recordContext, channel } = resolveTowerPgChannelForRecord(store, {
     scope_id: folder.scope_id,
@@ -420,6 +510,7 @@ export async function createTowerPgFileFolderFromLocal(store, folder) {
 
 export async function createTowerPgAudioNoteFromLocal(store, audioNote) {
   const context = resolveTowerPgWorkspaceContext(store);
+  await refuseInEncryptedWorkspace(context, 'Audio notes');
   if (!context.workspaceId || !context.workspaceOwnerNpub || !context.baseUrl) throw new Error('Tower PG workspace is not ready');
   const { recordContext, channel } = resolveTowerPgChannelForRecord(store, audioNote);
   if (!channel?.record_id) throw new Error('Selected PG channel does not match the audio note scope');
@@ -464,6 +555,27 @@ export async function updateTowerPgTaskFromLocal(store, task, previousTask = nul
   const nonAssignmentPatchKeys = patchKeys.filter((key) => key !== 'assigned_to_npubs' && key !== 'assigned_to_npub');
   const onlyState = nonAssignmentPatchKeys.length === 1 && Object.prototype.hasOwnProperty.call(patch, 'state');
   let acceptedTask = null;
+  const e1Mode = await resolveE1WriteMode(context);
+  if (e1Mode.encrypted && assignmentPatch) refuseUnsupportedE1Operation('Assigning encrypted tasks');
+  if (e1Mode.encrypted && nonAssignmentPatchKeys.length) {
+    // Encrypted workspaces have no clear state route: state travels as the structural
+    // field of one full re-encrypted revision (title, description, priority, metadata).
+    const rowVersion = body.row_version;
+    const state = Object.prototype.hasOwnProperty.call(patch, 'state') ? task.state : undefined;
+    const mentions = canonicalTaskAgentMentions(task.description);
+    const { result, sealed, payload } = await updateE1Task({
+      store, context, task, previousTask, metadata: pgTaskMetadata(task), mentions, rowVersion, state,
+      keyring: e1Mode.keyring, signer: await getE1Signer(context), requestOptions: pgRequestOptions(context),
+    });
+    const mapped = mapPgTaskToLocal(result.task, { workspaceOwnerNpub: context.workspaceOwnerNpub });
+    return overlayAcceptedPlaintext(mapped, sealed.mEvent, {
+      title: task.title || 'Untitled task',
+      description: task.description || '',
+      priority: task.priority || 'sand',
+      ...taskMetadataFields(payload.metadata),
+      pg_metadata: { ...payload.metadata, mentions },
+    });
+  }
   if (Object.prototype.hasOwnProperty.call(patch, 'state')) {
     const result = await updateTowerPgTaskState(context.workspaceId, task.record_id, {
       ...body,
@@ -502,6 +614,8 @@ export async function updateTowerPgTaskFromLocal(store, task, previousTask = nul
 export async function syncTowerPgTaskAssignments(store, taskId, previousNpubs = [], nextNpubs = [], contextOverride = null) {
   const context = contextOverride || resolveTowerPgWorkspaceContext(store);
   if (!context.workspaceId || !taskId) throw new Error('Tower PG task assignments are not ready');
+  // Assignee routing stays private until the server's E1 clear-field allowlist includes it.
+  await refuseInEncryptedWorkspace(context, 'Assigning encrypted tasks');
   const next = normalizeTaskAssigneeNpubs(nextNpubs);
   if (next.length > 1) throw new Error('Tasks accept zero or one assignee');
   const result = await updateTowerPgTask(context.workspaceId, taskId,
@@ -511,6 +625,7 @@ export async function syncTowerPgTaskAssignments(store, taskId, previousNpubs = 
 
 export async function deleteTowerPgTaskFromLocal(store, task) {
   const context = resolveTowerPgWorkspaceContext(store);
+  await refuseInEncryptedWorkspace(context, 'Deleting encrypted tasks');
   if (!context.workspaceId || !task?.record_id) throw new Error('Tower PG task is not ready');
   const result = await deleteTowerPgTask(context.workspaceId, task.record_id, {
     rowVersion: task.version || undefined,
@@ -521,6 +636,7 @@ export async function deleteTowerPgTaskFromLocal(store, task) {
 
 export async function moveTowerPgTaskFromLocal(store, task, destinationChannelId, destinationScopeId = null) {
   const context = resolveTowerPgWorkspaceContext(store);
+  await refuseInEncryptedWorkspace(context, 'Moving encrypted tasks');
   if (!context.workspaceId || !task?.record_id) throw new Error('Tower PG task is not ready');
   const result = await moveTowerPgTask(context.workspaceId, task.record_id, {
     destination_channel_id: trimText(destinationChannelId),
@@ -535,6 +651,7 @@ export async function moveTowerPgTaskFromLocal(store, task, destinationChannelId
 
 export async function createTowerPgTaskCommentFromLocal(store, comment, contextOverride = null) {
   const context = contextOverride || resolveTowerPgWorkspaceContext(store);
+  await refuseInEncryptedWorkspace(context, 'Comments');
   if (!context.workspaceId || !comment?.target_record_id) throw new Error('Tower PG task comments are not ready');
   const metadata = comment.pg_metadata && typeof comment.pg_metadata === 'object' && !Array.isArray(comment.pg_metadata)
     ? { ...comment.pg_metadata }
@@ -557,6 +674,7 @@ export async function createTowerPgTaskCommentFromLocal(store, comment, contextO
 
 export async function createTowerPgDocCommentFromLocal(store, comment) {
   const context = resolveTowerPgWorkspaceContext(store);
+  await refuseInEncryptedWorkspace(context, 'Comments');
   if (!context.workspaceId || !comment?.target_record_id) throw new Error('Tower PG document comments are not ready');
   const metadata = comment.pg_metadata && typeof comment.pg_metadata === 'object' && !Array.isArray(comment.pg_metadata)
     ? { ...comment.pg_metadata }
@@ -585,6 +703,7 @@ export async function createTowerPgDocCommentFromLocal(store, comment) {
 
 export async function updateTowerPgDocCommentFromLocal(store, comment) {
   const context = resolveTowerPgWorkspaceContext(store);
+  await refuseInEncryptedWorkspace(context, 'Comments');
   if (!context.workspaceId || !comment?.target_record_id || !comment?.record_id) throw new Error('Tower PG document comments are not ready');
   const metadata = comment.pg_metadata && typeof comment.pg_metadata === 'object' && !Array.isArray(comment.pg_metadata)
     ? { ...comment.pg_metadata }
@@ -686,6 +805,14 @@ export async function createTowerPgMessageFromLocal(store, message, options = {}
       throw new Error('Pending message changed before delivery. Refresh before retrying.');
     }
   };
+  const e1Mode = await resolveE1WriteMode(context);
+  assertSource();
+  const validateFrozen = async (frozen) => (frozen?.e1
+    ? validateE1MessageCommand(frozen, { message, identity, threadId, clientRequestId, threadTitle })
+    : validateCommand(frozen));
+  if (e1Mode.encrypted && message.pg_create_command && !message.pg_create_command.e1) {
+    throw new Error('Saved message command is not encrypted for this workspace. Recovery is required.');
+  }
   let command = message.pg_create_command;
   if (commandDb) {
     if (message.sender_npub !== context.sessionNpub) throw new Error('Pending message belongs to another account.');
@@ -693,6 +820,13 @@ export async function createTowerPgMessageFromLocal(store, message, options = {}
     assertSource();
     assertPendingRow(row);
     command = row.pg_create_command || command;
+  }
+  if (!command && e1Mode.encrypted) {
+    command = await buildE1MessageCommand({
+      store, message, identity, threadId, threadTitle, clientRequestId,
+      keyring: e1Mode.keyring, signer: await getE1Signer(context),
+    });
+    assertSource();
   }
   if (!command) {
     const messageSignature = await buildAgentInstructionSignature({
@@ -711,26 +845,73 @@ export async function createTowerPgMessageFromLocal(store, message, options = {}
       }),
     }) };
   }
-  validateCommand(command);
+  if (e1Mode.encrypted !== Boolean(command.e1)) {
+    throw new Error('Saved message command does not match this workspace encryption mode. Recovery is required.');
+  }
+  await validateFrozen(command);
   if (commandDb) {
-    command = await commandDb.transaction('rw', commandDb.chat_messages, async () => {
+    const candidate = command;
+    const frozen = await commandDb.transaction('rw', commandDb.chat_messages, async () => {
       assertSource();
       const row = await commandDb.chat_messages.get(message.record_id);
       assertPendingRow(row);
       assertSource();
       // Concurrent preparations of the same command must adopt one winner.
-      const frozen = row.pg_create_command || command;
-      validateCommand(frozen);
-      await commandDb.chat_messages.update(message.record_id, { pg_create_command: frozen });
-      return frozen;
+      const winner = row.pg_create_command || candidate;
+      if (!winner.e1) validateCommand(winner);
+      await commandDb.chat_messages.update(message.record_id, { pg_create_command: winner });
+      return winner;
     });
+    if (frozen.e1) await validateFrozen(frozen);
+    command = frozen;
   }
-  const payload = validateCommand(command);
+  let payload = await validateFrozen(command);
   // Signing/persistence may wait. Recheck consent and account before delivery.
   await options.assertCanSend?.();
   assertSource();
+  if (command.e1) {
+    // Deferred I: signed once at first transmission and persisted with the frozen
+    // command, so every retry resends identical (B, M, I) bytes.
+    command = await ensureE1MessageInstruction(command, {
+      signer: await getE1Signer(context),
+      persist: (next) => (commandDb ? commandDb.transaction('rw', commandDb.chat_messages, async () => {
+        assertSource();
+        const row = await commandDb.chat_messages.get(message.record_id);
+        assertPendingRow(row);
+        if (row.pg_create_command?.json !== command.json) throw new Error('Pending message changed before delivery. Refresh before retrying.');
+        if (row.pg_create_command.e1?.i_event) return row.pg_create_command;
+        await commandDb.chat_messages.update(message.record_id, { pg_create_command: next });
+        return next;
+      }) : next),
+    });
+    await validateFrozen(command);
+    payload = e1MessageRequestBody(command);
+    assertSource();
+  }
   const result = await createTowerPgChannelMessage(context.workspaceId, message.channel_id,
-    payload, { ...pgRequestOptions(context), assertCanSend: assertSource });
+    payload, { ...pgRequestOptions(context), assertCanSend: assertSource }).catch(async (error) => {
+    if (command.e1 && ['stale_epoch', 'record_id_conflict', 'authority_changed'].includes(error?.code)) {
+      // An earlier attempt may have been accepted with its acknowledgement lost. Reconcile
+      // the SAME operation through the author-scoped receipt before any re-encryption.
+      const reconciled = await reconcileE1MessageCreate(context, message, command, error, createTowerE1Transport(context, e1Api()));
+      if (reconciled) return reconciled;
+      if (error.code === 'authority_changed') throw error;
+      // Definitely not accepted: drop the frozen ciphertext so the next retry re-encrypts the
+      // kept draft under the current epoch, keeping the record/thread ids and our prior attempts.
+      if (commandDb) {
+        await commandDb.transaction('rw', commandDb.chat_messages, async () => {
+          const row = await commandDb.chat_messages.get(message.record_id);
+          if (row?.pg_create_command?.json !== command.json) return;
+          await commandDb.chat_messages.update(message.record_id, {
+            pg_create_command: null,
+            pg_e1_superseded: { thread_uuid: command.e1.thread_uuid, attempts: e1CommandAttempts(command) },
+          });
+        });
+      }
+      throw new E1Refusal('stale_epoch', 'The workspace key changed. Your message was kept and will be re-encrypted on retry.');
+    }
+    throw error;
+  });
   const threadById = new Map();
   const returnedThreadId = trimText(result.thread?.id || result.message?.thread_id);
   if (returnedThreadId) {
@@ -750,15 +931,83 @@ export async function createTowerPgMessageFromLocal(store, message, options = {}
   const messageForMapping = threadId && !trimText(result.message?.thread_id)
     ? { ...result.message, thread_id: threadId }
     : result.message;
-  return mapPgMessageToLocal(messageForMapping, {
+  const mapped = mapPgMessageToLocal(messageForMapping, {
     workspaceOwnerNpub: context.workspaceOwnerNpub,
     senderNpub: store?.session?.npub,
     threadById,
   });
+  if (!command.e1) return mapped;
+  // Only the exact revision this command sealed gets the local plaintext; a reconciled
+  // earlier revision stays pending until the decrypt pass verifies it.
+  const accepted = overlayAcceptedPlaintext(mapped, payload.e1.m_event, {
+    body: trimText(messageBody),
+    title: mapped.pg_thread_id && !mapped.parent_message_id ? (threadTitle || trimText(messageBody) || 'Untitled thread') : '',
+    pg_metadata: { ...(message.pg_metadata || {}) },
+  });
+  // A sent I gets a visible outcome from the split receipt: admitted, stale (terminal;
+  // explicit resend allowed) or unconfirmed.
+  const sentIEvent = mapped.pg_e1?.m_event?.id === payload.e1.m_event.id ? command.e1.i_event : null;
+  const receipt = result.e1_receipts?.instruction
+    || (mapped.pg_e1?.i_event ? { status: mapped.pg_e1.instruction_status, i_event_id: mapped.pg_e1.i_event.id } : null);
+  return { ...accepted, e1_instruction: instructionStateFor(sentIEvent, { mEvent: payload.e1.m_event, receipt }) };
+}
+
+// Resolved at use time: only encrypted-workspace paths need these ENC-03 routes.
+const e1Api = () => ({ submitTowerPgE1Instruction, getTowerPgE1Receipt });
+
+/** Every write attempt of this message command: the current one and any re-encrypted ones. */
+function e1CommandAttempts(command) {
+  const manifest = verifyWriteManifestEvent(JSON.parse(command.json).e1.m_event);
+  return [...(command.e1.superseded_attempts || []), { m_event_id: JSON.parse(command.json).e1.m_event.id, operation_uuid: manifest.operation_uuid }];
+}
+
+/**
+ * After stale_epoch / record_id_conflict / authority_changed, asks NStack's
+ * author-scoped receipt store whether any attempt of THIS command was accepted.
+ * Returns the stored message (adopting the earlier attempt), null when no attempt
+ * was accepted, and throws (keeping the frozen command) when the answer is uncertain.
+ */
+async function reconcileE1MessageCreate(context, message, command, cause, transport) {
+  for (const attempt of e1CommandAttempts(command).reverse()) {
+    let receipt;
+    try {
+      receipt = await transport.getReceipt(context.workspaceId, attempt.operation_uuid);
+    } catch (error) {
+      if (Number(error?.status) === 404) continue;
+      throw new E1Refusal('stale_epoch', 'Checking whether your message was already delivered. It was kept and will be retried.');
+    }
+    const content = receipt?.content_receipt;
+    if (!content) continue;
+    if (content.m_event_id !== attempt.m_event_id || content.record_uuid !== message.record_id) {
+      throw new Error('This message operation was recorded for different content. Recovery is required.');
+    }
+    try {
+      const stored = await getTowerPgMessage(context.workspaceId, message.record_id, pgRequestOptions(context));
+      return { ...stored, e1_receipts: { content, instruction: receipt.instruction_receipt || null } };
+    } catch {
+      throw new E1Refusal('stale_epoch', 'Your message was already delivered. It will appear after the next refresh.');
+    }
+  }
+  if (cause?.code === 'record_id_conflict') throw new Error('This message id is already used. Recovery is required.');
+  return null;
+}
+
+/**
+ * Explicit user resend of an agent instruction the server reported as expired
+ * (terminal `instruction_stale`) over this account's accepted message.
+ */
+export async function resendTowerPgMessageInstructionFromLocal(store, message, { transport = null } = {}) {
+  const context = resolveTowerPgWorkspaceContext(store);
+  const e1Mode = await resolveE1WriteMode(context);
+  if (!e1Mode.encrypted) refuseUnsupportedE1Operation('Resending agent instructions');
+  const iEvent = await buildE1InstructionResend({ row: message, keyring: e1Mode.keyring, signer: await getE1Signer(context) });
+  const receipt = await (transport || createTowerE1Transport(context, e1Api())).submitInstructionResend(context.workspaceId, { i_event: iEvent });
+  return { ...message, e1_instruction: instructionStateFor(iEvent, { mEvent: message.pg_e1.m_event, receipt }) };
 }
 
 export async function branchTowerPgThreadFromMessage(store, message, { clientRequestId, recipientNpub = '', parentThreadId: parentThreadIdOverride = '' } = {}) {
   const context = resolveTowerPgWorkspaceContext(store);
+  await refuseInEncryptedWorkspace(context, 'Branching threads');
   const channelId = trimText(message?.channel_id);
   const parentThreadId = trimText(parentThreadIdOverride || message?.pg_effective_thread_id || message?.pg_thread_id);
   const branchPointMessageId = trimText(message?.record_id);
@@ -781,6 +1030,7 @@ export async function branchTowerPgThreadFromMessage(store, message, { clientReq
 
 export async function updateTowerPgThreadTitleFromLocal(store, threadRow, title) {
   const context = resolveTowerPgWorkspaceContext(store);
+  await refuseInEncryptedWorkspace(context, 'Thread titles');
   const threadId = trimText(threadRow?.pg_thread_id || threadRow?.record_id);
   if (!threadId) throw new Error('Thread id is required');
   const intendedTitle = trimText(title);
@@ -831,6 +1081,8 @@ export async function updateTowerPgMessageFromLocal(store, message, { body, ment
   const revisedBody = trimText(body);
   if (!context.workspaceId || !messageId || !channelId) throw new Error('Tower PG message is not ready');
   if (!Number.isInteger(rowVersion) || rowVersion < 1) throw new Error('Tower PG message revision is missing');
+  // First pilot: encrypted message edits are not qualified (contract scope); refuse and keep the edit.
+  await refuseInEncryptedWorkspace(context, 'Editing encrypted messages');
   const messageSignature = await buildAgentInstructionSignature({
     body: revisedBody,
     workspaceId: context.workspaceId,
@@ -861,6 +1113,7 @@ export async function updateTowerPgMessageFromLocal(store, message, { body, ment
 
 export async function deleteTowerPgMessageFromLocal(store, message) {
   const context = resolveTowerPgWorkspaceContext(store);
+  await refuseInEncryptedWorkspace(context, 'Deleting encrypted messages');
   if (!context.workspaceId || !message?.record_id) throw new Error('Tower PG message is not ready');
   const deleteMessage = async (targetMessage) => deleteTowerPgMessage(context.workspaceId, targetMessage.record_id, {
     rowVersion: targetMessage.version || undefined,
@@ -915,6 +1168,7 @@ export async function deleteTowerPgMessageFromLocal(store, message) {
 
 export async function deleteTowerPgThreadFromLocal(store, parentMessage) {
   const context = resolveTowerPgWorkspaceContext(store);
+  await refuseInEncryptedWorkspace(context, 'Deleting encrypted threads');
   const threadId = trimText(parentMessage?.pg_thread_id);
   if (!context.workspaceId || !threadId) throw new Error('Tower PG thread is not ready');
   const result = await deleteTowerPgThread(context.workspaceId, threadId, {

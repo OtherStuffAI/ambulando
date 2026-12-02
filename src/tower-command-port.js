@@ -75,7 +75,7 @@ export const TOWER_WORKSPACE_COMMAND_CONTRACT = Object.freeze({
     'autopilot-connection.create', 'autopilot-connection.update', 'workspace-agent.create',
   ]),
   acknowledgementWithTargetedCoverage: Object.freeze([
-    'task.assignments.sync', 'thread.delete', 'thread.archive', 'thread.title.update',
+    'task.assignments.sync', 'thread.delete', 'thread.archive', 'thread.title.update', 'message.instruction.resend',
     'scope-access.put', 'channel.reorder', 'channel-grant.create', 'channel-grant.update', 'channel-grant.delete',
     'workspace.update', 'personal-agent-settings.update', 'workspace.delete', 'workspace.bootstrap',
     'workspace-member.create', 'workspace-member.profile.update', 'workspace-member.remove', 'workspace-member.agent-manager.set', 'workspace-group.create',
@@ -369,6 +369,7 @@ export function prepareTowerWorkspaceCommand(store, name, input = {}) {
       : pgWrites.createTowerPgMessageFromLocal(store, input.message, input.options),
     'message.update': () => pgWrites.updateTowerPgMessageFromLocal(store, input.message, input.patch),
     'message.delete': () => pgWrites.deleteTowerPgMessageFromLocal(store, input.message),
+    'message.instruction.resend': () => pgWrites.resendTowerPgMessageInstructionFromLocal(store, input.message),
     'thread.delete': () => pgWrites.deleteTowerPgThreadFromLocal(store, input.parentMessage),
     'thread.archive': () => pgWrites.archiveTowerPgThreadFromLocal(store, input.parentMessage, input.archived),
     'thread.title.update': () => pgWrites.updateTowerPgThreadTitleFromLocal(store, input.threadRow, input.title),

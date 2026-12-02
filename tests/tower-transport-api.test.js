@@ -1,8 +1,14 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+
 import { nip19 } from 'nostr-tools';
 import { importTowerTransports } from '../src/tower-transport.js';
 import { createNip98AuthHeader } from '../src/auth/nostr.js';
 import * as api from '../src/api.js';
+import { installLegacyStandardWorkspaceGate } from './helpers/e1-standard-workspace.js';
+
+// Pre-E1 API suite: workspaces resolve through the real E1 resolver and central
+// gate from an explicit legacy-standard capability statement.
+installLegacyStandardWorkspaceGate();
 
 vi.mock('../src/auth/nostr.js', () => ({
   createNip98AuthHeader: vi.fn(async (url, method, body) => JSON.stringify({ url, method, body })),

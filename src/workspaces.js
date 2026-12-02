@@ -14,6 +14,11 @@ function firstOwnValue(obj, keys) {
   return { found: false, value: undefined };
 }
 
+function workspaceE1Summary(raw) {
+  const value = raw.e1 ?? raw.encryption;
+  return value && typeof value === 'object' && !Array.isArray(value) ? { ...value } : null;
+}
+
 export function slugify(text) {
   return String(text || '')
     .normalize('NFD')
@@ -246,6 +251,8 @@ export function normalizeWorkspaceEntry(raw = {}) {
     pgSelfIndexSignedEvent: raw.pgSelfIndexSignedEvent || raw.pg_self_index_signed_event || null,
     pgSelfIndexRelays: sanitizeRelayUrls(raw.pgSelfIndexRelays ?? raw.pg_self_index_relays),
     capabilities: Array.isArray(raw.capabilities) ? raw.capabilities : [],
+    // Advisory NStack E1 workspace summary (`e1`, alias `encryption`); see src/e1/workspace-mode.js.
+    e1: workspaceE1Summary(raw),
     towerName,
     towerDescription,
     appNpub,
@@ -301,6 +308,7 @@ function normalizeWorkspacePatch(raw = {}) {
     [['pgSelfIndexLastBroadcastAt', 'pg_self_index_last_broadcast_at'], 'pgSelfIndexLastBroadcastAt'],
     [['pgSelfIndexSignedEvent', 'pg_self_index_signed_event'], 'pgSelfIndexSignedEvent'],
     [['capabilities'], 'capabilities'],
+    [['e1', 'encryption'], 'e1'],
     [['towerName', 'tower_name'], 'towerName'],
     [['towerDescription', 'tower_description'], 'towerDescription'],
     [['appNpub', 'app_npub'], 'appNpub'],

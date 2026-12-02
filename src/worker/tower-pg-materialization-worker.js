@@ -4,6 +4,7 @@ import { applyThreadPinOperation } from '../thread-pin-store.js';
 import { applyNotificationInboxOperation } from '../notification-inbox-store.js';
 import { openWorkspaceDb } from '../db.js';
 import { hydrateTowerPgSyncBundle } from '../pg-read-hydrator.js';
+import { runE1PassAfterMaterialization } from '../e1/worker-pass.js';
 
 const REQUEST_TYPE = 'tower-pg-materializer:request';
 const RESPONSE_TYPE = 'tower-pg-materializer:response';
@@ -75,7 +76,9 @@ async function applyBundle(message) {
       backgroundBatchDelayMs: BACKGROUND_BATCH_DELAY_MS,
     },
   } : bundle;
-  return hydrateTowerPgSyncBundle(message.store || {}, scheduledBundle);
+  const value = await hydrateTowerPgSyncBundle(message.store || {}, scheduledBundle);
+  await runE1PassAfterMaterialization(message.store || {});
+  return value;
 }
 
 self.addEventListener('message', (event) => {

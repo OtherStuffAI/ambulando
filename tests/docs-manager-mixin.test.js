@@ -1,4 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+// Pre-E1 suite: every workspace here is an explicitly resolved standard workspace.
+// E1 state resolution and the central request gate are covered by tests/e1-*.test.js.
+vi.mock('../src/e1/workspace-mode.js', async (importOriginal) => ({
+  ...(await importOriginal()),
+  resolveWorkspaceE1State: async () => ({ state: 'standard', source: 'test_standard_workspace' }),
+}));
 import { Schema } from '@tiptap/pm/model';
 import { shortRichDocumentFixture } from './fixtures/short-rich-document.js';
 import { richBreakDocumentFixture } from './fixtures/rich-break-document.js';

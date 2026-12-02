@@ -4,16 +4,24 @@ import { readMembershipDirectory } from './membership-freshness.js';
  * The UI never calls these directly; the worker or explicit user actions do.
  */
 
-import { towerFetch as fetch, resolveTowerSigningUrl, nativeTowerFetch, getTowerTransport, normalizeTowerConnectionResponse } from './tower-transport.js';
+import { towerFetch, resolveTowerSigningUrl, nativeTowerFetch, getTowerTransport, normalizeTowerConnectionResponse } from './tower-transport.js';
 import { SuperbasedClient, SuperbasedHttpError } from '@nostr-superbased/core/client';
 import { createNip98AuthHeader, createNip98AuthHeaderForSecret } from './auth/nostr.js';
 import { getActiveSessionNpub } from './crypto/group-keys.js';
 import { getActiveWorkspaceKeyNpub, getActiveWorkspaceKeySecretForAuth } from './crypto/workspace-keys.js';
 import { buildFlightDeckSyncRequest } from './superbased/sync-request.js';
 import { FLIGHT_DECK_PG_APP_NPUB } from './app-identity.js';
+import { assertE1RequestAllowed, noteE1StoragePrepared } from './e1/request-gate.js';
 import { emitDiagnostic, markDiagnosticRequest, diagnosticOperationMetadata, createDiagnosticOperation, finishDiagnosticOperation } from './diagnostics-events.js';
 
 let _baseUrl = '';
+
+// Every request built here passes the E1 request gate before it is signed and
+// again before any byte leaves the browser (see src/e1/request-gate.js).
+async function fetch(input, init) {
+  await assertE1RequestAllowed({ url: input, method: init?.method, body: init?.body, sessionNpub: getActiveSessionNpub() || '' });
+  return init === undefined ? towerFetch(input) : towerFetch(input, init);
+}
 
 const DEFAULT_FETCH_TIMEOUT_MS = 20_000;
 const UPLOAD_FETCH_TIMEOUT_MS = 60_000;
@@ -104,6 +112,7 @@ function addWorkspaceKeyAuthBodyFields(body) {
 }
 
 async function createApiAuthHeader(requestUrl, method, body = null, options = {}) {
+  await assertE1RequestAllowed({ url: requestUrl, method, body: body ?? undefined, sessionNpub: getActiveSessionNpub() || '' });
   return createAuthHeaderForIntendedUrl(resolveTowerSigningUrl(requestUrl), method, body, options);
 }
 
@@ -1925,7 +1934,30 @@ export async function prepareTowerPgStorageObject(workspaceId, body, { baseUrl =
   const requestPath = `/api/v4/flightdeck-pg/workspaces/${encodedWorkspaceId}/storage/prepare`;
   const requestUrl = resolveTowerPgUrl(requestPath, baseUrl);
   const resp = await signedTowerPgFetch(requestPath, { method: 'POST', body, baseUrl, appNpub, diagnosticOperation, signal });
+  const prepared = await json(resp, { requestUrl, method: 'POST', prefix: 'Tower PG API' });
+  // Binds a neutral encrypted-container prepare to this workspace for its upload and record write.
+  noteE1StoragePrepared(String(workspaceId || '').trim(), body, prepared);
+  return prepared;
+}
+
+// ENC-03 NStack E1 routes used by the web pilot (contract: tower tmp/docs/handoffs/enc03-api-contract.md).
+export async function submitTowerPgE1Instruction(workspaceId, body, { baseUrl = _baseUrl, appNpub = FLIGHT_DECK_PG_APP_NPUB } = {}) {
+  const encodedWorkspaceId = encodeURIComponent(String(workspaceId || '').trim());
+  if (!encodedWorkspaceId) throw new Error('Tower PG workspace id is required');
+  const requestPath = `/api/v4/flightdeck-pg/workspaces/${encodedWorkspaceId}/encryption/instructions`;
+  const requestUrl = resolveTowerPgUrl(requestPath, baseUrl);
+  const resp = await signedTowerPgFetch(requestPath, { method: 'POST', body, baseUrl, appNpub });
   return json(resp, { requestUrl, method: 'POST', prefix: 'Tower PG API' });
+}
+
+export async function getTowerPgE1Receipt(workspaceId, operationUuid, { baseUrl = _baseUrl, appNpub = FLIGHT_DECK_PG_APP_NPUB } = {}) {
+  const encodedWorkspaceId = encodeURIComponent(String(workspaceId || '').trim());
+  const encodedOperation = encodeURIComponent(String(operationUuid || '').trim());
+  if (!encodedWorkspaceId || !encodedOperation) throw new Error('Tower PG workspace and operation ids are required');
+  const requestPath = `/api/v4/flightdeck-pg/workspaces/${encodedWorkspaceId}/encryption/receipts/${encodedOperation}`;
+  const requestUrl = resolveTowerPgUrl(requestPath, baseUrl);
+  const resp = await signedTowerPgFetch(requestPath, { baseUrl, appNpub });
+  return json(resp, { requestUrl, method: 'GET', prefix: 'Tower PG API' });
 }
 
 export async function getTowerPgEditLease(workspaceId, { entityType, entityId, baseUrl = _baseUrl, appNpub = FLIGHT_DECK_PG_APP_NPUB } = {}) {

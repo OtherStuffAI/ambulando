@@ -112,6 +112,7 @@ export const branchTowerPgThreadFromMessage = (store, message, { clientRequestId
 );
 export const updateTowerPgMessageFromLocal = (store, message, patch = {}) => issue(store, 'message.update', { message, patch }, mutationKey(message, patch?.body));
 export const deleteTowerPgMessageFromLocal = (store, message) => issue(store, 'message.delete', { message }, mutationKey(message, 'delete'));
+export const resendTowerPgMessageInstructionFromLocal = (store, message) => issue(store, 'message.instruction.resend', { message }, mutationKey(message, message?.e1_instruction?.instruction_uuid));
 export const deleteTowerPgThreadFromLocal = (store, parentMessage) => issue(store, 'thread.delete', { parentMessage }, mutationKey(parentMessage, 'thread-delete'));
 export const archiveTowerPgThreadFromLocal = (store, parentMessage, archived = true) => issue(store, 'thread.archive', { parentMessage, archived }, mutationKey(parentMessage, archived));
 export const updateTowerPgThreadTitleFromLocal = (store, threadRow, title) => issue(store, 'thread.title.update', { threadRow, title }, mutationKey(threadRow, title));

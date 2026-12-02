@@ -1,6 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+// Pre-E1 suite: every workspace here is an explicitly resolved standard workspace.
+// This suite asserts signer/timeout ordering under fake timers, where the real
+// resolver's IndexedDB lookup would shift timer start. Real descriptor-to-mode
+// resolution through api.js is covered by tests/e1-request-gate.test.js.
+vi.mock('../src/e1/workspace-mode.js', async (importOriginal) => ({
+  ...(await importOriginal()),
+  resolveWorkspaceE1State: async () => ({ state: 'standard', source: 'test_standard_workspace' }),
+}));
+
 import { observeDiagnostics, createDiagnosticOperation } from '../src/diagnostics-events.js';
 import { sanitizeDiagnosticEvent } from '../src/diagnostics-schema.js';
+
 
 vi.mock('../src/auth/nostr.js', () => ({
   createNip98AuthHeader: vi.fn(async (requestUrl, method) => `NIP98 ${method} ${requestUrl}`),

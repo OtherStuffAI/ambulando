@@ -21,6 +21,7 @@ import { tryAutoLoginFromStorage, pubkeyToNpub } from '../auth/nostr.js';
 import { setActiveSessionNpub } from '../crypto/group-keys.js';
 import { getSettings, openWorkspaceDb } from '../db.js';
 import { initializeTowerTransports } from '../tower-transport.js';
+import { wireE1RequestGateToStore } from '../e1/request-gate.js';
 import { normalizeWorkspaceEntry } from '../workspaces.js';
 import { canvasContext, CANVAS_ACCESS_MESSAGE } from './projection.js';
 import {
@@ -129,6 +130,8 @@ export function canvasPageStore() {
         if (workspace.pgSessionNpub && workspace.pgSessionNpub !== npub) throw new Error('This canvas belongs to a different signed-in workspace identity.');
         Object.assign(this, { workspace, currentWorkspace: workspace, currentWorkspaceKey: workspace.workspaceKey, currentViewerNpub: npub, currentPgActorId: text(workspace.pgMe?.actor?.actor_id), session: { pubkey: storedAuth.pubkey, npub, method: storedAuth.method } });
         setActiveSessionNpub(npub);
+        // Canvas writes pass the same central E1 request gate as the main app.
+        wireE1RequestGateToStore(this);
         const db = openWorkspaceDb(workspace.workspaceKey); await db.open();
         assetStore = new CanvasHtmlAssetStore(this.context());
         syncRuntime = new CanvasSyncRuntime(this.context(), this.canvasId, { onSnapshot: snapshot => this.applySnapshot(snapshot), onError: error => this.applySyncError(error) });

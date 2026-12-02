@@ -1,0 +1,36 @@
+{
+  "contract": "workspace-encryption-e1",
+  "note": "Byte copy of the shared NStack SDK for the isolated web pilot. Do not edit vendored files; resync with scripts/sync-e1-sdk.mjs.",
+  "source_repository": "tower",
+  "source_commit": "93bfc460cc2f01c5ccfd863655f42c22e2373c4d",
+  "files": [
+    {
+      "target": "workspace-e1.ts",
+      "source_path": "src/crypto/workspace-e1.ts",
+      "source_tracked_at_commit": true,
+      "source_sha256": "187b713eb59ae14e12f84f3e8035e8242f767ec6dac2a81fca1dc3a0df7c6e78",
+      "vendored_sha256": "187b713eb59ae14e12f84f3e8035e8242f767ec6dac2a81fca1dc3a0df7c6e78"
+    },
+    {
+      "target": "workspace-e1-fixture-subset.json",
+      "source_path": "docs/contract/fixtures/workspace-encryption-e1-vectors.json",
+      "source_tracked_at_commit": true,
+      "source_sha256": "b978cae5807bd46e5f59ba2176c420f8e578b55e5c0bc945c3176522b21a56a7",
+      "vendored_sha256": "75e702227ad7e78e2ba95964e3619c0d52d874dc5ee4206e53c990593368cf58",
+      "subset": {
+        "keys": [
+          "constants",
+          "inline_message_root",
+          "inline_message_unthreaded",
+          "binary_doc_body"
+        ],
+        "named_negatives": [
+          "neg_tampered_ciphertext_bit",
+          "neg_wrong_workspace_context",
+          "neg_trailing_bytes",
+          "neg_noncanonical_b64url"
+        ]
+      }
+    }
+  ]
+}

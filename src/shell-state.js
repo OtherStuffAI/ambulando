@@ -16,6 +16,8 @@ import { clearPgAuthorityPresentation } from './pg-authority-presentation.js';
  */
 
 import { shutdownSyncWorker } from './sync-worker-client.js';
+import { wireE1RequestGateToStore } from './e1/request-gate.js';
+import { purgeE1PlaintextForStoreSignOut } from './e1/purge.js';
 import { disposePipelineViewer } from './pipeline-viewer-view.js';
 import { getRunningBuildId } from './version-check.js';
 import {
@@ -567,6 +569,8 @@ export function createShellState(options = {}) {
     // ── Lifecycle methods ─────────────────────────────────────
 
     async init() {
+      // The central E1 request gate reads the selected workspace from this store.
+      wireE1RequestGateToStore(this);
       this.initMentionPeopleReactivity?.();
       // NBrowser injects window.NStack at or just after document start. Probe
       // without delaying ordinary startup, and retry again whenever Connect opens.
@@ -1443,6 +1447,8 @@ export function createShellState(options = {}) {
       try {
         if (this.docEditDraftDirty) await this.persistSelectedDocDraft?.({ immediate: true });
       } finally {
+        // Decrypted E1 text and in-memory keys never outlive the session.
+        await purgeE1PlaintextForStoreSignOut(this).catch(() => {});
         // A draft-storage failure must still end authentication.
         detachLoggedOutWorkspace(this);
         await clearAutoLogin();

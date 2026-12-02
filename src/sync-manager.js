@@ -133,6 +133,7 @@ import { isTowerPgBackendMode } from './backend-mode.js';
 import { isFlightDeckSurfaceDisabled } from './disabled-surfaces.js';
 import { replaceTowerSyncService } from './tower-sync-service.js';
 import { TowerPgMaterializationWorkerClient } from './tower-pg-materialization-worker-client.js';
+import { reconcileE1InstructionReceipts } from './e1/instruction-receipts.js';
 import { prepareTowerWorkspaceCommand } from './tower-command-port.js';
 import { hydratePriorityContext } from './pg-priority-sync.js';
 
@@ -230,6 +231,20 @@ async function mapWithConcurrency(items, concurrency, mapper) {
 // ---------------------------------------------------------------------------
 // Mixin — methods and getters that use `this` (the Alpine store)
 // ---------------------------------------------------------------------------
+
+// Plain-data copy of the workspace's advisory E1 statement for worker postMessage.
+function e1StatementSnapshot(workspace = {}) {
+  const block = (value) => (value && typeof value === 'object' && !Array.isArray(value)
+    ? { mode: typeof value.mode === 'string' ? value.mode : '' }
+    : null);
+  const strings = (value) => Array.from(Array.isArray(value) ? value : [], (entry) => String(entry));
+  const descriptor = workspace.pgDescriptor && typeof workspace.pgDescriptor === 'object' ? workspace.pgDescriptor : {};
+  return {
+    capabilities: strings(workspace.capabilities),
+    e1: block(workspace.e1),
+    pgDescriptor: { capabilities: strings(descriptor.capabilities), e1: block(descriptor.e1), encryption: block(descriptor.encryption) },
+  };
+}
 
 export const syncManagerMixin = {
 
@@ -625,16 +640,23 @@ export const syncManagerMixin = {
         appNpub: scalar(workspace.appNpub || identity.app_npub || identity.appNpub || ''),
         workspaceId: scalar(workspace.workspaceId || workspace.workspace_id || identity.workspace_id || identity.workspaceId || ''),
         workspaceOwnerNpub: scalar(workspace.workspaceOwnerNpub || identity.workspace_owner_npub || identity.workspaceOwnerNpub || this.workspaceOwnerNpub || ''),
+        // Advisory E1 statement (capabilities + e1/encryption blocks), so the worker
+        // quarantines unsigned rows of an advertised encrypted workspace before Dexie.
+        ...e1StatementSnapshot(workspace),
       },
     };
   },
 
-  materializeTowerPgWorkspaceBundle(bundle, options = {}) {
-    return this.getTowerPgMaterializationWorker().materialize({
+  async materializeTowerPgWorkspaceBundle(bundle, options = {}) {
+    const result = await this.getTowerPgMaterializationWorker().materialize({
       workspaceDbKey: options.workspaceDbKey || this.workspaceDbKey,
       store: options.store || this.buildTowerPgMaterializationStoreSnapshot(),
       bundle,
     });
+    // Encrypted workspaces only: restore the author's agent-instruction outcomes after
+    // decryption (no-op elsewhere). Never delays or fails materialisation.
+    void reconcileE1InstructionReceipts(this).catch(() => {});
+    return result;
   },
 
   prioritizeTowerPgForeground(reason = 'visible-read', durationMs = 750) {

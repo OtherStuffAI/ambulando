@@ -68,6 +68,7 @@ import {
   archiveTowerPgThreadFromLocal,
   deleteTowerPgMessageFromLocal,
   deleteTowerPgThreadFromLocal,
+  resendTowerPgMessageInstructionFromLocal,
   updateTowerPgThreadTitleFromLocal,
 } from './tower-command-intents.js';
 import { mapPgMessageToLocal, mapPgThreadToLocal, resolveTowerPgWorkspaceContext, towerPgSyncCursorKey } from './pg-read-hydrator.js';
@@ -3359,6 +3360,29 @@ export const chatMessageManagerMixin = {
     } finally {
       this.messageResendPendingIds = (this.messageResendPendingIds || [])
         .filter((id) => id !== normalizedId);
+    }
+  },
+
+  /** Only the verified author may resend an agent instruction the server reported as expired. */
+  canResendE1Instruction(message) {
+    const viewerNpub = String(this.session?.npub || '').trim();
+    return message?.e1_instruction?.state === 'stale'
+      && message?.e1_state === 'decrypted'
+      && Boolean(viewerNpub)
+      && message?.e1_author_npub === viewerNpub;
+  },
+
+  async resendE1Instruction(recordId) {
+    const message = await getMessageById(recordId);
+    if (!this.canResendE1Instruction(message)) return false;
+    try {
+      const updated = await resendTowerPgMessageInstructionFromLocal(this, message);
+      await upsertMessage(updated);
+      this.patchMessageLocal(updated);
+      return true;
+    } catch (error) {
+      this.error = `The agent request could not be sent again: ${error instanceof Error ? error.message : String(error)}`;
+      return false;
     }
   },
 

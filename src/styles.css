@@ -8682,6 +8682,20 @@ html.wingman-iphone-webview .chat-channel-tab-scroll * {
   background: var(--destructive);
 }
 
+/* Encrypted workspaces: an agent instruction the server reported as expired. */
+.chat-e1-instruction-notice {
+  margin-top: 0.35rem;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  border-left: 2px solid var(--warning);
+  padding-left: 0.5rem;
+}
+
+.chat-e1-instruction-notice button {
+  margin-left: 0.25rem;
+  font-size: inherit;
+}
+
 /* --- Chat message actions menu --- */
 
 .chat-msg-actions-menu {
