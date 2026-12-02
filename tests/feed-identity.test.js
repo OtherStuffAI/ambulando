@@ -3,6 +3,13 @@ import { resolvePgReaderActorId } from '../src/pg-reader-identity.js';
 import { ensureFeedReaderIdentity, readerContext, hydrateFeedReader } from '../src/feed/tower.js';
 import { openWorkspaceDb } from '../src/db.js';
 import { syncManagerMixin } from '../src/sync-manager.js';
+// Synthetic non-decodable npubs: the E1 resolver boundary is stated standard here (real
+// encrypted/unknown/standard resolution is covered in e1-record-sync-gate.test.js).
+vi.mock('../src/e1/workspace-mode.js', async (importOriginal) => ({
+  ...(await importOriginal()),
+  resolveWorkspaceE1State: async () => ({ state: 'standard', source: 'test_standard_workspace' }),
+}));
+
 
 const me = (npub = 'reader-npub', actor_id = 'reader-actor', workspace_id = 'workspace') => ({ actor: { npub, actor_id }, identity: { workspace_id } });
 const store = () => ({ session: { npub: 'reader-npub' }, backendUrl: 'https://tower.example', _workspaceSelectionGeneration: 1, currentWorkspace: { workspaceId: 'workspace', workspaceOwnerNpub: 'owner', pgSessionNpub: 'reader-npub', pgMe: me() } });

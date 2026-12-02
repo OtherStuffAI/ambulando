@@ -1,17 +1,19 @@
 import { nostrViewerMixin, nostrViewerUrl } from './nostr-viewer.js';
 import { createFeedSubscription, patchFeedSubscription, patchFeedItemState } from '../tower-command-intents.js';
 import { getWorkspaceDb } from '../db.js';
-import { readerContext, ensureFeedReaderIdentity } from './tower.js';
+import { readerContext, ensureFeedReaderIdentity, feedReaderState, FEEDS_UNAVAILABLE_ENCRYPTED } from './tower.js';
+import { E1_WORKSPACE_STATES } from '../e1/workspace-mode.js';
 import { feedContextKey, feedProjection, feedRowKey, purgePrivateFeedBodies } from './store.js';
 import { FeedSourceService, validateFeedSource } from './source-service.js';
 import { FeedParser } from './parser.js';
 import { resolveSubscriptionSource, resolveFeedUrlSource } from './transport.js';
 import { publicFeedUrl, safeFeedUrl } from './normalize.js';
 const RUNTIMES = new WeakMap();
+const readerContextKey = (c) => JSON.stringify([c.baseUrl, c.workspaceId, c.sessionNpub, c.generation]);
 export const subscribedReaderMixin = {
   ...nostrViewerMixin,
   subscribedFeedItems: [], subscribedFeedSources: [], subscribedFeedStatus: [], subscribedFeedError: '',
-  feedManualGeneration: 0, feedAddOpen: false, feedManualBusy: false, feedManualStatus: '', publicFeedDraft: '', showDismissedFeeds: false,
+  feedsAwaitingWorkspaceState: '', feedManualGeneration: 0, feedAddOpen: false, feedManualBusy: false, feedManualStatus: '', publicFeedDraft: '', showDismissedFeeds: false,
   get visibleSubscribedFeedItems() { return [...(this.feedSourceFilter === 'nostr' ? [] : this.subscribedFeedItems), ...(this.feedSourceFilter === 'feeds' ? [] : this.visibleNostrNotifications || [])].filter(i => this.showDismissedFeeds || !i.dismissed).sort((a, b) => String(b.published).localeCompare(String(a.published))).slice(0, 500); },
   startSubscribedReader() {
     const c = readerContext(this); if (!c.workspaceId || !c.readerActorId || !this.session) return;
@@ -59,6 +61,18 @@ export const subscribedReaderMixin = {
   },
   async activateFeeds() {
     if (!this.session || !readerContext(this).workspaceId) return;
+    const key = readerContextKey(readerContext(this));
+    const state = await feedReaderState(this);
+    if (readerContextKey(readerContext(this)) !== key) return;
+    if (state !== E1_WORKSPACE_STATES.STANDARD) {
+      // No feed request unless positively standard. Unknown is a neutral wait (no error copy);
+      // resumeFeedsAfterWorkspaceUpdate re-activates once this same context resolves.
+      this.disposeSubscribedReader({ preserveAddForm: true });
+      this.feedsAwaitingWorkspaceState = state === E1_WORKSPACE_STATES.UNKNOWN ? key : '';
+      this.subscribedFeedError = state === E1_WORKSPACE_STATES.ENCRYPTED ? FEEDS_UNAVAILABLE_ENCRYPTED : '';
+      return;
+    }
+    this.feedsAwaitingWorkspaceState = '';
     const initial = readerContext(this), current = () => {
       const c = readerContext(this);
       return c.baseUrl === initial.baseUrl && c.workspaceId === initial.workspaceId && c.sessionNpub === initial.sessionNpub && c.generation === initial.generation;
@@ -68,6 +82,13 @@ export const subscribedReaderMixin = {
       this.startSubscribedReader();
       await this.requestTowerSyncFamily?.('feed-reader');
     }, current);
+  },
+  /** Called when workspace metadata changes: retries a feed activation that was waiting on unknown state. */
+  resumeFeedsAfterWorkspaceUpdate() {
+    const waiting = this.feedsAwaitingWorkspaceState;
+    if (!waiting) return;
+    this.feedsAwaitingWorkspaceState = '';
+    if (this.session && readerContextKey(readerContext(this)) === waiting) void this.activateFeeds();
   },
   async runFeedIntent(run, current = () => true) { this.subscribedFeedError = ''; try { return await run(); } catch (e) { if (!current()) return null;  this.subscribedFeedError = e.status === 404 ? (e.feedSource ? 'This app does not expose feeds. Check the feed URL or contact its maintainer.' : 'Feed reader APIs are unavailable on this Tower source build.') : e.status === 401 || e.status === 403 ? (e.feedSource ? 'This source denied feed access to your signed-in identity. Check its reader access, then retry.' : 'Feed access denied. Sign in with an authorised reader.') : e.message === 'reader_identity_pending' ? 'Your reader identity is still connecting. Retry when signed in to this workspace.' : e.message === 'feed_disposed' ? 'Your workspace or identity changed. Open Feeds again to continue.' : e.message === 'unsupported_source_transport' ? 'This app has no registered FIPS feed endpoint. Choose HTTPS for this connection to read its feeds.' : e.message === 'unsafe_graph_target' ? 'The source graph target does not match this workspace registration.' : e.message === 'authenticated_feed_unavailable' ? 'This private source has no available authorization binding for this URL. Check source access with its maintainer.' : e.message === 'feed_http_401' || e.message === 'feed_http_403' ? 'The source denied access. Sign in with an authorized reader or check its permissions.' : e.message === 'unsupported_content_type' ? 'This URL did not return a JSON Feed or RSS document.' : e instanceof TypeError ? 'Cannot reach this feed. Check the source connection and its browser CORS settings, then retry.' : e.name === 'AbortError' || e.name === 'TimeoutError' ? 'The feed request timed out. Retry to reconnect.' : e.message || 'Feed unavailable.'; return null; } },
   closeFeedAdd() { this.feedManualGeneration++; RUNTIMES.get(this)?.validation?.abort(); this.feedAddOpen = false; this.feedManualBusy = false; this.feedManualStatus = ''; },

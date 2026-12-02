@@ -1430,7 +1430,8 @@ export const connectSettingsManagerMixin = {
       throw new Error('Workspace descriptor app identity mismatch');
     }
     if (candidate.workspaceId !== verified.workspaceId || candidate.workspaceOwnerNpub !== verified.workspaceOwnerNpub) throw new Error('Workspace descriptor selection mismatch');
-    if (verifyRegistration) await requireRegisteredAmbulandoApp(towerBaseUrl, verified.workspaceOwnerNpub, { appNpub: verified.appNpub, workspaceId: verified.workspaceId, towerNpub: verified.towerServiceNpub });
+    // pilotLoopbackHttp: in VITE_E1_PILOT builds only, a strict http:// loopback Tower (local disposable stack) may be verified.
+    if (verifyRegistration) await requireRegisteredAmbulandoApp(towerBaseUrl, verified.workspaceOwnerNpub, { appNpub: verified.appNpub, workspaceId: verified.workspaceId, towerNpub: verified.towerServiceNpub, pilotLoopbackHttp: true });
     const me = await getTowerPgWorkspaceMe(verified.workspaceId, {
       baseUrl: towerBaseUrl,
       appNpub: verified.appNpub || FLIGHT_DECK_PG_APP_NPUB,

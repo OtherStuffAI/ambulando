@@ -4,6 +4,7 @@ import { bytesToHex } from '@noble/hashes/utils.js';
 import { createNip98AuthHeader } from './auth/nostr.js';
 import { FLIGHT_DECK_PG_APP_NPUB } from './app-identity.js';
 import { nip19 } from 'nostr-tools';
+import { isE1PilotEnabled } from './e1/gate.js';
 
 const text = value => String(value ?? '').trim();
 const fail = (code, message) => { throw Object.assign(new Error(message), { code }); };
@@ -13,6 +14,22 @@ export function nstackHttpsOrigin(value) {
   if (!url || url.protocol !== 'https:' || url.hostname.endsWith('.fips') || url.username || url.password || url.search || url.hash || url.pathname !== '/') {
     fail('endpoint_invalid', 'Enter a root HTTPS nStack address without credentials or query parameters.');
   }
+  return url.origin;
+}
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+/**
+ * Encrypted-workspace pilot only: a strict root `http://` loopback origin for a
+ * local disposable stack (localhost, 127.0.0.1 or [::1]; no credentials, path,
+ * query or fragment). Returns null otherwise, including in non-pilot builds;
+ * callers then apply the normal HTTPS rule. Never used for discovery.
+ */
+export function nstackPilotLoopbackOrigin(value, { env } = {}) {
+  if (!isE1PilotEnabled(env)) return null;
+  const raw = text(value);
+  let url;
+  try { url = new URL(raw); } catch { return null; }
+  if (url.protocol !== 'http:' || !LOOPBACK_HOSTS.has(url.hostname) || url.username || url.password
+    || url.search || url.hash || url.pathname !== '/' || (raw !== url.origin && raw !== `${url.origin}/`)) return null;
   return url.origin;
 }
 export async function nstackJson(url, { fetchImpl = globalThis.fetch, authHeader = createNip98AuthHeader, signed = true, appNpub } = {}) {
@@ -75,7 +92,10 @@ export async function requireRegisteredAmbulandoApp(origin, ownerNpub, options =
     if (transport.error || transport.transport !== 'native' || !transport.handle
       || (options.towerNpub && transport.serviceNpub !== options.towerNpub)) fail('fips_unavailable', 'The selected FIPS transport is unavailable or belongs to another Tower. No HTTPS fallback was attempted.');
     registrationOrigin = normalizeFipsEndpoint(transport.endpoint);
-  } else { registrationOrigin = nstackHttpsOrigin(origin); }
+  } else {
+    // The pilot loopback allowance applies only when the caller opts in for its own verification.
+    registrationOrigin = (options.pilotLoopbackHttp === true && nstackPilotLoopbackOrigin(origin, options)) || nstackHttpsOrigin(origin);
+  }
   const payload = await nstackJson(`${registrationOrigin}/api/v4/flightdeck-pg/workspaces/${encodeURIComponent(options.workspaceId)}/app-registration`, {
     ...options, fetchImpl: transport.mode === 'fips' ? towerFetch : (options.fetchImpl || towerFetch),
   });

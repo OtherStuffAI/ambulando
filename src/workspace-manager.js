@@ -658,6 +658,8 @@ export const workspaceManagerMixin = {
   mergeKnownWorkspaces(entries = []) {
     this.knownWorkspaces = mergeWorkspaceEntries(this.knownWorkspaces, entries);
     this.syncWorkspaceProfileDraft();
+    // Feeds wait on an unknown encryption state; descriptor or summary metadata may resolve it.
+    this.resumeFeedsAfterWorkspaceUpdate?.();
   },
 
   filterKnownWorkspacesForActiveSession() {

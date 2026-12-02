@@ -10,6 +10,13 @@ import { prepareFeedCommand } from '../src/feed/tower.js';
 import { TowerSyncService } from '../src/tower-sync-service.js';
 import { feedContextKey, feedRowKey } from '../src/feed/store.js';
 import { installLegacyStandardWorkspaceGate } from './helpers/e1-standard-workspace.js';
+// Synthetic non-decodable npubs: the E1 resolver boundary is stated standard here (real
+// encrypted/unknown/standard resolution is covered in e1-record-sync-gate.test.js).
+vi.mock('../src/e1/workspace-mode.js', async (importOriginal) => ({
+  ...(await importOriginal()),
+  resolveWorkspaceE1State: async () => ({ state: 'standard', source: 'test_standard_workspace' }),
+}));
+
 
 // Pre-E1 API suite: workspaces resolve through the real E1 resolver and central
 // gate from an explicit legacy-standard capability statement.

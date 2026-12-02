@@ -332,6 +332,27 @@ are Tower PG only.
   must be an exact seven-key NIP-01 object. A raw JSON string body must equal
   the canonical serialization of the validated object, so duplicate keys cannot
   carry text past validation.
+- **Record sync.** The device checkpoint protocol (register, ack, retire,
+  cache adoption, selective repair) is a structural allowlist typed exactly as
+  Tower validates it: UUID client ids, cursors and manifest ids; decimal
+  revisions; Tower's record family enum; record ids that are a UUID,
+  `task:actor` or `viewer:type:resource`; bounded arrays; and exact keys.
+  Register's empty raw body counts as absent for inspection only, and only on
+  the body-less routes. Record page reads accept only `large_records=chunked_v1`
+  and `extension=bounded_snapshot_v1`. Without this, an encrypted workspace
+  cannot sync at all.
+- **Feeds.** Feeds load only in a positively standard workspace. In an
+  encrypted workspace the reader sends nothing and shows "Feeds are not
+  available in encrypted workspaces yet." While the state is still unresolved
+  (a cold start before workspace metadata arrives), the reader sends nothing and
+  shows no error. It activates automatically when a metadata update resolves the
+  same workspace context as standard. Feed writes stay refused.
+- **Local Tower verification.** In pilot builds only, Connect's create and
+  select registration check accepts a strict root `http://` loopback Tower
+  (`localhost`, `127.0.0.1` or `[::1]`; no credentials, path, query or
+  fragment) so a local disposable stack can be verified. The caller opts in
+  explicitly. Production builds, non-loopback `http://`, nStack discovery and
+  Agent Space keep the HTTPS-only rule.
 - **Unqualified families.** Comments, files, audio notes and reactions cannot
   be authentic in an encrypted workspace. Their mapped rows are hidden
   (`record_state: 'deleted'`, `e1_state: 'unsupported'`) with text cleared

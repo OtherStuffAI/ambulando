@@ -10,6 +10,13 @@ import { discoverFeedApps, listWappFeeds, validateGraphTargets, signedReaderJson
 import { materializeFeedReaderEvent } from '../src/feed/materialize.js';
 import { applyPgRecordChanges } from '../src/pg-record-delta.js';
 import fixture from './fixtures/flightdeck-record-delta-v1.json';
+// Synthetic non-decodable npubs: the E1 resolver boundary is stated standard here (real
+// encrypted/unknown/standard resolution is covered in e1-record-sync-gate.test.js).
+vi.mock('../src/e1/workspace-mode.js', async (importOriginal) => ({
+  ...(await importOriginal()),
+  resolveWorkspaceE1State: async () => ({ state: 'standard', source: 'test_standard_workspace' }),
+}));
+
 const workspaceId = fixture.one_message_delta.changes[0].workspace_id;
 const store = () => ({ backendUrl: 'https://tower.example', session: { npub: 'npub-reader' }, currentWorkspace: { workspaceId, workspaceOwnerNpub: 'owner', pgSessionNpub: 'npub-reader', pgMe: { actor: { actor_id: 'reader', npub: 'npub-reader' } } } });
 const context = feedContextKey({ baseUrl: 'https://tower.example', workspaceId, readerActorId: 'reader' });

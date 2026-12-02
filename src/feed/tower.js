@@ -4,6 +4,24 @@ import { towerPgFeedRequest, getTowerPgWorkspaceMe } from '../api.js';
 import { getWorkspaceDb } from '../db.js';
 import { resolveTowerPgWorkspaceContext } from '../pg-read-hydrator.js';
 import { feedContextKey, feedRowKey, putFeedRows } from './store.js';
+import { E1_WORKSPACE_STATES, resolveWorkspaceE1State } from '../e1/workspace-mode.js';
+
+export const FEEDS_UNAVAILABLE_ENCRYPTED = 'Feeds are not available in encrypted workspaces yet.';
+
+/**
+ * Feeds are an unqualified family for encrypted workspaces. They load only in a
+ * positively standard workspace; encrypted or unresolved state sends no feed
+ * request at all (fail closed, no plaintext path).
+ */
+export async function feedReaderState(store) {
+  const c = resolveTowerPgWorkspaceContext(store);
+  if (!c.workspaceId) return E1_WORKSPACE_STATES.STANDARD;
+  const resolved = await resolveWorkspaceE1State(c).catch(() => ({ state: E1_WORKSPACE_STATES.UNKNOWN }));
+  return resolved.state;
+}
+export async function feedReaderAllowed(store) {
+  return (await feedReaderState(store)) === E1_WORKSPACE_STATES.STANDARD;
+}
 export function readerContext(store) {
   const c = resolveTowerPgWorkspaceContext(store);
   return { ...c, readerActorId: resolvePgReaderActorId(store) };
@@ -29,7 +47,12 @@ export async function ensureFeedReaderIdentity(store, { readMe = getTowerPgWorks
   try { return await promise; } finally { if (IDENTITIES.get(store)?.promise === promise) IDENTITIES.delete(store); }
 }
 const validateReaderRow = inboundFeedReaderRow;
-export async function hydrateFeedReader(store, { request = towerPgFeedRequest, db = getWorkspaceDb(), replay = true } = {}) {
+export async function hydrateFeedReader(store, { request = towerPgFeedRequest, db = getWorkspaceDb(), replay = true, allowed = feedReaderAllowed } = {}) {
+  const before = readerContext(store), beforeKey = JSON.stringify([before.baseUrl, before.workspaceId, before.sessionNpub, before.generation]);
+  // A quiet no-op (never a sync failure) where feeds are unavailable.
+  if (!(await allowed(store))) return { subscriptions: 0, unavailable: 'encrypted_workspace' };
+  const after = readerContext(store);
+  if (JSON.stringify([after.baseUrl, after.workspaceId, after.sessionNpub, after.generation]) !== beforeKey) throw new Error('feed_disposed');
   const c = await ensureFeedReaderIdentity(store), context = feedContextKey(c), generation = c.generation;
   if (!c.readerActorId) throw new Error('reader_identity_pending');
   const current = () => { if (feedContextKey(readerContext(store)) !== context || readerContext(store).generation !== generation) throw new Error('feed_disposed'); };

@@ -5,6 +5,13 @@ vi.mock('../src/feed/parser.js', async () => {
 });
 import { openWorkspaceDb } from '../src/db.js';
 import { subscribedReaderMixin } from '../src/feed/reader-manager.js';
+// Synthetic non-decodable npubs: the E1 resolver boundary is stated standard here (real
+// encrypted/unknown/standard resolution is covered in e1-record-sync-gate.test.js).
+vi.mock('../src/e1/workspace-mode.js', async (importOriginal) => ({
+  ...(await importOriginal()),
+  resolveWorkspaceE1State: async () => ({ state: 'standard', source: 'test_standard_workspace' }),
+}));
+
 let db, s;
 const json = { version: 'https://jsonfeed.org/version/1.1', title: 'Example', items: [{ id: 'one', content_text: 'Hello' }] };
 beforeEach(async () => {

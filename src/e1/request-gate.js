@@ -76,6 +76,52 @@ const FIELD = Object.freeze({
 });
 
 const TASK_STATE = FIELD.enumOf([...TASK_STATES]);
+
+// Record-sync (protocol v2) device checkpoints, typed exactly as Tower validates them
+// (flightdeck-pg.ts record-sync routes; flightdeck-record-{checkpoints,adoption,priority,large}.ts).
+// Tower's record family enum (flightdeck-record-families.ts recordFamilies).
+export const E1_RECORD_SYNC_FAMILIES = Object.freeze(['scope_order', 'scope', 'channel', 'thread', 'message', 'task', 'task_comment',
+  'task_assignment', 'doc', 'doc_comment', 'file', 'file_folder', 'audio_note', 'daily_note', 'personal_wapp', 'resource_view_state',
+  'autopilot_connection', 'workspace_agent', 'feed_subscription', 'feed_item_state', 'context_component', 'context_reference', 'personal_pin']);
+const RECORD_SYNC_LIMIT = 200;
+const DECIMAL = (value) => typeof value === 'string' && /^(0|[1-9][0-9]{0,18})$/.test(value);
+const CLIENT_ID = (value) => FIELD.uuid(value) && value !== '00000000-0000-0000-0000-000000000000';
+const RECORD_FAMILY = FIELD.enumOf(E1_RECORD_SYNC_FAMILIES);
+// Record identities: a row UUID, task_assignment `task:actor`, resource_view_state `viewer:type:resource`.
+const RECORD_ID = (value) => typeof value === 'string' && (
+  FIELD.uuid(value)
+  || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
+  || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:(thread|task|document):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
+);
+
+function exactKeys(value, keys) {
+  return plainObject(value) && Object.keys(value).sort().join(',') === [...keys].sort().join(',');
+}
+
+function boundedRows(value, check, { min = 0 } = {}) {
+  return Array.isArray(value) && value.length >= min && value.length <= RECORD_SYNC_LIMIT && value.every(check);
+}
+
+const RECEIPT_ROW = (row) => exactKeys(row, ['manifest_id', 'sha256']) && FIELD.uuid(row.manifest_id) && FIELD.hex64(row.sha256);
+const INVENTORY_ROW = (row) => plainObject(row) && RECORD_FAMILY(row.family) && RECORD_ID(row.id) && (
+  (exactKeys(row, ['family', 'id', 'state']) && row.state === 'missing')
+  || (exactKeys(row, ['family', 'id', 'state', 'version']) && ['active', 'deleted'].includes(row.state) && DECIMAL(row.version))
+);
+const REPAIRED_ROW = (row) => exactKeys(row, ['family', 'id', 'state', 'version']) && RECORD_FAMILY(row.family) && RECORD_ID(row.id)
+  && ['active', 'deleted'].includes(row.state) && DECIMAL(row.version);
+const REPAIR_ROW = (row) => plainObject(row) && RECORD_FAMILY(row.family) && RECORD_ID(row.id)
+  && (exactKeys(row, ['family', 'id']) || (exactKeys(row, ['family', 'id', 'version']) && DECIMAL(row.version)));
+
+const NO_BODY = (body) => body === undefined || body === null;
+
+function recordSyncBody(check) {
+  const inspect = (body) => {
+    if (!check(body)) throw refusal('Record-sync request does not match the typed checkpoint shape');
+  };
+  if (check === NO_BODY) inspect.bodyless = true;
+  return inspect;
+}
+
 const VIEW_TYPE = FIELD.enumOf(['thread', 'task', 'document']);
 const LEASE_ENTITY = FIELD.enumOf(['doc', 'document', 'task', 'scope']);
 
@@ -118,6 +164,20 @@ const STRUCTURAL_WORKSPACE_ROUTES = Object.freeze([
     member_npub: FIELD.npub, kind: FIELD.enumOf(['human', 'agent']), role: FIELD.constant('member'),
   }, { required: ['member_npub'] })),
   route('POST', `/members/${SEG}/removal-preview`, schemaBody({}), [FIELD.uuid]),
+  // Record-sync device checkpoints: without these an encrypted workspace cannot sync at all.
+  route('POST', `/record-sync/clients/${SEG}`, recordSyncBody(NO_BODY), [CLIENT_ID]),
+  route('DELETE', `/record-sync/clients/${SEG}`, recordSyncBody(NO_BODY), [CLIENT_ID]),
+  route('POST', `/record-sync/clients/${SEG}/ack`, recordSyncBody((body) => plainObject(body)
+    && Object.keys(body).every((key) => ['cursor', 'expected_revision', 'large_record_receipts'].includes(key))
+    && FIELD.uuid(body.cursor) && DECIMAL(body.expected_revision)
+    && (body.large_record_receipts === undefined || boundedRows(body.large_record_receipts, RECEIPT_ROW))), [CLIENT_ID]),
+  route('POST', `/record-sync/clients/${SEG}/adoption`, recordSyncBody((body) => (
+    (exactKeys(body, ['request_id', 'manifest_cursor', 'expected_checkpoint_revision'])
+      && FIELD.uuid(body.request_id) && FIELD.uuid(body.manifest_cursor) && DECIMAL(body.expected_checkpoint_revision))
+    || (exactKeys(body, ['cursor', 'inventory']) && FIELD.uuid(body.cursor) && boundedRows(body.inventory, INVENTORY_ROW))
+    || (exactKeys(body, ['cursor', 'repaired']) && FIELD.uuid(body.cursor) && boundedRows(body.repaired, REPAIRED_ROW))
+  )), [CLIENT_ID]),
+  route('POST', '/record-sync/repair', recordSyncBody((body) => exactKeys(body, ['records']) && boundedRows(body.records, REPAIR_ROW, { min: 1 }))),
   route('POST', `/members/${SEG}/remove`, schemaBody({ confirmation_token: FIELD.uuid, confirm_npub: FIELD.npub }, { required: ['confirmation_token', 'confirm_npub'] }), [FIELD.uuid]),
 ]);
 
@@ -381,7 +441,7 @@ subscriptions pins pin-order thread-pins scope-order autopilot-agents autopilot-
 agent-session-health response-activities message-activity invocations approvals personal-wapps apps napplets bundle
 canvases org-data daily-notes daily-scope agent-access drive shares storage download-url content user workspace-keys
 workspace-key-mappings keys records summary history schemas wapps workrooms workspace-agents workspace-report
-participants relationships links components general`.split(/\s+/).filter(Boolean));
+participants relationships links components general priority repair-manifest`.split(/\s+/).filter(Boolean));
 const SLUG_PARENTS = new Set(['preferences', 'pins', 'org-data', 'notifications', 'resource-view-states', 'record-sync', 'napplets', 'state', 'schemas']);
 const SLUG = /^[a-z][a-z0-9_.-]{0,63}$/;
 const DIGITS = (value) => /^\d{1,19}$/.test(value);
@@ -396,14 +456,17 @@ const QUERY_VALUE = Object.freeze({
   cursor: OPAQUE, after_commentary_cursor: OPAQUE, last_event_id: OPAQUE, token: OPAQUE,
   channel_id: ID, scope_id: ID, thread_id: ID, target_id: ID, entity_id: ID, invocation_id: ID, activity_id: ID, session_id: ID,
   client_id: ID, origin_storage_object_id: ID, origin_message_id: ID, owner_actor_id: ID, invitation_uuid: ID,
+  task_id: ID, document_id: ID, resource_id: ID,
   revision_write_uuid: ID, version_id: ID, record_family_hash: FIELD.hex64,
   app_npub: FIELD.npub, viewer_npub: FIELD.npub, owner_npub: FIELD.npub, ws_key_npub: FIELD.npub, workspace_user_key_npub: FIELD.npub,
   recipient_npub: FIELD.npub, created_by_npub: FIELD.npub, member_npub: FIELD.npub, npub: FIELD.npub, workspace_owner_npub: FIELD.npub,
-  include_archived: BOOLISH, archived: BOOLISH, include_cleared: BOOLISH, latest: BOOLISH, large_records: BOOLISH,
+  include_archived: BOOLISH, archived: BOOLISH, include_cleared: BOOLISH, latest: BOOLISH,
+  // Record-sync page extensions (Tower accepts exactly these values).
+  large_records: FIELD.constant('chunked_v1'), extension: FIELD.constant('bounded_snapshot_v1'),
   effective_transcript: BOOLISH, storage: BOOLISH,
   updated_since: TIMESTAMP, since: TIMESTAMP, note_date: TIMESTAMP,
   target_type: WORD, resource_type: WORD, entity_type: WORD, family: WORD, status: WORD, state: WORD, role: WORD, range: WORD,
-  action: WORD, extension: WORD,
+  action: WORD,
 });
 
 function typedSegment(segment, previous) {
@@ -558,8 +621,11 @@ export async function assertE1RequestAllowed({ url: input, method = 'GET', body,
   const structural = matchRoute(pg ? STRUCTURAL_WORKSPACE_ROUTES : STRUCTURAL_GLOBAL_ROUTES, verb, rest);
   if (structural) {
     // Structural bodies are absent or a plain JSON object; text, bytes, FormData and the like never pass.
-    if (bytes || (json !== undefined && json !== null && !plainObject(json))) throw refusal('Structural request body must be a JSON object');
-    structural.entry.check(json, {});
+    // Exception, for inspection only: an empty raw body (record-sync register) counts as absent on the
+    // body-less routes. The request bytes are not rewritten.
+    const emptyRaw = bytes?.byteLength === 0 && structural.entry.check.bodyless === true;
+    if ((bytes && !emptyRaw) || (json !== undefined && json !== null && !plainObject(json))) throw refusal('Structural request body must be a JSON object');
+    structural.entry.check(emptyRaw ? undefined : json, {});
     return;
   }
   if (resolved.state !== E1_WORKSPACE_STATES.ENCRYPTED) throw unknownWorkspaceStateRefusal(resolved.source);

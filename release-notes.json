@@ -6131,6 +6131,12 @@
       "label": "Encrypted workspace pilot agent invitations and instruction resend",
       "notes": [],
       "noUserVisibleChanges": true
+    },
+    {
+      "buildNumber": 2791,
+      "label": "Encrypted workspace pilot record sync and local Tower verification",
+      "notes": [],
+      "noUserVisibleChanges": true
     }
   ]
 }
