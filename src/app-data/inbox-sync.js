@@ -1,18 +1,46 @@
-import { executeInboxRequest, getTowerPgThread, getTowerPgTask, getTowerPgDoc } from '../api.js';
+import { executeInboxRequest, getTowerPgThread, getTowerPgTask, getTowerPgDoc, getTowerPgFile } from '../api.js';
+import { APPROVED_SOURCE_INSTALLATIONS, SOURCE_CAPTURE_SESSION, captureSourceSnapshot, verifySourceSelection } from './source-snapshot.js';
 import { getWorkspaceDb } from '../db.js';
 import { inboxCounter } from './inbox-commands.js';
 import { genericInboxContext } from './inbox-store.js';
 import { inboxRequest, inboxRowRequest, inboxNaturalKeyRequest, inboxSyncRequest, parseInboxSyncPage, prepareInboxAttempt, rebaseInboxAttempt, verifyInboxCapabilities } from './inbox-protocol.js';
 
 export async function readAuthorizedInboxSource(context, command) {
-  const readers = { thread: getTowerPgThread, task: getTowerPgTask, document: getTowerPgDoc };
+  const readers = { thread: getTowerPgThread, task: getTowerPgTask, document: getTowerPgDoc, file: getTowerPgFile };
   const reader = readers[command.resourceType];
-  // Files remain held until retained comment revisions/recovery are available.
-  if (!reader) throw new Error('Exact file activity recovery is not available');
+  if (!reader) throw new Error('Inbox source type unavailable');
   const result = await reader(context.workspaceId, command.resourceId, context);
-  const row = result.thread ?? result.task ?? result.doc;
+  const row = result.thread ?? result.task ?? result.doc ?? result.file;
   if (!row || row.id !== command.resourceId || row.archived_at || row.deleted_at || ['deleted', 'archived'].includes(row.record_state)) throw new Error('Inbox source unavailable');
   return row;
+}
+
+// Called only by the existing inbox network owner. No source installation is
+// approved in this release, so production never requests the future endpoint.
+export async function captureInboxFileSources({ context, capabilities, cards, send, current, signal, selection, approved = APPROVED_SOURCE_INSTALLATIONS, readSource = readAuthorizedInboxSource, now = Date.now }) {
+  const verified = verifySourceSelection(capabilities, selection, approved);
+  const sources = {};
+  const time = now();
+  const ids = [...new Set(cards.filter(card => {
+    const activityAt = Date.parse(card.inboxActivityAt || card.activityAt || card.updated_at || card.created_at || card.uploaded_at || '');
+    return Number.isFinite(activityAt) && activityAt >= time - 5 * 86400000 && activityAt <= time;
+  }).map(card => card.record_id))];
+  if (ids.length > 200) throw new Error('Source capture file budget exceeded');
+  for (const resourceId of ids) {
+    signal?.throwIfAborted();
+    if (!current()) throw new Error('Source context changed');
+    const source = await readSource(context, { resourceType: 'file', resourceId });
+    const capture = await captureSourceSnapshot({ context, selection: verified, parentId: resourceId, send, current, signal });
+    if (!current()) throw new Error('Source context changed');
+    if (capture.deleted) continue;
+    // Source metadata remains independently authorized; snapshot supplies only
+    // the revision witness. It never contributes badges or source timestamps.
+    sources[resourceId] = { resource_type: 'file', resource_id: resourceId, scope_id: source.scope_id, channel_id: source.channel_id,
+      activity_version: capture.activityVersion, head: capture.head, rows: capture.rows, contextKey: context.key, generation: context.generation,
+      selection: verified, captureSession: SOURCE_CAPTURE_SESSION, expiresAt: now() + 30000 };
+  }
+  if (!current()) throw new Error('Source context changed');
+  return sources;
 }
 
 // A family of TowerSyncService, never a second poller or writer. The transport
@@ -38,11 +66,29 @@ export async function synchronizeGenericInbox(store, options = {}) {
     };
     const source = command => (options.readSource ?? readAuthorizedInboxSource)(context, command);
     try {
+      await materialize({ action: 'source-hold' });
       const caps = await send(inboxRequest(context, 'capabilities'));
       if (caps.status === 200 || caps.body?.code === 'unsupported_read_profile') await materialize({ action: 'profile' });
       if (caps.status !== 200) throw new Error(caps.body?.code ?? 'Inbox profile unavailable');
       verifyInboxCapabilities(caps.body);
       await materialize({ action: 'profile' });
+      // An approved identity is pinned in source by a later reviewed release.
+      // Injectable fixture pins exercise this path without a live installation.
+      const approved = options.approvedSourceInstallations ?? APPROVED_SOURCE_INSTALLATIONS;
+      const selection = approved.find(entry => entry.profileVersion === caps.body.manifest_version && entry.profileChecksum === caps.body.manifest_sha256);
+      await materialize({ action: 'source-selection', selection: selection ?? null });
+      let fileCaptureReady = false;
+      if (selection) {
+        try {
+          const fileSources = await captureInboxFileSources({ context, capabilities: caps.body, cards: options.sourceCards ?? store.autopilotOverviewFiles ?? [],
+            send, current, signal: service.readAbortController.signal, selection, approved, readSource: options.readSource ?? readAuthorizedInboxSource });
+          await materialize({ action: 'sources', sources: fileSources });
+          fileCaptureReady = true;
+        } catch (error) {
+          if (!current() || service.readAbortController.signal.aborted) throw error;
+          await materialize({ action: 'source-error', error: error.message });
+        }
+      }
       let state = await db.generic_inbox_state.get(context.key);
       let cursor = state?.cursor ?? null;
       let snapshot = !cursor;
@@ -65,7 +111,21 @@ export async function synchronizeGenericInbox(store, options = {}) {
       for (const op of state.pending) {
         if (op.conflict) continue;
         let attempt = op.attempt;
-        const authorized = await source(op.command);
+        if (op.command.resourceType === 'file' && (!selection || !fileCaptureReady)) continue;
+        let authorized;
+        if (op.command.resourceType === 'file') {
+          try {
+            authorized = await source(op.command);
+            const capture = await captureSourceSnapshot({ context, selection, parentId: op.command.resourceId, send, current, signal: service.readAbortController.signal });
+            if (capture.deleted) throw new Error('Inbox source unavailable');
+            authorized = { ...authorized, activity_version: capture.activityVersion };
+          } catch (error) {
+            if (!current() || service.readAbortController.signal.aborted) throw error;
+            await materialize({ action: 'source-error', error: error.message });
+            fileCaptureReady = false;
+            continue;
+          }
+        } else authorized = await source(op.command);
         if (BigInt(inboxCounter(authorized.activity_version)) < BigInt(op.command.activityVersion)) throw new Error('Observed activity is ahead of source');
         if (!attempt) {
           const response = await send(inboxNaturalKeyRequest(context, op.command.resourceType, op.command.resourceId));

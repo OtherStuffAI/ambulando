@@ -1,6 +1,24 @@
 const { test, expect } = require('playwright/test');
 const { serveBuiltFlightDeck } = require('./fixtures/serve-built-flightdeck.cjs');
 test.use({ serviceWorkers: 'block' });
+test('unapproved source selections cannot activate file controls in the production bundle', async ({ page }) => {
+  await page.route('**/*', route => serveBuiltFlightDeck(route));
+  await page.goto('/');
+  await page.waitForFunction(() => window.Alpine?.store('chat')?.routeSyncPaused === false);
+  const result = await page.evaluate(() => {
+    const store = window.Alpine.store('chat');
+    const now = new Date().toISOString();
+    const id = '00000000-0000-4000-8000-000000000040';
+    store.genericInboxState = { ready: true, everGeneric: true, fileSourcesFresh: true, sourceSelection: { alias: 'unapproved' },
+      fileSources: { [id]: { resource_id: id, activity_version: '9007199254740993', expiresAt: Date.now() + 30000, selection: { alias: 'unapproved' } } } };
+    store.genericInboxRows = []; store.genericInboxSources = []; store.genericInboxShowDismissed = false;
+    const cards = [{ record_id: id, inboxKind: 'file', inboxActivityAt: now, name: 'Authorized fixture file' }];
+    const inbox = store.projectGenericInboxCards(cards);
+    store.genericInboxShowDismissed = true;
+    return { count: inbox.length, controls: inbox[0]?.genericInbox ?? null, dismissedCount: store.projectGenericInboxCards(cards).length };
+  });
+  expect(result).toEqual({ count: 1, controls: null, dismissedCount: 0 });
+});
 // Production HTML/bundle, synthetic authorized projections only: no signer or live writes.
 test('Home and Deck share source-window/private state and observed command controls', async ({ page }) => {
   await page.route('**/*', route => serveBuiltFlightDeck(route));

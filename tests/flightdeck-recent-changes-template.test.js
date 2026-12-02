@@ -65,11 +65,11 @@ describe('flight deck summary template', () => {
       html.indexOf('<div class="deck-right-stack"')
     );
 
-    expect(inbox.match(/'flightdeck-summary-card-inbox-unread': item\.isUnread/g)).toHaveLength(3);
+    expect(inbox.match(/'flightdeck-summary-card-inbox-unread': item\.isUnread/g)).toHaveLength(4);
     expect(inbox).toMatch(/item\.inboxKind === 'chat'[\s\S]*flightdeck-summary-card-inbox-unread/);
     expect(inbox).toMatch(/item\.inboxKind === 'task'[\s\S]*flightdeck-summary-card-inbox-unread/);
     expect(inbox).toMatch(/item\.inboxKind === 'document'[\s\S]*flightdeck-summary-card-inbox-unread/);
-    expect(inbox).not.toMatch(/item\.inboxKind === 'file'[\s\S]*flightdeck-summary-card-inbox-unread/);
+    expect(inbox).toMatch(/item\.inboxKind === 'file'[\s\S]*flightdeck-summary-card-inbox-unread/);
     expect(styles).toMatch(/--unread-pastel-red:\s*var\(--info-background\)/);
     expect(styles).toMatch(/\.flightdeck-summary-panel-inbox \.flightdeck-summary-card-inbox-unread,[\s\S]*background:\s*var\(--unread-pastel-red\)/);
     expect(styles).toMatch(/\.chat-post-thread-unread,[\s\S]*background:\s*var\(--unread-pastel-red\)/);

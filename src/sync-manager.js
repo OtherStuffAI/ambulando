@@ -3258,6 +3258,8 @@ export const syncManagerMixin = {
     }
 
     if (status === 'connected') {
+      this.holdGenericInboxFileSources?.();
+      void this.requestTowerSyncFamily?.('generic-inbox').catch(() => {});
       void this.requestTowerSyncFamily?.('private-preferences').catch(() => {});
       if (message?.serverTime) {
         recordAgentActivityServerTime(resolveTowerPgWorkspaceContext(this).baseUrl || this.backendUrl || '',
@@ -3273,6 +3275,7 @@ export const syncManagerMixin = {
     }
 
     if (status === 'reconnecting' || status === 'disconnected') {
+      this.holdGenericInboxFileSources?.();
       const currentConnectionKey = this.buildSSEConnectionKey?.() || '';
       const fallbackIsUsable = this.towerFallbackReachable === true
         && (!this.towerReachabilityConnectionKey || this.towerReachabilityConnectionKey === currentConnectionKey);
@@ -3416,7 +3419,10 @@ export const syncManagerMixin = {
         if (fallbackRefreshRequested) await this.recoverVisibleAgentActivities();
         if (events.some(event => event?.entity_type === 'private_preference')) await this.requestTowerSyncFamily('private-preferences');
         // A notification hint carries no content: it only means "pull changes now".
-        if (events.some(event => ['resource_view_state', 'task', 'doc', 'thread', 'file'].includes(event?.entity_type))) void this.requestTowerSyncFamily('generic-inbox').catch(() => {});
+        if (events.some(event => ['resource_view_state', 'task', 'doc', 'thread', 'file'].includes(event?.entity_type))) {
+          this.holdGenericInboxFileSources?.();
+          void this.requestTowerSyncFamily('generic-inbox').catch(() => {});
+        }
         if (events.some(event => event?.entity_type === 'notification_item')) await this.requestTowerSyncFamily('notification-inbox');
         const refreshPersonalAgents = events.some((event) => (
           String(event?.entity_type || '').trim() === 'personal_agent_settings'

@@ -6075,6 +6075,24 @@
       "notes": [
         "Dismiss, restore and mark updates unread on Deck when the workspace supports the verified inbox contract. File inbox controls remain unavailable pending activity recovery."
       ]
+    },
+    {
+      "buildNumber": 2780,
+      "label": "Retained source snapshot preparation",
+      "notes": [],
+      "noUserVisibleChanges": true
+    },
+    {
+      "buildNumber": 2781,
+      "label": "Retained source snapshot controls preparation",
+      "notes": [],
+      "noUserVisibleChanges": true
+    },
+    {
+      "buildNumber": 2782,
+      "label": "Retained source compatibility preparation",
+      "notes": [],
+      "noUserVisibleChanges": true
     }
   ]
 }

@@ -16,7 +16,9 @@ function validate(context, entry) {
 export async function applyGenericInboxOperation(input, db = getWorkspaceDb()) {
   const { context } = input;
   return db.transaction('rw', db.generic_inbox_rows, db.generic_inbox_state, async () => {
-    const state = await db.generic_inbox_state.get(context.key) ?? empty(context);
+    const existing = await db.generic_inbox_state.get(context.key);
+    if (!existing && input.action === 'source-hold') return;
+    const state = existing ?? empty(context);
     const putRow = async entry => {
       validate(context, entry);
       const key = rowKey(context, entry.table, entry.row.id);
@@ -25,7 +27,11 @@ export async function applyGenericInboxOperation(input, db = getWorkspaceDb()) {
       // Retain a version fence locally so an older receipt cannot resurrect a tombstone.
       await db.generic_inbox_rows.put({ key, context: context.key, table: entry.table, row: { ...entry.row, ...(entry.operation === 'delete' && !entry.row.deleted_at ? { deleted_at: 'tombstone' } : {}) } });
     };
-    if (input.action === 'profile') { state.everGeneric = true; state.error = ''; }
+    if (input.action === 'source-hold') { state.fileSourcesFresh = false; }
+    else if (input.action === 'source-selection') { state.sourceSelection = input.selection; state.fileSourcesFresh = false; }
+    else if (input.action === 'source-error') { state.fileSourcesFresh = false; state.fileSourceError = input.error; }
+    else if (input.action === 'sources') { state.fileSources = input.sources; state.fileSourcesFresh = true; state.fileSourceError = ''; }
+    else if (input.action === 'profile') { state.everGeneric = true; state.error = ''; }
     else if (input.action === 'sync') {
       if (input.snapshot) await db.generic_inbox_rows.where('context').equals(context.key).filter(entry => !entry.row.deleted_at).delete();
       for (const entry of input.rows) await putRow(entry);
@@ -50,9 +56,10 @@ export async function applyGenericInboxOperation(input, db = getWorkspaceDb()) {
       if (op) op.conflict = true;
       state.error = 'This inbox state changed on another device. Review it before trying again.';
     } else if (input.action === 'reset') {
+      state.fileSourcesFresh = false;
       state.cursor = null;
       state.ready = false;
-    } else if (input.action === 'error') { state.error = input.error; state.ready = false; }
+    } else if (input.action === 'error') { state.error = input.error; state.ready = false; state.fileSourcesFresh = false; }
     else throw new Error('Unknown generic inbox operation');
     await db.generic_inbox_state.put(state);
     return state;

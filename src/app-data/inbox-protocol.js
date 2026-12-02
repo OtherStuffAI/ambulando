@@ -1,9 +1,13 @@
 import manifest from './generated/ambulando-app-data.release.v5.3.json';
+import legacyManifest from './generated/ambulando-app-data.release.v5.2.json';
 import { MappingError } from './mapping.js';
 import { inboxCounter, inboxTable, planInboxCommand } from './inbox-commands.js';
 
 export const INBOX_PROFILE = Object.freeze({ version: '2', checksum: manifest.checksum });
 export const INBOX_TABLES = Object.freeze(['resource_view_states', 'file_resource_view_states']);
+// Explicit read/storage pairs. A retained read manifest alone does not promise
+// compatibility with newer installed storage. Draft pairs belong in fixtures.
+export const INBOX_COMPATIBILITY = Object.freeze([Object.freeze({ readVersion: '2', readChecksum: manifest.checksum, storageVersion: '2', storageChecksum: manifest.checksum })]);
 const fail = code => { throw new MappingError(code); };
 const part = value => encodeURIComponent(String(value));
 function base(ctx) {
@@ -13,11 +17,21 @@ function base(ctx) {
 export function inboxRequest(ctx, suffix, method = 'GET', body = null) {
   return { method, path: `${base(ctx)}/${suffix}`, headers: { 'x-nstack-app-data-manifest-version': '2' }, body: body === null ? null : JSON.stringify(body) };
 }
-export function verifyInboxCapabilities(capabilities) {
+export function planInboxReadProfile(discovered, matrix = INBOX_COMPATIBILITY) {
+  // Discovery remains on the known legacy profile; never guess a newer header
+  // against old storage. The selected response must be verified separately.
+  if (discovered?.contract !== 'app-data-v5' || discovered.app_slug !== 'ambulando' || discovered.ready !== true
+    || discovered.manifest_version !== '1' || discovered.manifest_sha256 !== legacyManifest.checksum
+    || discovered.read_profile?.version !== '1' || discovered.read_profile.verified !== true) fail('inbox_discovery_mismatch');
+  const candidates = matrix.filter(pair => pair.storageVersion === discovered.storage_manifest_version && pair.storageChecksum === discovered.storage_manifest_sha256);
+  if (!candidates.length) fail('inbox_storage_held');
+  return candidates.reduce((best, pair) => BigInt(pair.readVersion) > BigInt(best.readVersion) ? pair : best);
+}
+export function verifyInboxCapabilities(capabilities, matrix = INBOX_COMPATIBILITY) {
+  const pair = matrix.find(entry => entry.readVersion === capabilities?.manifest_version && entry.readChecksum === capabilities?.manifest_sha256
+    && entry.storageVersion === capabilities?.storage_manifest_version && entry.storageChecksum === capabilities?.storage_manifest_sha256);
   if (capabilities?.contract !== 'app-data-v5' || capabilities.app_slug !== 'ambulando' || !capabilities.ready
-    || capabilities.manifest_version !== '2' || capabilities.manifest_sha256 !== INBOX_PROFILE.checksum
-    || capabilities.storage_manifest_version !== '2' || capabilities.storage_manifest_sha256 !== INBOX_PROFILE.checksum
-    || capabilities.read_profile?.version !== '2' || capabilities.read_profile?.verified !== true) fail('inbox_profile_mismatch');
+    || !pair || capabilities.read_profile?.version !== pair.readVersion || capabilities.read_profile?.verified !== true) fail('inbox_profile_mismatch');
   for (const table of INBOX_TABLES) {
     const row = capabilities.tables?.find(t => t.name === table);
     if (row?.key_scope !== 'actor' || row?.policy_mode !== 'owner_only' || row?.binding?.state !== 'active' || row?.binding?.verified !== true) fail('inbox_binding_unavailable');

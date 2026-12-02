@@ -2583,6 +2583,7 @@
                     <div x-show="item.genericInbox" class="inbox-card-actions">
                       <button type="button" class="btn-secondary btn-compact" @click.stop="$store.chat.runGenericInboxCommand(item, $store.chat.genericInboxShowDismissed ? 'restore' : 'dismiss')" x-text="$store.chat.genericInboxShowDismissed ? 'Restore' : 'Dismiss'" aria-label="Dismiss or restore this update"></button>
                       <button type="button" class="btn-secondary btn-compact" @click.stop="$store.chat.runGenericInboxCommand(item, 'unread')">Mark unread</button>
+                      <button type="button" class="btn-secondary btn-compact" x-show="item.genericInbox?.resourceType === 'file'" @click.stop="$store.chat.runGenericInboxCommand(item, 'view')">Mark read</button>
                     </div>
                     <template x-if="item.inboxKind === 'chat'">
                       <div class="attention-card flightdeck-summary-card flightdeck-summary-card-chat" :class="{ 'flightdeck-summary-card-inbox-unread': item.isUnread, 'flightdeck-summary-card-inbox-working': item.isWorking }" role="link" tabindex="0" @click="if ($store.chat.shouldOpenDeckCard($event)) $store.chat.openAutopilotOverviewThread(item)" @keydown.enter.prevent="if ($store.chat.shouldOpenDeckCard($event)) $store.chat.openAutopilotOverviewThread(item)" @keydown.space.prevent="if ($store.chat.shouldOpenDeckCard($event)) $store.chat.openAutopilotOverviewThread(item)" aria-label="Open selected chat">
@@ -2602,7 +2603,7 @@
                       </div>
                     </template>
                     <template x-if="item.inboxKind === 'file'">
-                      <button type="button" class="attention-card flightdeck-summary-card flightdeck-summary-card-file" @click="$store.chat.openFilePreview(item, $event.currentTarget)" :aria-label="'Preview ' + item.name" :title="item.kind === 'image' ? 'View image' : 'View file'">
+                      <button type="button" class="attention-card flightdeck-summary-card flightdeck-summary-card-file" :class="{ 'flightdeck-summary-card-inbox-unread': item.isUnread }" @click="$store.chat.openGenericInboxCard(item, $event.currentTarget)" :aria-label="'Preview ' + item.name" :title="item.kind === 'image' ? 'View image' : 'View file'">
                         <span class="attention-card-icon" aria-hidden="true" x-html="$store.chat.getAttentionIconSvg('doc')"></span><span class="attention-card-content"><span class="inbox-card-heading"><span class="attention-card-kicker" :title="`${item.sourceTypeLabel} · ${item.source_label || 'Files'}`" x-text="`${item.sourceTypeLabel} · ${item.source_label || 'Files'}`"></span><span class="attention-card-time" x-text="$store.chat.formatRelativeTime(item.inboxActivityAt)"></span></span><span class="attention-card-title" x-text="item.name"></span><span class="attention-card-subtitle" x-text="item.reason"></span></span><span class="attention-card-meta"><span class="attention-card-action" aria-hidden="true"><svg class="attention-card-action-icon" data-icon="eye" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"></path><circle cx="12" cy="12" r="3"></circle></svg></span></span>
                       </button>
                     </template>

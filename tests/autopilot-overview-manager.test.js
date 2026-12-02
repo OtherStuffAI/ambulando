@@ -329,7 +329,7 @@ describe('autopilot overview manager', () => {
 
     expect(inboxFileCard).toContain(':aria-label="\'Preview \' + item.name"');
     expect(inboxFileCard).toContain('item.sourceTypeLabel');
-    expect(inboxFileCard).toContain('openFilePreview(item, $event.currentTarget)');
+    expect(inboxFileCard).toContain('openGenericInboxCard(item, $event.currentTarget)');
     expect(inboxFileCard).not.toContain('Open file');
   });
 

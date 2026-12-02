@@ -84,6 +84,81 @@ function harness(db, transport) {
 const caps = { contract: 'app-data-v5', app_slug: 'ambulando', ready: true, manifest_version: '2', manifest_sha256: INBOX_PROFILE.checksum, storage_manifest_version: '2', storage_manifest_sha256: INBOX_PROFILE.checksum, read_profile: { version: '2', verified: true }, tables: ['resource_view_states', 'file_resource_view_states'].map(name => ({ name, key_scope: 'actor', policy_mode: 'owner_only', binding: { state: 'active', verified: true } })) };
 const preflight = request => request.path.endsWith('/capabilities') ? { status: 200, body: caps } : request.path.endsWith('/sync') ? { status: 200, body: { rows: [], cursor: 'server-cursor', has_more: false } } : null;
 
+describe('source-only fixture installation integration', () => {
+  const selection = { alias: 'fixture_only', profileVersion: '2', profileChecksum: INBOX_PROFILE.checksum };
+  const fileCommand = vectors.vectors.find(v => v.name === 'file-partition').input;
+  const parent = revision => ({ source_role: 'parent', source_id: fileCommand.resourceId, parent_id: fileCommand.resourceId, revision, deleted: false });
+  const snapshot = rows => ({ status: 200, body: { head: 'fixture-head', rows, after: null, complete: true, completeness: 'complete_retained', recovery: 'full_recapture' } });
+  const config = () => ({ sourceCards: [{ record_id: fileCommand.resourceId, activityAt: new Date().toISOString() }], approvedSourceInstallations: [selection],
+    readSource: async () => ({ id: fileCommand.resourceId, scope_id: fileCommand.scopeId, channel_id: fileCommand.channelId }) });
+  it('atomically persists a complete exact file witness through the existing worker owner', async () => {
+    const db = database();
+    const transport = vi.fn(async request => preflight(request) ?? snapshot([parent(fileCommand.activityVersion)]));
+    const h = harness(db, transport);
+    await synchronizeGenericInbox(h.store, { ...h.options, ...config() });
+    const state = await db.generic_inbox_state.get(context.key);
+    expect(state.fileSourcesFresh).toBe(true);
+    expect(state.fileSources[fileCommand.resourceId]).toMatchObject({ activity_version: fileCommand.activityVersion, rows: [parent(fileCommand.activityVersion)] });
+    expect(transport.mock.calls.some(([r]) => r.path.endsWith('/sources/fixture_only/snapshot'))).toBe(true);
+  });
+  it.each(['retention_incomplete', 'reset_required', 'access_changed', 'schema_changed', 'expired', 'quota'])('holds freshness on %s without losing witness or serialized command', async code => {
+    const db = database();
+    let broken = false;
+    const transport = async request => preflight(request) ?? (broken ? { status: 409, body: { code } } : snapshot([parent(fileCommand.activityVersion)]));
+    const h = harness(db, transport);
+    await synchronizeGenericInbox(h.store, { ...h.options, ...config() });
+    await apply(db, 'queue', { command: fileCommand });
+    const attempt = prepareInboxAttempt(context, fileCommand, null);
+    await apply(db, 'attempt', { id: fileCommand.mutationId, attempt });
+    broken = true;
+    await synchronizeGenericInbox(h.store, { ...h.options, ...config() });
+    const state = await db.generic_inbox_state.get(context.key);
+    expect(state.fileSourcesFresh).toBe(false);
+    expect(state.fileSourceError).toBe(code);
+    expect(state.fileSources[fileCommand.resourceId].activity_version).toBe(fileCommand.activityVersion);
+    expect(state.pending[0].attempt.request).toEqual(attempt.request);
+  });
+  it('never calls source endpoint for the installed old profile without fixture approval', async () => {
+    const db = database();
+    const transport = vi.fn(async request => preflight(request));
+    const h = harness(db, transport);
+    await synchronizeGenericInbox(h.store, { ...h.options, sourceCards: config().sourceCards });
+    expect(transport.mock.calls.every(([r]) => !r.path.includes('/sources/'))).toBe(true);
+    expect((await db.generic_inbox_state.get(context.key)).fileSourcesFresh).toBe(false);
+  });
+  it.each(['missing-selection', 'capture-failure'])('holds just file commands during %s and restores them without changing retry bytes', async reason => {
+    const db = database();
+    let failing = reason === 'capture-failure';
+    const writes = [];
+    const transport = async request => {
+      const ready = preflight(request); if (ready) return ready;
+      if (request.path.includes('/sources/')) return failing ? { status: 409, body: { code: 'access_changed' } } : snapshot([parent(fileCommand.activityVersion)]);
+      if (request.path.endsWith('/query')) return { status: 200, body: { rows: [], has_more: false } };
+      writes.push(request);
+      return { status: 200, body: { status: 'committed' } };
+    };
+    const h = harness(db, transport);
+    await apply(db, 'sync', { rows: [], cursor: 'start' });
+    await apply(db, 'queue', { command: fileCommand });
+    const attempt = prepareInboxAttempt(context, fileCommand, null);
+    await apply(db, 'attempt', { id: fileCommand.mutationId, attempt });
+    const task = { ...fileCommand, resourceType: 'task', mutationId: 'independent-task' };
+    await apply(db, 'queue', { command: task });
+    const settings = { ...h.options, ...config(), readSource: async (_ctx, command) => ({ id: command.resourceId, scope_id: command.scopeId ?? fileCommand.scopeId, channel_id: command.channelId ?? fileCommand.channelId, activity_version: fileCommand.activityVersion }) };
+    await synchronizeGenericInbox(h.store, { ...settings, ...(reason === 'missing-selection' ? { approvedSourceInstallations: [] } : {}) });
+    let state = await db.generic_inbox_state.get(context.key);
+    expect(state.pending).toHaveLength(1);
+    expect(state.pending[0].attempt.request).toEqual(attempt.request);
+    expect(writes).toHaveLength(1);
+    expect(writes[0].path).toContain('/tables/resource_view_states/');
+    failing = false;
+    await synchronizeGenericInbox(h.store, settings);
+    state = await db.generic_inbox_state.get(context.key);
+    expect(state.pending).toHaveLength(0);
+    expect(writes[1]).toEqual(attempt.request);
+  });
+});
+
 it('lost response and relaunch replay exact persisted bytes and original mutation ID', async () => {
   const db = database();
   await apply(db, 'sync', { rows: [], cursor: 'c' });
