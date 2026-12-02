@@ -25747,3 +25747,12 @@ button.task-desc-toggle:focus-visible {
 .audio-input-observation meter::-webkit-meter-bar,
 .audio-input-observation meter::-webkit-meter-optimum-value { transition: none; animation: none; }
 .audio-recorder-modal { overflow-wrap: anywhere; }
+
+/* Encrypted workspace pilot (create choice, Members > Encryption, invite banner). */
+.connect-e1-choice { display: flex; align-items: center; gap: .5rem; }
+.connect-e1-help { margin: 0; color: var(--muted-foreground); font-size: .875rem; }
+.e1-join-banner { padding: .75rem 1rem; border-bottom: 1px solid var(--border); background: var(--card); overflow-wrap: anywhere; }
+.e1-join-banner p { margin: 0 0 .5rem; }
+.e1-access-card { display: grid; gap: .75rem; overflow-wrap: anywhere; }
+.e1-access-card textarea { box-sizing: border-box; width: 100%; font-family: monospace; }
+.e1-pending-access, .e1-recovery { display: grid; gap: .5rem; }

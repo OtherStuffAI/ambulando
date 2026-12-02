@@ -2,14 +2,21 @@
   "contract": "workspace-encryption-e1",
   "note": "Byte copy of the shared NStack SDK for the isolated web pilot. Do not edit vendored files; resync with scripts/sync-e1-sdk.mjs.",
   "source_repository": "tower",
-  "source_commit": "93bfc460cc2f01c5ccfd863655f42c22e2373c4d",
+  "source_commit": "d9e743f3eeba11f5d134492ece258d101d0853a3",
   "files": [
     {
       "target": "workspace-e1.ts",
       "source_path": "src/crypto/workspace-e1.ts",
       "source_tracked_at_commit": true,
-      "source_sha256": "187b713eb59ae14e12f84f3e8035e8242f767ec6dac2a81fca1dc3a0df7c6e78",
-      "vendored_sha256": "187b713eb59ae14e12f84f3e8035e8242f767ec6dac2a81fca1dc3a0df7c6e78"
+      "source_sha256": "ebf40c2bc42e4f36e86f2bf405f6fbff635f7144878b153af3c128661e633367",
+      "vendored_sha256": "ebf40c2bc42e4f36e86f2bf405f6fbff635f7144878b153af3c128661e633367"
+    },
+    {
+      "target": "workspace-e1-keyring.ts",
+      "source_path": "src/crypto/workspace-e1-keyring.ts",
+      "source_tracked_at_commit": true,
+      "source_sha256": "66d3c798d6bdfc494de6a66b6eac3f14343d379924a3516f39d4fd78ea049fc4",
+      "vendored_sha256": "66d3c798d6bdfc494de6a66b6eac3f14343d379924a3516f39d4fd78ea049fc4"
     },
     {
       "target": "workspace-e1-fixture-subset.json",

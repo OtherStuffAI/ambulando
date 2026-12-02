@@ -1,22 +1,34 @@
-import { E1_ERROR_CODES, E1Error, computeKeyCommitment, constantTimeStringEqual } from './sdk.js';
+import { E1_ERROR_CODES, E1Error, E1WorkspaceKeyring } from './sdk.js';
 
-// Device custody for E1 workspace epoch keys. Lives in its own IndexedDB
-// database so the shared workspace Dexie schema, sync tables, diagnostics and
-// exports never contain key material. Each epoch key is wrapped with AES-GCM
-// under a per-device non-extractable CryptoKey; additional data binds the
-// wrapped key to (identity, workspace, epoch, key_id). Plaintext keys exist
-// only inside `withEpochKey` callbacks and the in-memory unwrap cache, which
-// `lock()` zeroes.
+// Device custody for E1 workspaces, built on the shared keyring (ENC-02).
 //
-// Keys only arrive through `installVerifiedEpochKeys`, which the governance
-// adapter calls after the shared keyring verifies grants/epochs/policy. This
-// module re-checks commit(K) but is not itself a trust decision.
+// Key bytes live only inside `E1WorkspaceKeyring` instances: web code seals,
+// opens and runs governance through the keyring's typed methods. There is no
+// raw key getter, export or cache in this module.
+//
+// Persistence is the keyring's protected state: an opaque blob produced by
+// `exportProtectedState` with a per-device, non-extractable AES-GCM key as the
+// state protector. Its AAD binds (workspace, signed-in identity, device id,
+// policy head). The blob lives in its own IndexedDB database, never in the
+// workspace Dexie, so sync tables, diagnostics and exports hold no key material.
+//
+// Each realm (tab or worker) holds one keyring per (identity, workspace),
+// imported from the stored blob with the stored generation floor. A newer head
+// persisted by another realm is announced on a BroadcastChannel; receivers drop
+// their instance and re-import, because the keyring itself refuses to import a
+// newer head over a pinned one. Governance (prepare -> persist -> POST -> commit)
+// runs under a Web Lock so two tabs never race the same workspace.
+//
+// The record also carries the sticky "expected encrypted" marker and the
+// persisted user lock, which hold without any key material.
 
 const E1_KEYSTORE_DB = 'wm-e1-keystore-v1';
 const STORE = 'workspaces';
 const DEVICE = 'device';
+const SEALED = 'sealed';
 const DEVICE_KEY_ID = 'wrap-key';
-const WRAP_LABEL = 'wm-e1-device-wrap-v1';
+const DEVICE_ID = 'device-id';
+const CUSTODY_CHANNEL = 'wm-e1-custody-v1';
 
 const HEX64 = /^[0-9a-f]{64}$/;
 
@@ -39,11 +51,13 @@ function requestToPromise(request) {
 }
 
 function openDb(indexedDb, name) {
-  const request = indexedDb.open(name, 1);
+  const request = indexedDb.open(name, 2);
   request.onupgradeneeded = () => {
     const db = request.result;
     if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE, { keyPath: 'key' });
     if (!db.objectStoreNames.contains(DEVICE)) db.createObjectStore(DEVICE, { keyPath: 'id' });
+    // Device-sealed governance records (outstanding invite secrets, joining pins).
+    if (!db.objectStoreNames.contains(SEALED)) db.createObjectStore(SEALED, { keyPath: 'key' });
   };
   return requestToPromise(request);
 }
@@ -60,23 +74,66 @@ async function tx(db, storeName, mode, fn) {
   return result;
 }
 
-function aad(identity, workspaceId, epoch, keyId) {
-  return new TextEncoder().encode(JSON.stringify([WRAP_LABEL, identity, workspaceId, String(epoch), keyId]));
-}
-
 function recordKey(identity, workspaceId) {
   return `${identity}:${workspaceId}`;
 }
 
-function publicEpoch(entry) {
-  return { epoch: entry.epoch, key_id: entry.key_id, key_commitment: entry.key_commitment, epoch_manifest_digest: entry.epoch_manifest_digest };
+function emptyRecord(identity, workspaceId) {
+  return {
+    key: recordKey(identity, workspaceId), identity, workspace_id: workspaceId, expectation_sources: [],
+    state_blob: '', state_generation: 0, state_head: '', floor_generation: 0, updated_at: Date.now(),
+  };
 }
 
-export function createE1KeyStore({ indexedDb = globalThis.indexedDB, subtle = globalThis.crypto?.subtle, dbName = E1_KEYSTORE_DB } = {}) {
+/** Non-secret header of a protected-state blob: [magic, version, ws, principal, device, generation, head]. */
+function blobHeader(blob) {
+  try {
+    const header = JSON.parse(blob)?.[0];
+    if (!Array.isArray(header) || header.length !== 7) throw new Error('shape');
+    return { generation: Number(header[5]), head: String(header[6]) };
+  } catch {
+    throw keyringError(E1_ERROR_CODES.INVALID_E1_ENVELOPE, 'Protected keyring state is malformed');
+  }
+}
+
+function sealedAad(kind, identity, workspaceId, id) {
+  return new TextEncoder().encode(JSON.stringify(['wm-e1-sealed-v1', kind, identity, workspaceId, id]));
+}
+
+/** In-process exclusive lock with the Web Locks `request` shape (tests and single-realm hosts). */
+export function createMemoryLocks() {
+  const tails = new Map();
+  return {
+    async request(name, options, callback) {
+      const run = typeof options === 'function' ? options : callback;
+      const previous = tails.get(name) || Promise.resolve();
+      let release;
+      const current = new Promise((resolve) => { release = resolve; });
+      tails.set(name, previous.then(() => current));
+      await previous;
+      try {
+        return await run({ name });
+      } finally {
+        release();
+      }
+    },
+  };
+}
+
+export function createE1KeyStore({
+  indexedDb = globalThis.indexedDB,
+  subtle = globalThis.crypto?.subtle,
+  dbName = E1_KEYSTORE_DB,
+  locks = globalThis.navigator?.locks,
+  BroadcastChannelImpl = globalThis.BroadcastChannel,
+  KeyringClass = E1WorkspaceKeyring,
+} = {}) {
   let dbPromise = null;
   let identity = '';
   let unlocked = false;
-  const cache = new Map();
+  // workspaceId -> { keyring, generation, head } for the current identity.
+  const loaded = new Map();
+  let channel = null;
 
   const db = () => {
     if (!indexedDb || !subtle) throw keyringError(E1_ERROR_CODES.UNSUPPORTED_CRYPTO_CAPABILITY, 'This browser cannot store workspace keys');
@@ -84,40 +141,213 @@ export function createE1KeyStore({ indexedDb = globalThis.indexedDB, subtle = gl
     return dbPromise;
   };
 
+  function dropWorkspace(workspaceId) {
+    const entry = loaded.get(workspaceId);
+    if (!entry) return;
+    entry.keyring.lock();
+    loaded.delete(workspaceId);
+  }
+
+  function dropAll() {
+    for (const workspaceId of [...loaded.keys()]) dropWorkspace(workspaceId);
+  }
+
+  function announce(message) {
+    try {
+      channel?.postMessage(message);
+    } catch {
+      // Best effort: other realms also re-import inside every governance lock.
+    }
+  }
+
+  function listen() {
+    if (channel || typeof BroadcastChannelImpl !== 'function') return;
+    try {
+      channel = new BroadcastChannelImpl(`${CUSTODY_CHANNEL}:${dbName}`);
+      channel.onmessage = (event) => {
+        const message = event?.data || {};
+        if (message.identity !== identity) return;
+        if (message.type === 'lock') {
+          dropAll();
+          unlocked = false;
+        } else if (message.type === 'state' && message.workspaceId) {
+          const entry = loaded.get(message.workspaceId);
+          if (entry && (entry.generation !== message.generation || entry.head !== message.head)) dropWorkspace(message.workspaceId);
+        }
+      };
+    } catch {
+      channel = null;
+    }
+  }
+
   async function deviceKey(create) {
     const handle = await db();
     const existing = await tx(handle, DEVICE, 'readonly', store => requestToPromise(store.get(DEVICE_KEY_ID)));
     if (existing?.key) return existing.key;
     if (!create) return null;
     const key = await subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
-    await tx(handle, DEVICE, 'readwrite', store => requestToPromise(store.add({ id: DEVICE_KEY_ID, key })));
+    await tx(handle, DEVICE, 'readwrite', store => requestToPromise(store.add({ id: DEVICE_KEY_ID, key }))).catch(() => {});
     // A concurrent tab may have won; always use the stored key.
     const stored = await tx(handle, DEVICE, 'readonly', store => requestToPromise(store.get(DEVICE_KEY_ID)));
     return stored.key;
   }
 
-  async function readRecord(workspaceId) {
-    if (!identity) throw lockedError();
+  async function deviceId() {
     const handle = await db();
-    return tx(handle, STORE, 'readonly', store => requestToPromise(store.get(recordKey(identity, workspaceId))));
+    const existing = await tx(handle, DEVICE, 'readonly', store => requestToPromise(store.get(DEVICE_ID)));
+    if (existing?.value) return existing.value;
+    await tx(handle, DEVICE, 'readwrite', store => requestToPromise(store.add({ id: DEVICE_ID, value: globalThis.crypto.randomUUID() }))).catch(() => {});
+    const stored = await tx(handle, DEVICE, 'readonly', store => requestToPromise(store.get(DEVICE_ID)));
+    return stored.value;
+  }
+
+  // Trusted custody: the protector key is non-extractable and never leaves WebCrypto.
+  function protector(create) {
+    return {
+      async protect(plaintext, additionalData) {
+        const key = await deviceKey(create);
+        if (!key) throw lockedError();
+        const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+        const ct = new Uint8Array(await subtle.encrypt({ name: 'AES-GCM', iv, additionalData }, key, plaintext));
+        const out = new Uint8Array(12 + ct.length);
+        out.set(iv, 0);
+        out.set(ct, 12);
+        return out;
+      },
+      async unprotect(ciphertext, additionalData) {
+        const key = await deviceKey(false);
+        if (!key) throw lockedError();
+        return new Uint8Array(await subtle.decrypt({ name: 'AES-GCM', iv: ciphertext.subarray(0, 12), additionalData }, key, ciphertext.subarray(12)));
+      },
+    };
+  }
+
+  async function binding() {
+    if (!identity) throw lockedError();
+    return { principal_pubkey: identity, device_id: await deviceId() };
+  }
+
+  async function readRecord(workspaceId, identityHex = identity) {
+    if (!identityHex) throw lockedError();
+    const handle = await db();
+    return tx(handle, STORE, 'readonly', store => requestToPromise(store.get(recordKey(identityHex, workspaceId))));
   }
 
   function requireUnlocked() {
     if (!unlocked || !identity) throw lockedError();
   }
 
-  function zeroCache() {
-    for (const bytes of cache.values()) bytes.fill(0);
-    cache.clear();
+  /** The realm's keyring for a workspace, imported from protected state; null when none is stored. */
+  async function load(workspaceId) {
+    requireUnlocked();
+    const held = loaded.get(workspaceId);
+    if (held) return held.keyring;
+    const owner = identity;
+    const record = await readRecord(workspaceId);
+    if (!record?.state_blob) return null;
+    const keyring = new KeyringClass();
+    await keyring.importProtectedState({
+      blob: record.state_blob,
+      workspace_uuid: workspaceId,
+      protector: protector(false),
+      binding: await binding(),
+      minimumPolicyGeneration: Number(record.floor_generation) || 0,
+    });
+    // Identity, lock or a concurrent load may have changed while importing.
+    if (identity !== owner || !unlocked) {
+      keyring.lock();
+      throw lockedError();
+    }
+    const raced = loaded.get(workspaceId);
+    if (raced) {
+      keyring.lock();
+      return raced.keyring;
+    }
+    loaded.set(workspaceId, { keyring, generation: Number(record.state_generation), head: record.state_head });
+    return keyring;
+  }
+
+  async function requireKeyring(workspaceId) {
+    const keyring = await load(workspaceId);
+    if (!keyring) throw keyringError(E1_ERROR_CODES.MISSING_EPOCH_KEY, 'No verified workspace key on this device');
+    return keyring;
+  }
+
+  /**
+   * Durably stores the keyring's protected state (including any prepared
+   * candidate) with a monotonic generation floor. The write is a CAS: an older
+   * generation, or the same generation under a different head, is refused.
+   */
+  async function persist(workspaceId, keyring) {
+    requireUnlocked();
+    const owner = identity;
+    const current = keyring.getWorkspaceStatus(workspaceId);
+    // A discarded genesis leaves nothing to protect: clear the stored candidate (never a committed head).
+    const empty = current.mode === 'uninitialized' && !current.pending_candidate_id;
+    const blob = empty ? '' : await keyring.exportProtectedState({ workspace_uuid: workspaceId, protector: protector(true), binding: await binding() });
+    const { generation, head } = empty ? { generation: 0, head: '' } : blobHeader(blob);
+    const handle = await db();
+    const key = recordKey(owner, workspaceId);
+    await tx(handle, STORE, 'readwrite', async (store) => {
+      const existing = await requestToPromise(store.get(key));
+      if (existing?.state_blob) {
+        if (Number(existing.state_generation) > generation) {
+          throw keyringError(E1_ERROR_CODES.STALE_EPOCH, 'A newer workspace key state is already stored on this device');
+        }
+        if (Number(existing.state_generation) === generation && existing.state_head && existing.state_head !== head && !empty) {
+          throw keyringError(E1_ERROR_CODES.INVALID_E1_ENVELOPE, 'Stored workspace key state forks this policy head');
+        }
+      }
+      const base = existing || emptyRecord(owner, workspaceId);
+      await requestToPromise(store.put({
+        ...base,
+        key,
+        identity: owner,
+        workspace_id: workspaceId,
+        expectation_sources: [...new Set([...(base.expectation_sources || []), 'local_keyring'])].sort(),
+        state_blob: blob,
+        state_generation: generation,
+        state_head: head,
+        floor_generation: Math.max(Number(base.floor_generation) || 0, generation),
+        updated_at: Date.now(),
+      }));
+    });
+    if (loaded.get(workspaceId)?.keyring !== keyring) dropWorkspace(workspaceId);
+    loaded.set(workspaceId, { keyring, generation, head });
+    announce({ type: 'state', identity: owner, workspaceId, generation, head });
+    return keyring.getWorkspaceStatus(workspaceId);
+  }
+
+  function publicStatus(workspaceId, record, keyringStatus) {
+    if (!keyringStatus) {
+      return { workspace_id: workspaceId, state: record?.state_blob ? 'locked' : (record ? 'missing_key' : 'not_enabled'), held_epochs: [] };
+    }
+    const fenced = keyringStatus.compromise_fence === 'fenced' || keyringStatus.mode === 'encrypted_paused';
+    let state = 'missing_key';
+    if (keyringStatus.lock_state === 'locked') state = 'locked';
+    else if (keyringStatus.lock_state === 'unlocked') state = fenced ? 'fenced' : 'unlocked';
+    return {
+      workspace_id: workspaceId,
+      state,
+      mode: keyringStatus.mode,
+      compromise_fence: keyringStatus.compromise_fence,
+      active_epoch: keyringStatus.active_epoch ? String(keyringStatus.active_epoch) : '',
+      active_key_id: keyringStatus.active_key_id,
+      policy_generation: keyringStatus.policy_generation ? String(keyringStatus.policy_generation) : '',
+      minimum_content_generation: keyringStatus.minimum_content_generation,
+      held_epochs: keyringStatus.held_epochs,
+      pending_candidate_id: keyringStatus.pending_candidate_id,
+    };
   }
 
   return {
     /** Binds custody to the signed-in identity; keys for other identities stay inaccessible. */
     async unlock(identityHex) {
       if (!HEX64.test(identityHex || '')) throw keyringError(E1_ERROR_CODES.AUTHORITY_CHANGED, 'A signed-in identity is required');
-      if (identity && identity !== identityHex) zeroCache();
+      if (identity && identity !== identityHex) dropAll();
       identity = identityHex;
       unlocked = true;
+      listen();
       const handle = await db();
       await tx(handle, DEVICE, 'readwrite', store => requestToPromise(store.delete(`lock:${identityHex}`)));
     },
@@ -130,24 +360,26 @@ export function createE1KeyStore({ indexedDb = globalThis.indexedDB, subtle = gl
       if (!HEX64.test(identityHex || '')) return false;
       const handle = await db();
       const locked = await tx(handle, DEVICE, 'readonly', store => requestToPromise(store.get(`lock:${identityHex}`)));
-      if (identity && identity !== identityHex) zeroCache();
+      if (identity && identity !== identityHex) dropAll();
       identity = identityHex;
       unlocked = !locked;
-      if (locked) zeroCache();
+      if (locked) dropAll();
+      listen();
       return unlocked;
     },
 
     async lock() {
-      zeroCache();
+      dropAll();
       unlocked = false;
       if (!identity) return;
       const handle = await db();
       await tx(handle, DEVICE, 'readwrite', store => requestToPromise(store.put({ id: `lock:${identity}`, at: Date.now() })));
+      announce({ type: 'lock', identity });
     },
 
     /** Sign-out: drops in-memory keys and identity without persisting a lock. */
     forget() {
-      zeroCache();
+      dropAll();
       identity = '';
       unlocked = false;
     },
@@ -165,15 +397,16 @@ export function createE1KeyStore({ indexedDb = globalThis.indexedDB, subtle = gl
     async status(workspaceId) {
       if (!identity) return { workspace_id: workspaceId, state: 'locked', held_epochs: [] };
       const record = await readRecord(workspaceId);
-      if (!record) return { workspace_id: workspaceId, state: 'not_enabled', held_epochs: [] };
-      return {
-        workspace_id: workspaceId,
-        state: !record.active ? 'missing_key' : (unlocked ? 'unlocked' : 'locked'),
-        active_epoch: record.active?.epoch || '',
-        policy_generation: record.active?.policy_generation || '',
-        held_epochs: Object.keys(record.epochs).sort((a, b) => Number(a) - Number(b)),
-        pins: record.pins,
-      };
+      // Locked custody cannot tell "no key yet" from "key held": unlock comes first.
+      if (!unlocked) return { workspace_id: workspaceId, state: record ? 'locked' : 'not_enabled', held_epochs: [] };
+      if (!record?.state_blob) return publicStatus(workspaceId, record, null);
+      try {
+        const keyring = await load(workspaceId);
+        return publicStatus(workspaceId, record, keyring?.getWorkspaceStatus(workspaceId) || null);
+      } catch (error) {
+        if (error?.code === 'keyring_locked') return publicStatus(workspaceId, record, null);
+        return { workspace_id: workspaceId, state: 'verify_failed', held_epochs: [] };
+      }
     },
 
     /**
@@ -199,10 +432,7 @@ export function createE1KeyStore({ indexedDb = globalThis.indexedDB, subtle = gl
         const existing = await requestToPromise(store.get(key));
         const sources = [...new Set([...(existing?.expectation_sources || []), String(source || 'unspecified')])].sort();
         if (existing && sources.length === (existing.expectation_sources || []).length) return;
-        await requestToPromise(store.put(existing ? { ...existing, expectation_sources: sources } : {
-          key, identity: identityHex, workspace_id: workspaceId, active: null, pins: null, holders: [], epochs: {},
-          expectation_sources: sources, updated_at: Date.now(),
-        }));
+        await requestToPromise(store.put({ ...(existing || emptyRecord(identityHex, workspaceId)), expectation_sources: sources, updated_at: Date.now() }));
       });
     },
 
@@ -232,99 +462,125 @@ export function createE1KeyStore({ indexedDb = globalThis.indexedDB, subtle = gl
       return Boolean(await tx(handle, STORE, 'readonly', store => requestToPromise(store.get(recordKey(identityHex, workspaceId)))));
     },
 
+    /** True when this identity holds protected keyring state for the workspace. */
     async hasWorkspace(workspaceId) {
       if (!identity) return false;
-      return Boolean(await readRecord(workspaceId));
+      return Boolean((await readRecord(workspaceId))?.state_blob);
     },
 
+    /** Public active epoch (epoch, key_id, generation); throws when no unlocked active key is held. */
     async getActiveEpoch(workspaceId) {
-      requireUnlocked();
-      const record = await readRecord(workspaceId);
-      if (!record?.active) throw keyringError(E1_ERROR_CODES.MISSING_EPOCH_KEY, 'No verified workspace key on this device');
-      if (!record.epochs[record.active.epoch]) throw keyringError(E1_ERROR_CODES.MISSING_EPOCH_KEY, 'Active epoch key is not held');
-      return { ...record.active };
+      const keyring = await requireKeyring(workspaceId);
+      const status = keyring.getWorkspaceStatus(workspaceId);
+      if (status.lock_state !== 'unlocked') throw keyringError(E1_ERROR_CODES.MISSING_EPOCH_KEY, 'Active epoch key is not held');
+      return { epoch: String(status.active_epoch), key_id: status.active_key_id, policy_generation: String(status.policy_generation) };
     },
 
-    async withEpochKey(workspaceId, epoch, keyId, fn) {
-      requireUnlocked();
-      const cacheKey = `${identity}:${workspaceId}:${epoch}:${keyId}`;
-      let bytes = cache.get(cacheKey);
-      if (!bytes) {
-        const record = await readRecord(workspaceId);
-        const entry = record?.epochs?.[String(epoch)];
-        if (!entry) throw keyringError(E1_ERROR_CODES.MISSING_EPOCH_KEY, `Epoch ${epoch} key is not held`);
-        if (entry.key_id !== keyId) throw keyringError(E1_ERROR_CODES.INVALID_E1_ENVELOPE, 'key_id does not match the held epoch key');
-        const wrapKey = await deviceKey(false);
-        if (!wrapKey) throw lockedError();
-        const plain = await subtle.decrypt(
-          { name: 'AES-GCM', iv: entry.wrapped.iv, additionalData: aad(identity, workspaceId, epoch, keyId) },
-          wrapKey,
-          entry.wrapped.ct,
-        );
-        bytes = new Uint8Array(plain);
-        cache.set(cacheKey, bytes);
-      }
-      // Hand the callback a copy so it cannot corrupt or retain the cached key.
-      const copy = bytes.slice();
-      try {
-        return await fn(copy);
-      } finally {
-        copy.fill(0);
-      }
+    /** Encrypts one revision under the verified active epoch (keyring-held key). */
+    async sealContent(input) {
+      const keyring = await requireKeyring(input.workspace_uuid);
+      return keyring.encryptWithActiveEpoch(input);
+    },
+
+    /** Opens one container with the held key for its epoch; the signed digest is mandatory. */
+    async openContent({ workspace_uuid: workspaceId, epoch, containerBytes, expectedContext, expectedContentDigest }) {
+      const keyring = await requireKeyring(workspaceId);
+      return keyring.decryptForWorkspace({ workspace_uuid: workspaceId, epoch: String(epoch), containerBytes, expectedContext, expectedContentDigest });
     },
 
     /**
-     * Persists keys and pins produced by verified keyring operations. Each key's
-     * commitment is recomputed; any mismatch rejects the whole install.
+     * Runs one governance operation for a workspace under an exclusive cross-tab
+     * lock. `fn` receives the realm keyring (re-imported inside the lock; a fresh
+     * one, or `adopt`, when nothing is stored yet) and `persist()`, which must be
+     * awaited before any network POST of a prepared change and again after
+     * commit or install.
      */
-    async installVerifiedEpochKeys(workspaceId, { active, pins, epochs, holders = [] }) {
+    async withGovernance(workspaceId, fn, { adopt = null } = {}) {
       requireUnlocked();
-      if (!active?.epoch || !active?.key_id || !Array.isArray(epochs) || !epochs.length) {
-        throw keyringError(E1_ERROR_CODES.INVALID_E1_ENVELOPE, 'Verified install requires an active epoch and keys');
+      if (!locks || typeof locks.request !== 'function') {
+        throw keyringError(E1_ERROR_CODES.UNSUPPORTED_CRYPTO_CAPABILITY, 'This browser cannot safely coordinate workspace keys across tabs');
       }
-      const wrapKey = await deviceKey(true);
-      const wrappedEntries = {};
-      for (const entry of epochs) {
-        const commitment = await computeKeyCommitment(entry.keyBytes, workspaceId, String(entry.epoch), entry.key_id);
-        if (!constantTimeStringEqual(commitment, entry.key_commitment)) {
-          throw keyringError(E1_ERROR_CODES.INVALID_E1_ENVELOPE, `Key commitment mismatch for epoch ${entry.epoch}`);
-        }
-        const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
-        const ct = await subtle.encrypt(
-          { name: 'AES-GCM', iv, additionalData: aad(identity, workspaceId, entry.epoch, entry.key_id) },
-          wrapKey,
-          entry.keyBytes,
-        );
-        wrappedEntries[String(entry.epoch)] = { ...publicEpoch(entry), epoch: String(entry.epoch), wrapped: { iv, ct: new Uint8Array(ct) } };
-      }
-      const handle = await db();
-      const key = recordKey(identity, workspaceId);
-      await tx(handle, STORE, 'readwrite', async (store) => {
-        const existing = await requestToPromise(store.get(key));
-        const merged = { ...(existing?.epochs || {}) };
-        for (const [epoch, entry] of Object.entries(wrappedEntries)) {
-          const held = merged[epoch];
-          if (held && (held.key_id !== entry.key_id || held.epoch_manifest_digest !== entry.epoch_manifest_digest)) {
-            throw keyringError(E1_ERROR_CODES.INVALID_E1_ENVELOPE, `Equivocation: epoch ${epoch} already pinned to a different key`);
-          }
-          merged[epoch] = held || entry;
-        }
-        if (existing?.active && Number(active.epoch) < Number(existing.active.epoch)) {
-          throw keyringError(E1_ERROR_CODES.STALE_EPOCH, 'Active epoch cannot move backwards');
-        }
-        await requestToPromise(store.put({
-          key,
-          identity,
-          workspace_id: workspaceId,
-          active: { epoch: String(active.epoch), key_id: active.key_id, policy_generation: String(active.policy_generation) },
-          pins: pins || existing?.pins || null,
-          holders: [...new Set([...(existing?.holders || []), ...holders])].sort(),
-          epochs: merged,
-          updated_at: Date.now(),
-        }));
+      const owner = identity;
+      return locks.request(`wm-e1-governance:${dbName}:${owner}:${workspaceId}`, { mode: 'exclusive' }, async () => {
+        if (identity !== owner) throw lockedError();
+        dropWorkspace(workspaceId);
+        const stored = await load(workspaceId);
+        if (stored && adopt) throw keyringError(E1_ERROR_CODES.IDEMPOTENCY_CONFLICT, 'This device already holds keys for this workspace');
+        const keyring = stored || adopt || new KeyringClass();
+        return fn({
+          keyring,
+          identityHex: owner,
+          persist: () => {
+            if (identity !== owner) throw lockedError();
+            return persist(workspaceId, keyring);
+          },
+        });
       });
-      for (const entry of epochs) entry.keyBytes.fill(0);
-      return this.status(workspaceId);
+    },
+
+    /**
+     * Device-sealed governance record (an outstanding invite secret or a joining
+     * pin). Sealed with the non-extractable device key; AAD binds the identity,
+     * workspace, kind and id. Never synced or exported.
+     */
+    async saveSealed(kind, workspaceId, id, value) {
+      requireUnlocked();
+      const ct = await protector(true).protect(new TextEncoder().encode(JSON.stringify(value)), sealedAad(kind, identity, workspaceId, id));
+      const handle = await db();
+      await tx(handle, SEALED, 'readwrite', store => requestToPromise(store.put({
+        key: `${identity}:${workspaceId}:${kind}:${id}`, identity, workspace_id: workspaceId, kind, id, ct, updated_at: Date.now(),
+      })));
+    },
+
+    async listSealed(kind, workspaceId) {
+      requireUnlocked();
+      const handle = await db();
+      const rows = await tx(handle, SEALED, 'readonly', store => requestToPromise(store.getAll()));
+      const out = [];
+      for (const row of rows) {
+        if (row?.identity !== identity || row.workspace_id !== workspaceId || row.kind !== kind) continue;
+        try {
+          const plain = await protector(false).unprotect(row.ct, sealedAad(kind, identity, workspaceId, row.id));
+          out.push({ id: row.id, value: JSON.parse(new TextDecoder().decode(plain)) });
+        } catch {
+          // A record that does not open under this identity and device is ignored, never trusted.
+        }
+      }
+      return out;
+    },
+
+    async deleteSealed(kind, workspaceId, id) {
+      requireUnlocked();
+      const handle = await db();
+      await tx(handle, SEALED, 'readwrite', store => requestToPromise(store.delete(`${identity}:${workspaceId}:${kind}:${id}`)));
+    },
+
+    /** Passphrase-protected offline recovery backup of this workspace (shared keyring format). */
+    async exportRecoveryBackup(workspaceId, passphrase) {
+      const keyring = await requireKeyring(workspaceId);
+      return keyring.exportOfflineRecoveryBackup(passphrase, workspaceId);
+    },
+
+    /**
+     * Restores an offline recovery backup into this device's custody. A stored
+     * floor above the backup's head, or keys already held, refuses the restore.
+     */
+    async importRecoveryBackup(blob, passphrase) {
+      requireUnlocked();
+      const keyring = new KeyringClass();
+      const status = await keyring.importOfflineRecoveryBackup(blob, passphrase);
+      const workspaceId = status.workspace_uuid;
+      try {
+        return await this.withGovernance(workspaceId, async ({ persist }) => {
+          const record = await readRecord(workspaceId);
+          if (Number(record?.floor_generation || 0) > Number(status.policy_generation)) {
+            throw keyringError(E1_ERROR_CODES.STALE_EPOCH, 'This backup is older than the workspace state this device has already seen');
+          }
+          return { workspaceId, status: await persist() };
+        }, { adopt: keyring });
+      } finally {
+        if (loaded.get(workspaceId)?.keyring !== keyring) keyring.lock();
+      }
     },
   };
 }

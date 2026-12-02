@@ -80,6 +80,7 @@ import { reactionsManagerMixin } from './reactions-manager.js';
 import { syncManagerMixin } from './sync-manager.js';
 import { peopleProfilesManagerMixin } from './people-profiles-manager.js';
 import { connectSettingsManagerMixin } from './connect-settings-manager.js';
+import { e1WorkspaceManagerMixin } from './e1/e1-workspace-manager.js';
 import { nstackManagerMixin } from './nstack-manager.js';
 import { normalizedAutopilotLaunchUrl } from './autopilot-agents.js';
 import { fetchDocumentAgentSessions } from './document-agent-sessions.js';
@@ -2409,6 +2410,8 @@ export function initApp() {
     // --- lifecycle ---
 
     async init() {
+      // An encrypted-workspace invite fragment is captured once and removed from the URL.
+      if (this.e1PilotEnabled) this.captureE1InviteFromLocation?.();
       this.initMentionPeopleReactivity();
       this.initDiagnosticsLifecycle();
       this.initOrgDataInstallations();
@@ -10772,6 +10775,7 @@ export function initApp() {
     driveManagerMixin,
     peopleProfilesManagerMixin,
     connectSettingsManagerMixin,
+    e1WorkspaceManagerMixin,
     nstackManagerMixin,
     workspaceSelfIndexManagerMixin,
     onboardingAnnouncementsManagerMixin,

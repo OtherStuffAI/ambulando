@@ -6113,6 +6113,12 @@
       "label": "Encrypted workspace pilot safeguards",
       "notes": [],
       "noUserVisibleChanges": true
+    },
+    {
+      "buildNumber": 2786,
+      "label": "Encrypted workspace pilot key custody and sharing",
+      "notes": [],
+      "noUserVisibleChanges": true
     }
   ]
 }

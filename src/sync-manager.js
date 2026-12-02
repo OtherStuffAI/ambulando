@@ -134,6 +134,8 @@ import { isFlightDeckSurfaceDisabled } from './disabled-surfaces.js';
 import { replaceTowerSyncService } from './tower-sync-service.js';
 import { TowerPgMaterializationWorkerClient } from './tower-pg-materialization-worker-client.js';
 import { reconcileE1InstructionReceipts } from './e1/instruction-receipts.js';
+import { isE1WorkspaceEncryptedSync } from './e1/workspace-mode.js';
+import { resolveTowerPgWorkspaceContext as resolveE1WorkspaceContext } from './pg-workspace-context.js';
 import { prepareTowerWorkspaceCommand } from './tower-command-port.js';
 import { hydratePriorityContext } from './pg-priority-sync.js';
 
@@ -3164,6 +3166,12 @@ export const syncManagerMixin = {
         reason: 'unexpected-stream-target',
       });
       rejectSSEToken(requestId, connectionKey, 'unexpected-stream-target');
+      return false;
+    }
+    // E1 pilot: no live event stream for encrypted (or unresolved) workspaces until
+    // server-side revocation of open streams is qualified; authorised pulls continue.
+    if (context.workspaceId && isE1WorkspaceEncryptedSync(resolveE1WorkspaceContext(this))) {
+      rejectSSEToken(requestId, connectionKey, 'e1-stream-disabled');
       return false;
     }
 

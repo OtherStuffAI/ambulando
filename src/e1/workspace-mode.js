@@ -82,6 +82,14 @@ export function isE1WorkspaceExpectedSync(workspaceId) {
   return Boolean(workspaceId) && expected.workspaces.has(text(workspaceId));
 }
 
+/**
+ * Synchronous "known encrypted" check (expectation cache or a server-advertised
+ * encrypted statement) for hot paths that must not await, such as stream setup.
+ */
+export function isE1WorkspaceEncryptedSync({ workspaceId, workspace } = {}) {
+  return isE1WorkspaceExpectedSync(workspaceId) || serverE1Statement(workspace).kind === 'encrypted';
+}
+
 function rememberExpected(identityHex, workspaceId) {
   if (expected.identity !== identityHex) {
     expected.identity = identityHex;

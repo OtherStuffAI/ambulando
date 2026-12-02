@@ -1,31 +1,29 @@
 import { unsupportedCapability } from './errors.js';
 
 /**
- * Typed seam for E1 governance transport (planned Tower namespace
- * `/encryption`). Record content keeps using the existing record routes; only
- * policy/epoch/grant/anchor/proof/revision exchange goes through this seam.
+ * Typed seam for E1 governance transport (Tower namespace `/encryption`).
+ * Record content keeps using the existing record routes; only policy, epoch,
+ * grant, anchor, proof, instruction and receipt exchange goes through this seam.
+ * Server data returned through it is untrusted input to the shared keyring.
  *
- * No live implementation exists yet: the backend endpoints, allowlists and
- * error bodies are unconfirmed (ENC-03 paused), so every call refuses with
- * `unsupported_crypto_capability` rather than guessing a route. Server data
- * returned through this seam is untrusted input to the shared keyring.
- *
- * @typedef {object} E1GovernanceState
+ * @typedef {object} E1GovernanceState     Atomic `GET /encryption/state` snapshot
  * @property {object|null} policy_event   Latest signed P (kind 9340, nstack-policy-v1)
- * @property {object[]} epoch_events      Signed E events (candidate chain, untrusted)
+ * @property {object[]} epochs            Signed E events ascending (untrusted)
+ * @property {object[]} policies          Signed P events ascending (untrusted)
  * @property {string} mode                Server-reported policy mode (advisory only)
  * @property {number} policy_generation   Server-reported generation (advisory only)
+ * @property {number} membership_revision CAS input for epoch rolls and grants
+ * @property {string[]} current_member_pubkeys Current eligible members (never trust by itself)
  *
  * @typedef {object} E1Transport
  * @property {(workspaceId: string) => Promise<E1GovernanceState>} getState
- * @property {(workspaceId: string, input: { policy_event: object, epoch_event?: object, expected_policy_generation: number }) => Promise<object>} submitPolicy
- * @property {(workspaceId: string, input: { grant_events: object[] }) => Promise<object>} submitGrants
- * @property {(workspaceId: string, recipientPubkeyHex: string) => Promise<object[]>} listGrantsForRecipient
+ * @property {(workspaceId: string, input: { policy_event: object, epoch_event?: object, expected_policy_generation: number, expected_membership_revision?: number }) => Promise<object>} submitPolicy
+ * @property {(workspaceId: string, input: { grant_event: object, expected_membership_revision: number, expected_policy_generation?: number }) => Promise<object>} submitGrant
+ * @property {(workspaceId: string) => Promise<object[]>} listGrantsForRecipient  The caller's own grants
  * @property {(workspaceId: string, input: { anchor_event: object }) => Promise<object>} submitInviteAnchor
  * @property {(workspaceId: string, anchorEventId: string) => Promise<object>} getInviteAnchor
  * @property {(workspaceId: string, input: { proof_event: object }) => Promise<object>} submitRecipientProof
  * @property {(workspaceId: string, invitationUuid: string) => Promise<object[]>} listRecipientProofs
- * @property {(workspaceId: string, family: string, recordId: string) => Promise<object[]>} listRecordRevisions
  * @property {(workspaceId: string, input: { i_event: object }) => Promise<object>} submitInstructionResend
  *           Explicit same-author resend over an already-accepted M after a terminal
  *           `instruction_stale` (`POST …/encryption/instructions`). Resolves to the
@@ -35,8 +33,8 @@ import { unsupportedCapability } from './errors.js';
  */
 
 const OPERATIONS = Object.freeze([
-  'getState', 'submitPolicy', 'submitGrants', 'listGrantsForRecipient', 'submitInviteAnchor',
-  'getInviteAnchor', 'submitRecipientProof', 'listRecipientProofs', 'listRecordRevisions', 'submitInstructionResend',
+  'getState', 'submitPolicy', 'submitGrant', 'listGrantsForRecipient', 'submitInviteAnchor',
+  'getInviteAnchor', 'submitRecipientProof', 'listRecipientProofs', 'submitInstructionResend',
   'getReceipt',
 ]);
 
@@ -50,15 +48,39 @@ export function createUnavailableE1Transport() {
 export const E1_TRANSPORT_OPERATIONS = OPERATIONS;
 
 /**
- * Live transport for the ENC-03 content routes the web pilot uses: instruction
- * resend and author-scoped receipt lookup. Governance operations keep refusing
- * until the shared keyring adapter (ENC-02) is reviewed. `api` supplies the
- * signed request functions so this module stays free of transport imports.
+ * Live transport over the tested ENC-03 routes. `api` supplies the signed
+ * request functions so this module stays free of transport imports; an
+ * operation whose function is not supplied keeps refusing. Every response is
+ * untrusted input to the shared keyring, which verifies signatures, pins and
+ * lineage before anything changes.
  */
 export function createTowerE1Transport(context, api) {
   const options = { baseUrl: context.baseUrl, appNpub: context.appNpub };
-  return Object.freeze({
-    ...createUnavailableE1Transport(),
+  const live = {
+    async getState(workspaceId) {
+      return api.getTowerPgE1State(workspaceId, options);
+    },
+    async submitPolicy(workspaceId, body) {
+      return api.submitTowerPgE1Policy(workspaceId, body, options);
+    },
+    async submitGrant(workspaceId, body) {
+      return api.submitTowerPgE1Grant(workspaceId, body, options);
+    },
+    async listGrantsForRecipient(workspaceId) {
+      return (await api.listTowerPgE1Grants(workspaceId, { ...options, role: 'recipient' }))?.grants || [];
+    },
+    async submitInviteAnchor(workspaceId, { anchor_event }) {
+      return api.submitTowerPgE1InviteAnchor(workspaceId, { anchor_event }, options);
+    },
+    async getInviteAnchor(workspaceId, anchorEventId) {
+      return (await api.getTowerPgE1InviteAnchor(workspaceId, anchorEventId, options))?.anchor_event || null;
+    },
+    async submitRecipientProof(workspaceId, { proof_event }) {
+      return api.submitTowerPgE1RecipientProof(workspaceId, { proof_event }, options);
+    },
+    async listRecipientProofs(workspaceId, invitationUuid) {
+      return (await api.listTowerPgE1RecipientProofs(workspaceId, { ...options, invitationUuid }))?.recipient_proofs || [];
+    },
     async submitInstructionResend(workspaceId, { i_event }) {
       try {
         const result = await api.submitTowerPgE1Instruction(workspaceId, { i_event }, options);
@@ -70,5 +92,22 @@ export function createTowerE1Transport(context, api) {
       }
     },
     getReceipt: (workspaceId, operationUuid) => api.getTowerPgE1Receipt(workspaceId, operationUuid, options),
-  });
+  };
+  const required = {
+    getState: 'getTowerPgE1State',
+    submitPolicy: 'submitTowerPgE1Policy',
+    submitGrant: 'submitTowerPgE1Grant',
+    listGrantsForRecipient: 'listTowerPgE1Grants',
+    submitInviteAnchor: 'submitTowerPgE1InviteAnchor',
+    getInviteAnchor: 'getTowerPgE1InviteAnchor',
+    submitRecipientProof: 'submitTowerPgE1RecipientProof',
+    listRecipientProofs: 'listTowerPgE1RecipientProofs',
+    submitInstructionResend: 'submitTowerPgE1Instruction',
+    getReceipt: 'getTowerPgE1Receipt',
+  };
+  const unavailable = createUnavailableE1Transport();
+  return Object.freeze(Object.fromEntries(OPERATIONS.map((name) => [
+    name,
+    typeof api?.[required[name]] === 'function' ? live[name] : unavailable[name],
+  ])));
 }

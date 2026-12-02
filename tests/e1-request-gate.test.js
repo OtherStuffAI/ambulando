@@ -24,7 +24,7 @@ vi.mock('../src/auth/nostr.js', async (importOriginal) => ({
 const api = await import('../src/api.js');
 const { setActiveSessionNpub } = await import('../src/crypto/group-keys.js');
 const { configureE1RequestGate, resetE1RequestGateForTests, wireE1RequestGateToStore } = await import('../src/e1/request-gate.js');
-const { createE1KeyStore } = await import('../src/e1/key-store.js');
+const { makeCustodyStore, makeCustodyWithWorkspace } = await import('./helpers/e1-custody.js');
 const { buildE1MessageCommand, e1MessageRequestBody, writeE1Document } = await import('../src/e1/pg-writes.js');
 const { e1RequestEnvelope, sealE1Write } = await import('../src/e1/content.js');
 const { openWorkspaceDb } = await import('../src/db.js');
@@ -38,10 +38,6 @@ const CANARY = 'CANARY-gate-4f2c-never-on-the-wire';
 const BASE = 'https://tower.example';
 const LEGACY_CAPS = ['pg_chat', 'pg_workspace_sync'];
 const E1_ENCRYPTED = { capabilities: ['pg_workspace_sync', 'workspace_e1_v1'], pgDescriptor: { e1: { mode: 'encrypted_active' } } };
-
-function hexToBytes(hex) {
-  return Uint8Array.from(hex.match(/../g).map((byte) => parseInt(byte, 16)));
-}
 
 function makeSigner() {
   const secret = generateSecretKey();
@@ -105,7 +101,7 @@ beforeEach(async () => {
   setActiveSessionNpub(me.npub);
   net.fetch = vi.fn(async () => okResponse({}));
   net.sign = vi.fn(async () => 'Nostr signed');
-  keys = createE1KeyStore({ dbName: `e1-request-gate-${Date.now()}-${counter++}` });
+  keys = makeCustodyStore({ dbName: `e1-request-gate-${Date.now()}-${counter++}` });
   const { getE1KeyStore } = await import('../src/e1/gate.js');
   // Route the shared custody singleton to this test's isolated store.
   Object.assign(getE1KeyStore(), keys);
@@ -242,6 +238,52 @@ describe('standard workspaces keep every existing request path', () => {
   });
 });
 
+// Generic read helpers that can carry caller text in a path segment or query value.
+const lowerCanary = CANARY.toLowerCase();
+const READ_PROBES = Object.freeze([
+  ['workroom search query', () => api.searchTowerPgWorkrooms(WS, { query: CANARY, baseUrl: BASE })],
+  ['caller-supplied descriptor path', () => api.getTowerPgWorkspaceDescriptor(WS, { path: `/api/v4/flightdeck-pg/workspaces/${WS}/${lowerCanary}`, baseUrl: BASE })],
+  ['text in a record id segment', () => api.getTowerPgMessage(WS, CANARY, { baseUrl: BASE })],
+  ['text in a context path suffix', () => api.requestTowerPgContext(WS, SCOPE, `/${lowerCanary}`, { baseUrl: BASE })],
+  ['text in an unknown query key', () => api.getTowerPgWorkspaceScopes(WS, { path: `/api/v4/flightdeck-pg/workspaces/${WS}/scopes?note=${encodeURIComponent(CANARY)}`, baseUrl: BASE })],
+  ['text in a typed query key', () => api.getTowerPgWorkspaceScopes(WS, { path: `/api/v4/flightdeck-pg/workspaces/${WS}/scopes?limit=${encodeURIComponent(CANARY)}`, baseUrl: BASE })],
+]);
+
+describe('central E1 request gate: reads to encrypted or unknown workspaces carry only typed ids and route words', () => {
+  for (const [state, setup] of [
+    ['locally expected encrypted', async () => { await keys.markEncryptedExpected(me.pubkeyHex, WS, 'explicit_pin'); return storeFor({ capabilities: LEGACY_CAPS }); }],
+    ['server advertises encrypted', async () => storeFor(E1_ENCRYPTED)],
+    ['unknown (no capability statement)', async () => storeFor({})],
+  ]) {
+    for (const [name, run] of READ_PROBES) {
+      it(`${state}: ${name} is refused before signing or transmission`, async () => {
+        wireE1RequestGateToStore(await setup());
+        await expect(run()).rejects.toMatchObject({ preserveDraft: true });
+        expect(net.fetch).not.toHaveBeenCalled();
+        expect(net.sign).not.toHaveBeenCalled();
+        expect(sentText() + signedText()).not.toContain(CANARY);
+      });
+    }
+  }
+
+  it('typed discovery, sync and record reads still work in an unknown or encrypted workspace', async () => {
+    wireE1RequestGateToStore(storeFor({}));
+    net.fetch = vi.fn(async () => okResponse({ identity: { workspace_id: WS }, capabilities: [] }));
+    await api.getTowerPgWorkspaceDescriptor(WS, { baseUrl: BASE });
+    await api.getTowerPgMessage(WS, crypto.randomUUID(), { baseUrl: BASE });
+    await api.getTowerPgE1Receipt(WS, crypto.randomUUID(), { baseUrl: BASE });
+    await api.getTowerPgE1State(WS, { baseUrl: BASE, fromGeneration: 2 });
+    expect(net.fetch).toHaveBeenCalledTimes(4);
+  });
+
+  it('an explicitly standard workspace keeps free-text reads (compatibility)', async () => {
+    wireE1RequestGateToStore(storeFor({ capabilities: LEGACY_CAPS }));
+    net.fetch = vi.fn(async () => okResponse({ workrooms: [] }));
+    await api.searchTowerPgWorkrooms(WS, { query: 'plain text query', baseUrl: BASE });
+    expect(net.fetch).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('qualified E1 routes are admitted only by content inspection', () => {
   let signer;
   let store;
@@ -253,11 +295,7 @@ describe('qualified E1 routes are admitted only by content inspection', () => {
     me = { pubkeyHex, npub: nip19.npubEncode(pubkeyHex) };
     setActiveSessionNpub(me.npub);
     signer = { pubkeyHex, signEvent: async (template) => finalizeEvent(template, secret) };
-    await keys.unlock(pubkeyHex);
-    await keys.installVerifiedEpochKeys(WS, {
-      active: { epoch: '2', key_id: C.epoch_2.key_id, policy_generation: '4' },
-      epochs: [{ ...C.epoch_2, epoch_manifest_digest: 'a'.repeat(64), keyBytes: hexToBytes(C.epoch_2.key_hex) }],
-    });
+    await makeCustodyWithWorkspace(pubkeyHex, WS, { store: keys });
     store = storeFor({ capabilities: LEGACY_CAPS, workspaceOwnerNpub: me.npub });
     store.channels = [{ record_id: CHANNEL, scope_id: SCOPE }];
     wireE1RequestGateToStore(store);
@@ -268,6 +306,29 @@ describe('qualified E1 routes are admitted only by content inspection', () => {
     const command = await buildE1MessageCommand({ store, message: { record_id: crypto.randomUUID(), body: text }, identity, threadId: '', keyring: keys, signer });
     return e1MessageRequestBody(command);
   }
+
+  it('refuses raw JSON text that is not the canonical form of the validated body (duplicate keys)', async () => {
+    const { assertE1RequestAllowed } = await import('../src/e1/request-gate.js');
+    const body = await messageBody();
+    const url = `${BASE}/api/v4/flightdeck-pg/workspaces/${WS}/channels/${CHANNEL}/messages`;
+    await expect(assertE1RequestAllowed({ url, method: 'POST', body: JSON.stringify(body), sessionNpub: me.npub })).resolves.toBeUndefined();
+    // JSON.parse keeps the last duplicate, so a validator would see only the encrypted e1 while the text still carries plaintext.
+    const smuggled = `{"e1":{"body":"${CANARY}"},${JSON.stringify(body).slice(1)}`;
+    expect(JSON.parse(smuggled).e1).toEqual(body.e1);
+    await expect(assertE1RequestAllowed({ url, method: 'POST', body: smuggled, sessionNpub: me.npub })).rejects.toMatchObject({ code: 'plaintext_write_rejected' });
+    const spaced = JSON.stringify(body, null, 1);
+    await expect(assertE1RequestAllowed({ url, method: 'POST', body: spaced, sessionNpub: me.npub })).rejects.toMatchObject({ code: 'plaintext_write_rejected' });
+  });
+
+  it('refuses signed events carrying any key beyond the seven NIP-01 fields', async () => {
+    const body = await messageBody();
+    for (const extra of [{ note: CANARY }, { verified: true }]) {
+      await expect(api.createTowerPgChannelMessage(WS, CHANNEL, { ...body, e1: { ...body.e1, m_event: { ...body.e1.m_event, ...extra } } }, { baseUrl: BASE }))
+        .rejects.toMatchObject({ code: 'plaintext_write_rejected' });
+    }
+    expect(net.fetch).not.toHaveBeenCalled();
+    expect(net.sign).not.toHaveBeenCalled();
+  });
 
   it('an SDK-verified, route-bound, self-authored encrypted message passes; tampering is refused', async () => {
     const body = await messageBody();

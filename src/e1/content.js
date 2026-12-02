@@ -6,9 +6,7 @@ import {
   canonicalizeInstructionRecipients,
   canonicalizeNotifyPubkeys,
   decodeBase64Url,
-  decryptE1Content,
   encodeBase64Url,
-  encryptE1Content,
   extractVisibleAgentMentionPubkeys,
   npubToCanonicalHex,
   parseInstructionEvent,
@@ -28,17 +26,19 @@ function str(value) {
 }
 
 /**
- * Keyring contract used by the content boundary (implemented by the device key
- * store; see key-store.js). Keys never leave `withEpochKey` callbacks:
+ * Custody contract used by the content boundary (implemented by the device key
+ * store over the shared keyring; see key-store.js). Key bytes never reach this
+ * module; the keyring seals and opens:
  *
  *   getActiveEpoch(workspaceId) -> { epoch, key_id, policy_generation }
- *   withEpochKey(workspaceId, epoch, keyId, fn(keyBytes)) -> fn result
+ *   sealContent(header fields + plaintext) -> { header, contentDigest, containerBytes }
+ *   openContent({ workspace_uuid, epoch, containerBytes, expectedContext, expectedContentDigest })
  *
- * Both throw E1 errors (`missing_epoch_key`, `keyring_locked`) instead of
+ * All throw E1 errors (`missing_epoch_key`, `keyring_locked`) instead of
  * returning nothing, so callers can never fall back to plaintext.
  */
 function assertKeyring(keyring) {
-  if (!keyring || typeof keyring.getActiveEpoch !== 'function' || typeof keyring.withEpochKey !== 'function') {
+  if (!keyring || typeof keyring.getActiveEpoch !== 'function' || typeof keyring.sealContent !== 'function' || typeof keyring.openContent !== 'function') {
     throw new E1Error(E1_ERROR_CODES.MISSING_EPOCH_KEY, 'Workspace keyring is not available');
   }
 }
@@ -95,28 +95,24 @@ export async function sealE1Content(input) {
   assertKeyring(keyring);
   const codec = PAYLOAD_CODECS[family];
   const plaintext = codec.encode(payload);
-  const active = await keyring.getActiveEpoch(workspaceId);
   const thread = threadFields(threadMode, threadUuid);
   const revisionWriteUuid = randomUuidV4();
-  const header = {
+  // The keyring fills epoch, key_id and policy_generation from its verified active head.
+  const sealed = await keyring.sealContent({
     workspace_uuid: workspaceId,
     app_namespace: E1_APP_NAMESPACE,
     family,
     record_uuid: recordUuid,
     revision_write_uuid: revisionWriteUuid,
     purpose: codec.purpose,
-    epoch: str(active.epoch),
-    key_id: active.key_id,
-    policy_generation: str(active.policy_generation),
     channel_uuid: channelUuid,
+    thread_uuid: thread.thread_uuid,
     scope_uuid: scopeUuid,
     parent_family: '',
     parent_record_uuid: '',
-    ...thread,
-  };
-  const sealed = await keyring.withEpochKey(workspaceId, header.epoch, header.key_id, (epochKey) => (
-    encryptE1Content({ epochKey, header, plaintext })
-  ));
+    thread_mode: thread.thread_mode,
+    plaintext,
+  });
   return {
     family,
     header: sealed.header,
@@ -303,9 +299,13 @@ export async function openE1Record({ family, metadataE1, route, keyring, contain
       parent_record_uuid: header.parent_record_uuid,
       thread_mode: header.thread_mode,
     };
-    const opened = await keyring.withEpochKey(header.workspace_uuid, header.epoch, header.key_id, (epochKey) => (
-      decryptE1Content({ epochKey, containerBytes: bytes, expectedContext, expectedContentDigest: manifest.content_digest })
-    ));
+    const opened = await keyring.openContent({
+      workspace_uuid: header.workspace_uuid,
+      epoch: header.epoch,
+      containerBytes: bytes,
+      expectedContext,
+      expectedContentDigest: manifest.content_digest,
+    });
     return {
       state: E1_ROW_STATES.DECRYPTED,
       payload: codec.decode(opened.plaintext),

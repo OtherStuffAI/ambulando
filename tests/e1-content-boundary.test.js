@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { finalizeEvent, generateSecretKey, getPublicKey, nip19 } from 'nostr-tools';
 import fixture from '../src/e1/vendor/workspace-e1-fixture-subset.json';
-import { createE1KeyStore } from '../src/e1/key-store.js';
+import { BACKUP_PASSPHRASE, makeCustodyWithWorkspace, rotateCustody, shareCustodyByBackup } from './helpers/e1-custody.js';
 import {
   e1RequestEnvelope,
   openE1Record,
@@ -26,17 +26,20 @@ function makeSigner() {
   return { pubkeyHex, npub: nip19.npubEncode(pubkeyHex), signEvent: async (template) => finalizeEvent(template, secret) };
 }
 
-let dbCounter = 0;
-async function makeKeyStore(identity, epochs = [C.epoch_2], active = { epoch: '2', key_id: C.epoch_2.key_id, policy_generation: '4' }) {
-  const store = createE1KeyStore({ dbName: `e1-test-${Date.now()}-${dbCounter++}` });
-  await store.unlock(identity);
-  await store.installVerifiedEpochKeys(WS, {
-    active,
-    pins: null,
-    epochs: epochs.map((e) => ({ epoch: e.epoch, key_id: e.key_id, key_commitment: e.key_commitment, epoch_manifest_digest: 'a'.repeat(64), keyBytes: hexToBytes(e.key_hex) })),
-  });
-  return store;
+// Shared-vector double for the fixture compatibility checks only: the public test
+// vector key is not custody material, so it opens through the SDK directly.
+function fixtureVectorKeyring() {
+  return {
+    async getActiveEpoch() { return { epoch: '2', key_id: C.epoch_2.key_id, policy_generation: '4' }; },
+    async sealContent() { throw new Error('fixture double never seals'); },
+    async openContent({ containerBytes, expectedContext, expectedContentDigest }) {
+      return decryptE1Content({ epochKey: hexToBytes(C.epoch_2.key_hex), containerBytes, expectedContext, expectedContentDigest });
+    },
+  };
 }
+
+// Real device custody holding WS through a shared-keyring genesis.
+const makeKeyStore = (identity, options) => makeCustodyWithWorkspace(identity, WS, options);
 
 function routeFor(sealed) {
   return {
@@ -78,16 +81,17 @@ describe('E1 shared fixture compatibility', () => {
   it('opens the shared inline_message_root vector through the web boundary', async () => {
     const vector = fixture.inline_message_root;
     const signerPubkey = vector.m_event.pubkey;
-    const store = await makeKeyStore(signerPubkey);
+    expect(signerPubkey).toMatch(/^[0-9a-f]{64}$/);
+    const store = fixtureVectorKeyring();
     const manifest = verifyWriteManifestEvent(vector.m_event);
     const container = new TextEncoder().encode(vector.container_utf8);
     // The vector plaintext is not a web payload object; verify the SDK path directly.
-    const opened = await store.withEpochKey(WS, '2', C.epoch_2.key_id, (epochKey) => decryptE1Content({
-      epochKey,
+    const opened = await decryptE1Content({
+      epochKey: hexToBytes(C.epoch_2.key_hex),
       containerBytes: container,
       expectedContentDigest: manifest.content_digest,
       expectedContext: { ...manifest.header, purpose: 'record' },
-    }));
+    });
     expect(new TextDecoder().decode(opened.plaintext)).toBe(vector.plaintext_utf8);
     // The web reader binds the same vector to its route and reports a payload-format refusal,
     // proving verification passed and only the app payload schema differs.
@@ -101,7 +105,6 @@ describe('E1 shared fixture compatibility', () => {
   });
 
   it('rejects the shared tampered and foreign-workspace doc-body negatives', async () => {
-    const store = await makeKeyStore('f'.repeat(64));
     const vector = fixture.binary_doc_body;
     const header = JSON.parse(vector.header_j);
     const context = {
@@ -109,9 +112,9 @@ describe('E1 shared fixture compatibility', () => {
       revision_write_uuid: header[7], purpose: 'doc-body', channel_uuid: header[12], thread_uuid: header[13],
       scope_uuid: header[16], parent_family: header[17], parent_record_uuid: header[18], thread_mode: header[19],
     };
-    const open = (bytes, ctx = context, digest = vector.content_digest) => store.withEpochKey(WS, '2', C.epoch_2.key_id, (epochKey) => (
-      decryptE1Content({ epochKey, containerBytes: bytes, expectedContext: ctx, expectedContentDigest: digest })
-    ));
+    const open = (bytes, ctx = context, digest = vector.content_digest) => (
+      decryptE1Content({ epochKey: hexToBytes(C.epoch_2.key_hex), containerBytes: bytes, expectedContext: ctx, expectedContentDigest: digest })
+    );
     const good = await open(decodeBase64Url(vector.container_b64url));
     expect(new TextDecoder().decode(good.plaintext)).toBe(vector.plaintext_utf8);
     const tampered = decodeBase64Url(fixture.named_negatives.neg_tampered_ciphertext_bit.container_b64url);
@@ -134,14 +137,16 @@ describe('E1 web write boundary', () => {
     expect(envelope.m_event.pubkey).toBe(signer.pubkeyHex);
     const manifest = verifyWriteManifestEvent(envelope.m_event);
     expect(manifest.header.thread_mode).toBe('root');
-    expect(manifest.header.epoch).toBe('2');
+    expect(manifest.header.epoch).toBe('1');
+    expect(manifest.header.policy_generation).toBe('1');
   });
 
   it('round-trips through verify/decrypt for an authorised reader holding the epoch key', async () => {
     const signer = makeSigner();
     const keyring = await makeKeyStore(signer.pubkeyHex);
     const sealed = await sealE1Write(baseMessage(signer, keyring));
-    const readerKeys = await makeKeyStore('e'.repeat(64));
+    // The reader holds the same workspace keys through the supported recovery path.
+    const readerKeys = await shareCustodyByBackup(keyring, WS, 'e'.repeat(64));
     const result = await openE1Record({
       family: 'message', metadataE1: metadataFor(sealed), route: routeFor(sealed), keyring: readerKeys, expectedAuthorPubkey: signer.pubkeyHex,
     });
@@ -151,14 +156,17 @@ describe('E1 web write boundary', () => {
 
   it('reports missing_key, locked and verify_failed without returning plaintext', async () => {
     const signer = makeSigner();
-    const keyring = await makeKeyStore(signer.pubkeyHex);
+    const issuerSecret = generateSecretKey();
+    const keyring = await makeKeyStore(signer.pubkeyHex, { issuerSecret });
+    // A device that only saw epoch 1, before a roll to epoch 2.
+    const noEpoch2 = await shareCustodyByBackup(keyring, WS, 'd'.repeat(64));
+    await rotateCustody(keyring, WS, issuerSecret);
     const sealed = await sealE1Write(baseMessage(signer, keyring));
+    expect(sealed.header.epoch).toBe('2');
     const meta = metadataFor(sealed);
-
-    const noEpoch2 = await makeKeyStore('d'.repeat(64), [C.epoch_1], { epoch: '1', key_id: C.epoch_1.key_id, policy_generation: '2' });
     expect((await openE1Record({ family: 'message', metadataE1: meta, route: routeFor(sealed), keyring: noEpoch2 })).state).toBe(E1_ROW_STATES.MISSING_KEY);
 
-    const locked = await makeKeyStore('c'.repeat(64));
+    const locked = await shareCustodyByBackup(keyring, WS, 'c'.repeat(64));
     await locked.lock();
     const lockedResult = await openE1Record({ family: 'message', metadataE1: meta, route: routeFor(sealed), keyring: locked });
     expect(lockedResult).toEqual({ state: E1_ROW_STATES.LOCKED, payload: null, revision: null });
@@ -195,35 +203,38 @@ describe('E1 web write boundary', () => {
     expect(result.state).toBe(E1_ROW_STATES.VERIFY_FAILED);
   });
 
-  it('refuses stale epochs: sealing uses the active epoch and old-epoch readers cannot decrypt new writes', async () => {
+  it('refuses stale epochs: sealing uses the active epoch, history stays readable and custody never rolls back', async () => {
     const signer = makeSigner();
-    const keyring = await makeKeyStore(signer.pubkeyHex, [C.epoch_1, C.epoch_2]);
+    const issuerSecret = generateSecretKey();
+    const keyring = await makeKeyStore(signer.pubkeyHex, { issuerSecret });
+    const historical = await sealE1Write(baseMessage(signer, keyring));
+    expect(historical.header.epoch).toBe('1');
+    const backupAtEpoch1 = await keyring.exportRecoveryBackup(WS, BACKUP_PASSPHRASE);
+    await rotateCustody(keyring, WS, issuerSecret);
     const sealed = await sealE1Write(baseMessage(signer, keyring));
-    expect(sealed.header.epoch).toBe('2');
-    expect(sealed.header.key_id).toBe(C.epoch_2.key_id);
+    expect(sealed.header).toMatchObject({ epoch: '2', policy_generation: '2' });
+    expect(sealed.header.key_id).not.toBe(historical.header.key_id);
     // History stays readable: an epoch-1 write still opens after rotation to epoch 2.
-    const oldWriter = await makeKeyStore(signer.pubkeyHex, [C.epoch_1], { epoch: '1', key_id: C.epoch_1.key_id, policy_generation: '2' });
-    const historical = await sealE1Write(baseMessage(signer, oldWriter));
     expect((await openE1Record({ family: 'message', metadataE1: metadataFor(historical), route: routeFor(historical), keyring })).state).toBe(E1_ROW_STATES.DECRYPTED);
-    // Key-store refuses to move the active epoch backwards.
-    await expect(keyring.installVerifiedEpochKeys(WS, {
-      active: { epoch: '1', key_id: C.epoch_1.key_id, policy_generation: '2' },
-      epochs: [{ ...C.epoch_1, epoch_manifest_digest: 'a'.repeat(64), keyBytes: hexToBytes(C.epoch_1.key_hex) }],
-    })).rejects.toMatchObject({ code: 'stale_epoch' });
+    // Custody refuses to restore an older head over the verified floor.
+    await expect(keyring.importRecoveryBackup(backupAtEpoch1, BACKUP_PASSPHRASE)).rejects.toMatchObject({ code: expect.stringMatching(/stale_epoch|idempotency_conflict/) });
+    expect(await keyring.getActiveEpoch(WS)).toMatchObject({ epoch: '2' });
   });
 
-  it('device custody rejects a key that does not match its epoch commitment and never exposes bytes', async () => {
-    const store = createE1KeyStore({ dbName: `e1-test-commit-${dbCounter++}` });
-    await store.unlock('a'.repeat(64));
-    await expect(store.installVerifiedEpochKeys(WS, {
-      active: { epoch: '2', key_id: C.epoch_2.key_id, policy_generation: '4' },
-      epochs: [{ ...C.epoch_2, epoch_manifest_digest: 'a'.repeat(64), keyBytes: hexToBytes(C.epoch_1.key_hex) }],
-    })).rejects.toMatchObject({ code: 'invalid_e1_envelope' });
-    expect(await store.hasWorkspace(WS)).toBe(false);
+  it('device custody never exposes key bytes, binds keys to the identity and refuses tampered backups', async () => {
     const held = await makeKeyStore('b'.repeat(64));
     const status = await held.status(WS);
-    expect(JSON.stringify(status)).not.toContain(C.epoch_2.key_hex);
-    expect(status).toMatchObject({ state: 'unlocked', active_epoch: '2', held_epochs: ['2'] });
+    expect(status).toMatchObject({ state: 'unlocked', active_epoch: '1', held_epochs: ['1'] });
+    expect(Object.keys(status)).not.toContain('keyBytes');
+    expect(typeof held.withEpochKey).toBe('undefined');
+    expect(typeof held.installVerifiedEpochKeys).toBe('undefined');
+    const backup = await held.exportRecoveryBackup(WS, BACKUP_PASSPHRASE);
+    const [header, ct] = JSON.parse(backup);
+    const flipped = ct.slice(0, -2) + (ct.at(-2) === 'A' ? 'B' : 'A') + ct.at(-1);
+    const fresh = await shareCustodyByBackup(held, WS, 'd'.repeat(64));
+    await fresh.unlock('e'.repeat(64));
+    await expect(fresh.importRecoveryBackup(JSON.stringify([header, flipped]), BACKUP_PASSPHRASE)).rejects.toThrow();
+    await expect(fresh.importRecoveryBackup(backup, 'wrong passphrase!!')).rejects.toThrow();
     // Another identity on the same device cannot use the first identity's keys.
     await held.unlock('c'.repeat(64));
     await expect(held.getActiveEpoch(WS)).rejects.toMatchObject({ code: 'missing_epoch_key' });

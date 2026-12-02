@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import fixture from '../src/e1/vendor/workspace-e1-fixture-subset.json';
-import { createE1KeyStore } from '../src/e1/key-store.js';
+import { makeCustodyStore, makeCustodyWithWorkspace } from './helpers/e1-custody.js';
 import { resolveE1WriteMode } from '../src/e1/runtime.js';
 import { isE1PilotEnabled } from '../src/e1/gate.js';
 import { nip19 } from 'nostr-tools';
@@ -12,21 +12,13 @@ const ME_NPUB = nip19.npubEncode(ME);
 const ON = { VITE_E1_PILOT: '1' };
 const OFF = {};
 
-function hexToBytes(hex) {
-  return Uint8Array.from(hex.match(/../g).map((byte) => parseInt(byte, 16)));
-}
-
 let counter = 0;
 async function storeWith(record) {
-  const store = createE1KeyStore({ dbName: `e1-gate-${Date.now()}-${counter++}` });
+  // Keys come only from a real shared-keyring genesis (no key injection).
+  if (record === 'keys') return makeCustodyWithWorkspace(ME, WS);
+  const store = makeCustodyStore();
   await store.unlock(ME);
   if (record === 'observed') await store.markEncryptedObserved(WS);
-  if (record === 'keys') {
-    await store.installVerifiedEpochKeys(WS, {
-      active: { epoch: '2', key_id: C.epoch_2.key_id, policy_generation: '4' },
-      epochs: [{ ...C.epoch_2, epoch_manifest_digest: 'a'.repeat(64), keyBytes: hexToBytes(C.epoch_2.key_hex) }],
-    });
-  }
   return store;
 }
 
@@ -95,19 +87,17 @@ describe('E1 write-mode gate: expected encryption never falls through to plainte
 
   it('locks persist across custody instances (tabs/workers) until explicitly unlocked', async () => {
     const dbName = `e1-gate-shared-${counter++}`;
-    const tab = createE1KeyStore({ dbName });
-    await tab.unlock(ME);
-    await tab.installVerifiedEpochKeys(WS, {
-      active: { epoch: '2', key_id: C.epoch_2.key_id, policy_generation: '4' },
-      epochs: [{ ...C.epoch_2, epoch_manifest_digest: 'a'.repeat(64), keyBytes: hexToBytes(C.epoch_2.key_hex) }],
-    });
+    const tab = await makeCustodyWithWorkspace(ME, WS, { store: makeCustodyStore({ dbName }) });
     await tab.lock();
-    const worker = createE1KeyStore({ dbName });
+    const worker = makeCustodyStore({ dbName });
     expect(await worker.ensureIdentity(ME)).toBe(false);
-    await expect(worker.withEpochKey(WS, '2', C.epoch_2.key_id, () => 'x')).rejects.toMatchObject({ code: 'keyring_locked' });
+    await expect(worker.getActiveEpoch(WS)).rejects.toMatchObject({ code: 'keyring_locked' });
+    expect((await worker.status(WS)).state).toBe('locked');
     await tab.unlock(ME);
     expect(await worker.ensureIdentity(ME)).toBe(true);
-    expect(await worker.withEpochKey(WS, '2', C.epoch_2.key_id, (key) => key.length)).toBe(32);
+    // The worker imports the protected state itself; no key bytes are ever returned.
+    expect(await worker.getActiveEpoch(WS)).toMatchObject({ epoch: '1', policy_generation: '1' });
+    expect(JSON.stringify(await worker.status(WS))).not.toMatch(/key_?bytes/i);
   });
 
   it('no signed-in identity is unknown (refuses); a workspace without a Tower PG id cannot hold E1 records', async () => {
@@ -119,13 +109,24 @@ describe('E1 write-mode gate: expected encryption never falls through to plainte
 });
 
 describe('E1 governance transport seam', () => {
-  it('refuses every governance operation until the backend contract is confirmed', async () => {
+  it('the unavailable transport refuses every governance operation', async () => {
     const { createUnavailableE1Transport, E1_TRANSPORT_OPERATIONS } = await import('../src/e1/transport.js');
     const transport = createUnavailableE1Transport();
-    expect(E1_TRANSPORT_OPERATIONS.length).toBe(11);
+    expect(E1_TRANSPORT_OPERATIONS.length).toBe(10);
     expect(E1_TRANSPORT_OPERATIONS).toContain('submitInstructionResend');
     for (const name of E1_TRANSPORT_OPERATIONS) {
       await expect(transport[name]('ws')).rejects.toMatchObject({ code: 'unsupported_crypto_capability', preserveDraft: true });
     }
+  });
+
+  it('the live transport only enables operations whose signed API function is supplied', async () => {
+    const { createTowerE1Transport } = await import('../src/e1/transport.js');
+    const calls = [];
+    const transport = createTowerE1Transport({ baseUrl: 'https://tower.test', appNpub: 'npub1x' }, {
+      getTowerPgE1State: async (...args) => { calls.push(['state', ...args]); return { mode: 'encrypted_active' }; },
+    });
+    expect(await transport.getState('ws-1')).toEqual({ mode: 'encrypted_active' });
+    expect(calls[0]).toEqual(['state', 'ws-1', { baseUrl: 'https://tower.test', appNpub: 'npub1x' }]);
+    await expect(transport.submitPolicy('ws-1', {})).rejects.toMatchObject({ code: 'unsupported_crypto_capability' });
   });
 });

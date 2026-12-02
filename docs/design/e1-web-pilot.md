@@ -10,12 +10,12 @@ never sends plaintext to a workspace whose state is encrypted or unknown.
 
 | Module | Role |
 |---|---|
-| `vendor/workspace-e1.ts` | Byte copy of the shared NStack SDK. Pinned by `vendor/PROVENANCE.json`, which `scripts/sync-e1-sdk.mjs --check` verifies. All cryptography lives here. |
+| `vendor/workspace-e1.ts`, `vendor/workspace-e1-keyring.ts` | Byte copies of the shared NStack SDK and keyring (ENC-02), read from a named Tower commit with `git show`. Pinned by `vendor/PROVENANCE.json`, which `scripts/sync-e1-sdk.mjs --check` verifies. All cryptography and key handling live here. |
 | `sdk.js` | The only import seam for SDK functions. |
 | `signer.js` | Signs E1 events through the session signer (NIP-07 or local), then re-verifies them with the SDK's uncached verifier. |
 | `content.js` | `sealE1Content`, `signE1WriteManifest`, `signE1Instruction`, `openE1Record` and `instructionStateFromReceipt`. Binds the route context, author, digest and revision. |
 | `payloads.js` | Strict private payload codecs and the clear-field allowlist. See `docs/contract/e1-private-payloads-v1.md`. |
-| `key-store.js` | Device custody in a separate IndexedDB database. Epoch keys are AES-GCM wrapped under a non-extractable device key. The custody lock persists across tabs and workers. The store rechecks `commit(K)`, refuses equivocation and backwards epochs, and holds the sticky per-identity expectation records. |
+| `key-store.js` | Device custody over the shared keyring. One `E1WorkspaceKeyring` per (identity, workspace) per realm, imported from the keyring's protected state. The state protector is a non-extractable AES-GCM device key; the AAD binds workspace, identity, device id and policy head. A monotonic generation floor and a CAS write refuse rollback and forks. Governance runs under a Web Lock. The store also holds the sticky expectation records, the persisted lock and device-sealed invite records. There is no raw key getter. |
 | `workspace-mode.js` | Three-state workspace resolution (`encrypted`, `standard`, `unknown`) and the synchronous expectation cache the mappers use. |
 | `gate.js` / `runtime.js` | The build flag and `resolveE1WriteMode`. Expected encryption is tracked separately from readiness. |
 | `request-gate.js` | The central request-layer gate wired into `src/api.js`. |
@@ -23,7 +23,9 @@ never sends plaintext to a workspace whose state is encrypted or unknown.
 | `row-fields.js` | Every Tower mapper marks E1 rows fail-closed and quarantines unsigned rows in expected-encrypted workspaces. |
 | `materialize.js` / `worker-pass.js` | The verify/decrypt pass, the quarantine sweep and observation persistence. |
 | `purge.js` | Local plaintext custody: lock, sign-out and identity-change purges. |
-| `transport.js` | Typed governance seam for `/encryption`. Every call refuses until the backend contract exists. |
+| `transport.js` | Typed governance seam for `/encryption` over the tested ENC-03 routes. Operations whose signed API function is not supplied keep refusing. |
+| `governance.js` | Create, invite, accept, confirm access, catch-up sync, manual rotation and retry. Every step is verified by the shared keyring. |
+| `e1-workspace-manager.js` | Store mixin for the existing app UI: Connect create choice, Members > Encryption card, invite banner, lock/unlock, recovery backup. |
 
 ## Workspace encryption state (H1)
 
@@ -228,11 +230,138 @@ are Tower PG only.
   with that browser profile and session can read them. Local drafts are
   user-authored plaintext and are kept.
 
+## Key custody and governance
+
+- **No raw keys.** Content is sealed with `encryptWithActiveEpoch` and opened with
+  `decryptForWorkspace`. Grants are installed and policies applied inside the
+  keyring, which resolves held keys itself (roll trust, policy updates). The
+  identity provider (`getE1IdentityProvider`) signs and NIP-44 wraps as the
+  signed-in account and never exposes a secret.
+- **Persist before POST.** Genesis and roll follow prepare -> persist -> POST ->
+  commit -> persist. A network error, 5xx, 403 or unexpected accepted id keeps
+  the candidate for an exact retry (`retryPendingE1Change`). A roll is first
+  reconciled against `GET /encryption/state`. Only `409 authority_changed`,
+  `422 invalid_e1_envelope`, `422 plaintext_write_rejected` or a genesis
+  `409 record_id_conflict` discards it.
+- **Realms.** A newer head persisted by another tab is broadcast; receivers drop
+  their keyring and re-import, because the keyring refuses to import a newer head
+  over a pinned one. Governance re-imports inside the lock. Without Web Locks,
+  governance refuses.
+- **Create.** Brand-new workspaces only, with a client UUIDv4, a deterministic
+  neutral name (`ws-<uuid prefix>`), `Scope 1` and `general`, no description, and
+  no service or app npub. The workspace is pinned as encrypted before anything is
+  signed.
+- **Invite.** Any verified holder who may invite (the existing ACL; no new role)
+  admits the member through the existing route, then creates a
+  `known_recipient` / `oob_secret_hmac` anchor. The invite secret is sealed on the
+  device before the anchor is posted. The link fragment (`#e1-invite=`) never
+  reaches Tower. The invitee pins it, marks the workspace encrypted and signs the
+  recipient proof with their own identity. The holder confirms the exact person
+  ("Share earlier items" is on by default), the consumed challenge is persisted,
+  and then the grants are posted. Access stays locked until the grant verifies
+  against the pinned anchor policy.
+- **Catch-up.** `syncE1WorkspaceAccess` installs roll grants for new epochs and
+  applies policy updates on held epochs, one generation at a time. A server head
+  behind the local head is a security alert.
+- **Rotate and remove.** Removal is the normal membership API, with no forced
+  roll. Manual rotation wraps only to verified holders who are still members.
+  Members this device has not verified are reported, never wrapped.
+- **Recovery.** A passphrase-protected offline backup in the keyring format is
+  restored on a fresh profile, re-bound to the new device, then re-synced. A
+  stored floor above the backup refuses it.
+- **Streams.** No SSE token is minted for an encrypted workspace until server
+  revocation of open streams is qualified. Authorised pulls continue.
+- **Invite token.** The out-of-band carrier is `wm-e1-invite` v1
+  (`docs/contract/e1-invite-token-v1.md`, vector
+  `tests/fixtures/e1-invite-token-v1.json`). It carries the existing IA pins
+  and the HMAC binding secret only; there is no new cryptography.
+- **Capabilities.** The canonical pilot rows and their SDK digest live in
+  `src/e1/pilot-capabilities-v1.json`. Only message, task and document are
+  enabled.
+
+## Typed reads and unqualified families
+
+- **Typed reads.** A read to an encrypted or unknown workspace is sent only
+  when it is typed:
+  - every path segment is a route word the app uses, a typed id, or a slug
+    under a known parent;
+  - every query value is typed per key (counts, ids, npubs, booleans,
+    timestamps, short enum words, server-issued opaque cursors).
+
+  Typed reads skip workspace-state resolution. Anything else is refused before
+  signing unless the workspace is explicitly standard, and server search is
+  always refused.
+- **Exact bodies.** Every signed E1 event in a request (M, I, E, P, IA, RP, G)
+  must be an exact seven-key NIP-01 object. A raw JSON string body must equal
+  the canonical serialization of the validated object, so duplicate keys cannot
+  carry text past validation.
+- **Unqualified families.** Comments, files, audio notes and reactions cannot
+  be authentic in an encrypted workspace. Their mapped rows are hidden
+  (`record_state: 'deleted'`, `e1_state: 'unsupported'`) with text cleared
+  before Dexie. Thread rows stay as structure, and server thread titles are
+  never shown.
+
+## Existing app UI
+
+- Connect > New workspace has an "Encrypted workspace (pilot)" choice
+  (`VITE_E1_PILOT=1` only). It hides the name and description.
+- Members > Encryption shows the custody state and these actions:
+  - check access, lock or unlock, rotate (manage permission), and retry an
+    unconfirmed change;
+  - create an invite link, then confirm pending access with "Share earlier
+    items" on by default;
+  - create or restore a recovery backup.
+- A banner handles invite links (accept, then check access).
+- Reactions, voice notes, comments and composer attachments are disabled in
+  encrypted workspaces. The request gate still refuses every unsupported route.
+- **Locked composer.** The main composer is disabled, with a notice, until this
+  device holds the current key.
+
+### Test hooks (harness contract)
+
+These are stable `data-testid` hooks on the normal UI. They are not an
+alternative UI.
+
+| Area | Hooks |
+|---|---|
+| Create | `connect-create-encrypted` |
+| Invite banner | `e1-join-banner`, `e1-accept-invite`, `e1-check-access` |
+| Encryption card | `e1-access-card[data-workspace-id]`, `e1-status`, `e1-sync`, `e1-unlock`, `e1-lock`, `e1-rotate`, `e1-retry`, `e1-pending-change`, `e1-unsupported` |
+| Invites and pending access | `e1-invite-form`, `e1-invite-npub`, `e1-invite-submit`, `e1-invite-link`, `e1-refresh-pending`, `e1-pending-item[data-recipient-npub]`, `e1-share-history`, `e1-confirm-access` |
+| Recovery | `e1-backup-passphrase`, `e1-backup-text`, `e1-export-backup`, `e1-restore-text`, `e1-restore-backup` |
+| Rows | messages, replies, thread parents, task cards and rows, task detail and the document editor header carry `data-record-id` |
+
+E1 rows also carry:
+
+- `data-e1-state` (`verified`, `locked` or `unverifiable`);
+- `data-author-npub` (the verified latest-revision author only);
+- when known, `data-creator-npub` and `data-creator-verified`. The creator is
+  verified only when the latest revision is the create.
+
+Other hooks:
+
+- `e1-verify-failed`, `e1-stale-instruction` and `e1-ask-again` in message rows;
+- `e1-composer-locked`;
+- `member-remove[data-member-npub]`;
+- `global-search-input` (command palette).
+
+The pilot build sets `VITE_E1_PILOT=1`; any other value hides the pilot UI.
+
+**Login.** Login uses the normal "Browser Extension" option. The trusted
+NIP-07 provider must implement `getPublicKey`, `signEvent`, and
+`nip44.encrypt`/`nip44.decrypt`: grants are NIP-44 wrapped to the account key.
+The page never receives key material.
+
 ## Blocked dependencies
 
 | ID | Owner | Need |
 |---|---|---|
-| D1 | Shared keyring (ENC-02) | The async identity-provider seam (`signE1EventWith`, `E1IdentityProvider`) and the prepare/commit APIs. Genesis, invite, history, rotate and recover stay blocked until it is reviewed and synced. Integration rule: persist the protected prepared candidate (genesis or roll) before the first network POST, and keep it through uncertain receipts and crashes; an export failure must prevent transmission. |
+| D1 | Shared keyring (ENC-02) | Synced at Tower `d9e743f` (SDK `ebf40c2b`, keyring `66d3c798`) and integrated as above. Shared gap: `decryptForWorkspace` does not compare the container's `key_id` with the held key for that epoch. AEAD and the signed M still bind it. |
+| G1 | Backend | Revocation of open SSE streams. Until qualified, encrypted workspaces use pulls only. |
+| G2 | Decision | No new notifications for this milestone: the inviter refreshes pending access and the invitee checks access explicitly. |
+| G3 | Backend | No holder-lineage discovery. A holder sees only grants they issued, so a roll by a holder who did not invite a member skips that member, and the UI reports it. |
+| G4 | Autopilot (2ab) | Bot join: consume `wm-e1-invite` v1 in the owner control plane, sign the RP as the bot, and fetch the bot's own grants (`GET …/grants?role=recipient`) instead of taking an owner-supplied grant event. |
+| G5 | Decision | Multi-gap re-wrap (`issueEpochRollGrant` for a holder several rolls behind) is unsupported in the pilot. Catch-up works only from the roll grants issued at each roll, verified one generation at a time; otherwise the device stays waiting with a clear message. Recovery uses a fresh backup. The P chain is never skipped. |
 | D2 | Backend (ENC-03) | The tested contract (`tower tmp/docs/handoffs/enc03-api-contract.md`) is not yet independently reviewed or committed. It specifies what this client consumes: `workspace_e1_v1` plus `e1`/`encryption` summaries; `body.e1` on the record routes with the `expected_policy_generation` fence; receipts checked before the epoch check; split `e1_receipts`; `POST …/encryption/instructions` (body `{ i_event }`, confirmed against the route); `GET …/encryption/receipts/:operationUuid`; the JSON `body.base64_data` document body read (confirmed live); and storage container guards. API guard defects are being repaired by the backend owner. |
 | D3 | Backend | Notification and activity payloads for E1 rows with zero titles and bodies. |
 | D4 | Backend | M[4] and I[13] must equal hex(`auth.userNpub`), the real identity, not the workspace session key. Needs positive and negative tests. |
@@ -256,5 +385,9 @@ and signer replaced. They cover:
 - M3 deferred instructions, stale state, resend preconditions, and lost-ack
   reconciliation against both server orderings.
 
-Encrypted workflows have not yet run against a real NStack or in a browser.
-That needs D1, D2 and D4.
+Governance tests drive two real device custodies (fake IndexedDB, WebCrypto,
+in-process locks) through create, invite with history, confirm, rotate, remove,
+retry, rollback refusal, tamper and tab races, against an in-memory stand-in for
+the ENC-03 routes. A gate test runs the real governance bodies through the
+request gate. Encrypted workflows have not yet run against a real NStack or in
+a browser. That needs D2, D4 and an independent review.

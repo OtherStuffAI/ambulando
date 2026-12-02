@@ -1960,6 +1960,36 @@ export async function getTowerPgE1Receipt(workspaceId, operationUuid, { baseUrl 
   return json(resp, { requestUrl, method: 'GET', prefix: 'Tower PG API' });
 }
 
+// ENC-03 E1 governance. Bodies carry only signed E1 events and typed CAS
+// counters; the request gate re-validates them before signing.
+async function towerPgE1Governance(workspaceId, suffix, { method = 'GET', body, query = null, baseUrl = _baseUrl, appNpub = FLIGHT_DECK_PG_APP_NPUB } = {}) {
+  const encodedWorkspaceId = encodeURIComponent(String(workspaceId || '').trim());
+  if (!encodedWorkspaceId) throw new Error('Tower PG workspace id is required');
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query || {})) if (value !== undefined && value !== null && value !== '') params.set(key, String(value));
+  const requestPath = `/api/v4/flightdeck-pg/workspaces/${encodedWorkspaceId}/encryption/${suffix}${params.size ? `?${params.toString()}` : ''}`;
+  const requestUrl = resolveTowerPgUrl(requestPath, baseUrl);
+  const resp = await signedTowerPgFetch(requestPath, { method, body, baseUrl, appNpub });
+  return json(resp, { requestUrl, method, prefix: 'Tower PG API' });
+}
+
+export async function createTowerPgEncryptedWorkspace(body, { baseUrl = _baseUrl, appNpub = FLIGHT_DECK_PG_APP_NPUB } = {}) {
+  const requestPath = '/api/v4/flightdeck-pg/workspaces/encrypted';
+  const requestUrl = resolveTowerPgUrl(requestPath, baseUrl);
+  const resp = await signedTowerPgFetch(requestPath, { method: 'POST', body, baseUrl, appNpub, useWorkspaceKey: false });
+  return json(resp, { requestUrl, method: 'POST', prefix: 'Tower PG API' });
+}
+
+export const getTowerPgE1State = (workspaceId, { fromGeneration, ...options } = {}) => towerPgE1Governance(workspaceId, 'state', { ...options, query: { from_generation: fromGeneration } });
+export const submitTowerPgE1Policy = (workspaceId, body, options = {}) => towerPgE1Governance(workspaceId, 'policy', { ...options, method: 'POST', body });
+export const submitTowerPgE1InviteAnchor = (workspaceId, body, options = {}) => towerPgE1Governance(workspaceId, 'invite-anchors', { ...options, method: 'POST', body });
+export const listTowerPgE1InviteAnchors = (workspaceId, options = {}) => towerPgE1Governance(workspaceId, 'invite-anchors', options);
+export const getTowerPgE1InviteAnchor = (workspaceId, anchorEventId, options = {}) => towerPgE1Governance(workspaceId, `invite-anchors/${encodeURIComponent(String(anchorEventId || ''))}`, options);
+export const submitTowerPgE1RecipientProof = (workspaceId, body, options = {}) => towerPgE1Governance(workspaceId, 'recipient-proofs', { ...options, method: 'POST', body });
+export const listTowerPgE1RecipientProofs = (workspaceId, { invitationUuid, ...options } = {}) => towerPgE1Governance(workspaceId, 'recipient-proofs', { ...options, query: { invitation_uuid: invitationUuid } });
+export const submitTowerPgE1Grant = (workspaceId, body, options = {}) => towerPgE1Governance(workspaceId, 'grants', { ...options, method: 'POST', body });
+export const listTowerPgE1Grants = (workspaceId, { role = 'recipient', ...options } = {}) => towerPgE1Governance(workspaceId, 'grants', { ...options, query: { role } });
+
 export async function getTowerPgEditLease(workspaceId, { entityType, entityId, baseUrl = _baseUrl, appNpub = FLIGHT_DECK_PG_APP_NPUB } = {}) {
   const encodedWorkspaceId = encodeURIComponent(String(workspaceId || '').trim());
   if (!encodedWorkspaceId) throw new Error('Tower PG workspace id is required');

@@ -665,6 +665,24 @@ async function withAuthSecret() {
   throw new Error('No Nostr session available for NIP-44 encryption.');
 }
 
+/**
+ * NIP-07-shaped identity for the E1 shared keyring (`E1IdentityProvider`).
+ * Trusted custody code only: it signs and NIP-44 encrypts/decrypts as the
+ * signed-in account and never exposes a secret. The keyring validates every
+ * result against the requested template and pubkey.
+ */
+export async function getE1IdentityProvider() {
+  const auth = await withAuthSecret();
+  const pubkeyHex = String(auth.pubkeyHex || '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(pubkeyHex)) throw new Error('No Nostr identity available for encrypted workspaces.');
+  return Object.freeze({
+    pubkeyHex,
+    signEvent: (template) => signNostrEvent({ ...template }),
+    nip44Encrypt: (peerPubkeyHex, plaintext) => auth.encrypt(peerPubkeyHex, plaintext),
+    nip44Decrypt: (peerPubkeyHex, ciphertext) => auth.decrypt(peerPubkeyHex, ciphertext),
+  });
+}
+
 export async function personalEncryptForNpub(npub, plaintext) {
   const signer = await withAuthSecret();
   return signer.encrypt(decodeNpub(npub), plaintext);

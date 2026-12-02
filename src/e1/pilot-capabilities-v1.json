@@ -1,0 +1,17 @@
+{
+  "contract": "flightdeck-e1-pilot-capabilities",
+  "version": 1,
+  "note": "Canonical local-pilot capability rows (nstack-capabilities v1). Shared with the Autopilot runtime as test data; the digest is computed by the shared SDK computeCapabilitySetDigest. Only qualified families are enabled.",
+  "rows": [
+    ["flightdeck", "audio", "1", "1", "0", "blocked"],
+    ["flightdeck", "comment", "1", "1", "0", "blocked"],
+    ["flightdeck", "document", "1", "1", "16777216", "enabled"],
+    ["flightdeck", "file", "1", "1", "0", "blocked"],
+    ["flightdeck", "message", "1", "1", "262144", "enabled"],
+    ["flightdeck", "reaction", "1", "1", "0", "blocked"],
+    ["flightdeck", "schedule", "1", "1", "0", "blocked"],
+    ["flightdeck", "task", "1", "1", "262144", "enabled"],
+    ["flightdeck", "thread", "1", "1", "0", "blocked"]
+  ],
+  "capability_set_digest": "aebb83eb17cbd53c3ee5382d88c9de301c47cde5eca708d03b1f91e13647f9e3"
+}

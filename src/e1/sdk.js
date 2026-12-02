@@ -10,6 +10,7 @@ export {
   buildWriteManifestJ,
   canonicalizeInstructionRecipients,
   canonicalizeNotifyPubkeys,
+  computeCapabilitySetDigest,
   computeKeyCommitment,
   constantTimeStringEqual,
   decodeBase64Url,
@@ -21,10 +22,18 @@ export {
   headerToJ,
   npubToCanonicalHex,
   parseE1Container,
+  parseEpochManifestEvent,
   parseInstructionEvent,
+  parsePolicyManifestEvent,
+  parseRecipientProofEvent,
   randomUuidV4,
   sha256Hex,
   verifyE1EventEnvelope,
   verifyInstructionEvent,
+  verifyInviteAnchorEvent,
+  verifyKeyGrantOuterEvent,
   verifyWriteManifestEvent,
 } from './vendor/workspace-e1.ts';
+// Shared key custody (ENC-02). Key bytes never leave this class: web code seals,
+// opens and runs governance through its typed methods only.
+export { E1WorkspaceKeyring } from './vendor/workspace-e1-keyring.ts';

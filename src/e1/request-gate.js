@@ -4,9 +4,14 @@ import {
   decodeBase64Url,
   headerToJ,
   parseE1Container,
+  parseEpochManifestEvent,
   parseInstructionEvent,
+  parsePolicyManifestEvent,
+  parseRecipientProofEvent,
   sha256Hex,
   verifyInstructionEvent,
+  verifyInviteAnchorEvent,
+  verifyKeyGrantOuterEvent,
   verifyWriteManifestEvent,
 } from './sdk.js';
 import { E1_WORKSPACE_STATES, resolveWorkspaceE1State, sessionIdentityHex } from './workspace-mode.js';
@@ -47,6 +52,13 @@ function plainObject(value) {
 
 function refusal(detail) {
   return new E1Refusal('plaintext_write_rejected', 'This action would send unencrypted content to an encrypted workspace, so nothing was sent. Your draft has been kept.', { detail });
+}
+
+// Signed E1 events travel as exact NIP-01 objects: these seven keys, nothing else.
+const NIP01_KEYS = 'content,created_at,id,kind,pubkey,sig,tags';
+
+function assertStrictEvent(event, what) {
+  if (!plainObject(event) || Object.keys(event).sort().join(',') !== NIP01_KEYS) throw refusal(`${what} must be an exact signed event object`);
 }
 
 // Typed field schemas. Structural bodies may hold only ids, enums, counters,
@@ -101,6 +113,12 @@ const STRUCTURAL_WORKSPACE_ROUTES = Object.freeze([
     for (const resource of body.resources) VIEWED_RESOURCE(resource);
   }),
   // No clear task state route: NStack blocks it in encrypted workspaces; state rides the E1 PATCH.
+  // Existing membership administration, without free-text profile fields.
+  route('POST', '/members', schemaBody({
+    member_npub: FIELD.npub, kind: FIELD.enumOf(['human', 'agent']), role: FIELD.constant('member'),
+  }, { required: ['member_npub'] })),
+  route('POST', `/members/${SEG}/removal-preview`, schemaBody({}), [FIELD.uuid]),
+  route('POST', `/members/${SEG}/remove`, schemaBody({ confirmation_token: FIELD.uuid, confirm_npub: FIELD.npub }, { required: ['confirmation_token', 'confirm_npub'] }), [FIELD.uuid]),
 ]);
 
 // Non-workspace routes that never carry workspace content.
@@ -192,6 +210,8 @@ function e1RecordRoute(family, operation) {
     assertClearValues(body);
     const extraE1 = Object.keys(body.e1).filter((key) => !['m_event', 'container_b64url', 'storage_object_id', 'i_event'].includes(key));
     if (extraE1.length) throw refusal('Unknown e1 envelope fields');
+    assertStrictEvent(body.e1.m_event, 'Write manifest');
+    if (body.e1.i_event !== undefined) assertStrictEvent(body.e1.i_event, 'Instruction');
     let manifest;
     try {
       manifest = verifyWriteManifestEvent(body.e1.m_event);
@@ -243,6 +263,7 @@ const QUALIFIED_WORKSPACE_ROUTES = Object.freeze([
   // Explicit same-author resend after a terminal instruction_stale (the only standalone I this client sends).
   route('POST', '/encryption/instructions', (body, { workspaceId, identityHex }) => {
     if (!plainObject(body) || Object.keys(body).some((key) => key !== 'i_event')) throw refusal('Instruction resend carries non-allowlisted fields');
+    assertStrictEvent(body.i_event, 'Instruction');
     let instruction;
     try {
       instruction = parseInstructionEvent(body.i_event);
@@ -258,6 +279,149 @@ const QUALIFIED_WORKSPACE_ROUTES = Object.freeze([
     if (!neutralStoragePrepare(body)) throw refusal('Storage prepare must use the neutral encrypted container shape');
   }),
 ]);
+
+// --- Qualified E1 governance routes -------------------------------------------
+// Bodies hold only signed E1 governance events bound to the route workspace and
+// the signed-in issuer, plus typed CAS counters. No free text can ride along.
+
+function governanceBody(body, allowed, required) {
+  if (!plainObject(body)) throw refusal('Governance request body must be a JSON object');
+  for (const key of Object.keys(body)) if (!allowed.includes(key)) throw refusal(`Governance request carries a non-allowlisted field: ${key}`);
+  for (const key of required) if (body[key] === undefined) throw refusal(`Governance field ${key} is required`);
+  for (const key of ['expected_policy_generation', 'expected_membership_revision']) {
+    if (body[key] !== undefined && !FIELD.count(body[key])) throw refusal(`${key} must be a typed counter`);
+  }
+}
+
+function parsed(parse, event, what) {
+  assertStrictEvent(event, what);
+  try {
+    return parse(event);
+  } catch {
+    throw refusal(`${what} does not verify`);
+  }
+}
+
+function checkPolicyAndEpoch(body, { workspaceId, identityHex }) {
+  const policy = parsed(parsePolicyManifestEvent, body.policy_event, 'Policy event');
+  if (policy.workspace_uuid !== workspaceId || policy.issuer_pubkey !== identityHex || body.policy_event.pubkey !== identityHex) {
+    throw refusal('Policy event is not bound to this workspace and account');
+  }
+  if (body.epoch_event !== undefined) {
+    const epoch = parsed(parseEpochManifestEvent, body.epoch_event, 'Epoch event');
+    if (epoch.workspace_uuid !== workspaceId || body.epoch_event.id !== policy.epoch_manifest_digest || body.epoch_event.pubkey !== identityHex) {
+      throw refusal('Epoch event is not bound to this policy');
+    }
+  }
+  return policy;
+}
+
+const GOVERNANCE_WORKSPACE_ROUTES = Object.freeze([
+  route('POST', '/encryption/policy', (body, context) => {
+    governanceBody(body, ['expected_policy_generation', 'expected_membership_revision', 'policy_event', 'epoch_event'], ['expected_policy_generation', 'policy_event']);
+    checkPolicyAndEpoch(body, context);
+  }),
+  route('POST', '/encryption/invite-anchors', (body, { workspaceId, identityHex }) => {
+    governanceBody(body, ['anchor_event'], ['anchor_event']);
+    const anchor = parsed(verifyInviteAnchorEvent, body.anchor_event, 'Invite anchor');
+    if (anchor.workspace_uuid !== workspaceId || anchor.inviter_pubkey !== identityHex) throw refusal('Invite anchor is not bound to this workspace and account');
+  }),
+  route('POST', '/encryption/recipient-proofs', (body, { workspaceId, identityHex }) => {
+    governanceBody(body, ['proof_event'], ['proof_event']);
+    const proof = parsed(parseRecipientProofEvent, body.proof_event, 'Recipient proof');
+    if (proof.workspace_uuid !== workspaceId || proof.recipient_pubkey !== identityHex) throw refusal('Recipient proof is not bound to this workspace and account');
+  }),
+  route('POST', '/encryption/grants', (body, { workspaceId, identityHex }) => {
+    governanceBody(body, ['expected_membership_revision', 'expected_policy_generation', 'grant_event'], ['expected_membership_revision', 'grant_event']);
+    const grant = parsed(verifyKeyGrantOuterEvent, body.grant_event, 'Key grant');
+    if (grant.workspace_uuid !== workspaceId || grant.issuer_pubkey !== identityHex) throw refusal('Key grant is not bound to this workspace and account');
+  }),
+]);
+
+// Greenfield encrypted genesis (no workspace exists yet). Names must be neutral
+// structural labels (ENC-03 §2); descriptions and service/app npubs are never sent.
+const ENCRYPTED_GENESIS_PATH = '/api/v4/flightdeck-pg/workspaces/encrypted';
+const NEUTRAL_WORKSPACE_NAME = /^(Workspace|Encrypted Workspace)( ([1-9][0-9]{0,3}))?$|^ws-[a-z0-9]{4,36}$/;
+const NEUTRAL_SCOPE_NAME = /^Scope [1-9][0-9]{0,3}$|^(Workspace|General)$|^scope-[a-z0-9]{4,36}$/;
+const NEUTRAL_CHANNEL_NAME = /^general$|^Channel [1-9][0-9]{0,3}$|^(channel|dm)-[a-z0-9]{4,36}$/;
+
+function checkEncryptedGenesis(body, identityHex) {
+  governanceBody(body, ['workspace_id', 'name', 'description', 'initial_scope_name', 'initial_channel_name', 'epoch_event', 'policy_event'],
+    ['workspace_id', 'name', 'epoch_event', 'policy_event']);
+  if (!FIELD.uuid(body.workspace_id)) throw refusal('Encrypted workspace id must be a UUID');
+  if (typeof body.name !== 'string' || !NEUTRAL_WORKSPACE_NAME.test(body.name)) throw refusal('Encrypted workspace names must be neutral labels');
+  if (body.description !== undefined && body.description !== null) throw refusal('Encrypted workspaces have no description');
+  if (body.initial_scope_name !== undefined && (typeof body.initial_scope_name !== 'string' || !NEUTRAL_SCOPE_NAME.test(body.initial_scope_name))) {
+    throw refusal('Encrypted scope names must be neutral labels');
+  }
+  if (body.initial_channel_name !== undefined && (typeof body.initial_channel_name !== 'string' || !NEUTRAL_CHANNEL_NAME.test(body.initial_channel_name))) {
+    throw refusal('Encrypted channel names must be neutral labels');
+  }
+  const policy = checkPolicyAndEpoch(body, { workspaceId: body.workspace_id, identityHex });
+  if (policy.generation !== '1' || !String(policy.mode).startsWith('encrypted')) throw refusal('Genesis must be an encrypted generation-1 policy');
+}
+
+// --- Typed reads ---------------------------------------------------------------
+// Reads that could carry caller text in a path segment or query value are only
+// sent to an explicitly standard workspace. A typed read has path segments that
+// are route words used by the app's Tower routes, typed ids, or short slugs under
+// known parents, and query values typed per key (server-issued opaque cursors are
+// echoes, never user text). Typed reads skip state resolution entirely.
+
+const ROUTE_WORDS = new Set(`api v4 v5 flightdeck-pg workspaces workspace encrypted encryption state policy grants invite-anchors
+recipient-proofs revisions receipts instructions service descriptor me members access removal-preview remove agent-manager
+profile scopes channels messages threads branches tasks docs body versions recoveries comments files file-folders
+audio-notes attachments blossom object groups child-groups record-sync clients pages large-records chunks adoption context
+repair events stream resource-view-states edit-leases mark-viewed reactions notifications preferences settings
+subscriptions pins pin-order thread-pins scope-order autopilot-agents autopilot-connections agent-activities
+agent-session-health response-activities message-activity invocations approvals personal-wapps apps napplets bundle
+canvases org-data daily-notes daily-scope agent-access drive shares storage download-url content user workspace-keys
+workspace-key-mappings keys records summary history schemas wapps workrooms workspace-agents workspace-report
+participants relationships links components general`.split(/\s+/).filter(Boolean));
+const SLUG_PARENTS = new Set(['preferences', 'pins', 'org-data', 'notifications', 'resource-view-states', 'record-sync', 'napplets', 'state', 'schemas']);
+const SLUG = /^[a-z][a-z0-9_.-]{0,63}$/;
+const DIGITS = (value) => /^\d{1,19}$/.test(value);
+const OPAQUE = (value) => /^[A-Za-z0-9._~:+/=-]{1,4096}$/.test(value);
+const WORD = (value) => /^[a-z][a-z0-9_.:-]{0,63}$/.test(value);
+const BOOLISH = (value) => ['true', 'false', '1', '0'].includes(value);
+const TIMESTAMP = (value) => /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})?)?$/.test(value);
+const ID = (value) => FIELD.uuid(value) || FIELD.hex64(value);
+const QUERY_VALUE = Object.freeze({
+  limit: DIGITS, offset: DIGITS, history_limit: DIGITS, top_n: DIGITS, protocol_version: DIGITS, before_sequence: DIGITS,
+  after_sequence: DIGITS, row_version: DIGITS, from_generation: DIGITS,
+  cursor: OPAQUE, after_commentary_cursor: OPAQUE, last_event_id: OPAQUE, token: OPAQUE,
+  channel_id: ID, scope_id: ID, thread_id: ID, target_id: ID, entity_id: ID, invocation_id: ID, activity_id: ID, session_id: ID,
+  client_id: ID, origin_storage_object_id: ID, origin_message_id: ID, owner_actor_id: ID, invitation_uuid: ID,
+  revision_write_uuid: ID, version_id: ID, record_family_hash: FIELD.hex64,
+  app_npub: FIELD.npub, viewer_npub: FIELD.npub, owner_npub: FIELD.npub, ws_key_npub: FIELD.npub, workspace_user_key_npub: FIELD.npub,
+  recipient_npub: FIELD.npub, created_by_npub: FIELD.npub, member_npub: FIELD.npub, npub: FIELD.npub, workspace_owner_npub: FIELD.npub,
+  include_archived: BOOLISH, archived: BOOLISH, include_cleared: BOOLISH, latest: BOOLISH, large_records: BOOLISH,
+  effective_transcript: BOOLISH, storage: BOOLISH,
+  updated_since: TIMESTAMP, since: TIMESTAMP, note_date: TIMESTAMP,
+  target_type: WORD, resource_type: WORD, entity_type: WORD, family: WORD, status: WORD, state: WORD, role: WORD, range: WORD,
+  action: WORD, extension: WORD,
+});
+
+function typedSegment(segment, previous) {
+  return ROUTE_WORDS.has(segment) || ID(segment) || FIELD.npub(segment) || DIGITS(segment) || (SLUG_PARENTS.has(previous) && SLUG.test(segment));
+}
+
+/** True when a read carries only route words, typed ids and typed query values. */
+export function isTypedE1Read(url) {
+  let segments;
+  try {
+    segments = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
+  } catch {
+    return false;
+  }
+  for (let index = 0; index < segments.length; index += 1) {
+    if (!typedSegment(segments[index], segments[index - 1])) return false;
+  }
+  for (const [key, value] of url.searchParams) {
+    if (!QUERY_VALUE[key]?.(value)) return false;
+  }
+  return true;
+}
 
 // Legacy storage routes (no workspace in the path) used for upload fallback and completion.
 const LEGACY_STORAGE_OBJECT = /^\/api\/v4\/storage\/([^/]+)(\/complete)?$/;
@@ -309,6 +473,14 @@ async function normalizedBody(body) {
   return { json: body, bytes: null };
 }
 
+// A raw JSON string must be exactly the canonical serialization of what was
+// validated, so duplicate keys or other parser-divergent text cannot ride along.
+function assertCanonicalJsonText(body, json) {
+  if (typeof body === 'string' && json !== undefined && JSON.stringify(json) !== body) {
+    throw refusal('Request text is not the canonical form of the validated body');
+  }
+}
+
 function matchRoute(routes, method, path) {
   for (const entry of routes) {
     if (entry.method !== method) continue;
@@ -347,6 +519,16 @@ export async function assertE1RequestAllowed({ url: input, method = 'GET', body,
   if (!url) throw refusal('Unparseable request URL');
   const verb = String(method || 'GET').toUpperCase();
   const path = url.pathname;
+  if (path === ENCRYPTED_GENESIS_PATH) {
+    if (verb !== 'POST') throw unsupportedCapability('This action');
+    const { json, bytes } = await normalizedBody(body);
+    if (bytes) throw refusal('Genesis request body must be a JSON object');
+    assertCanonicalJsonText(body, json);
+    const identityHex = sessionIdentityHex(sessionNpub || config?.activeContext?.()?.sessionNpub || '');
+    if (!identityHex) throw refusal('Sign in to create an encrypted workspace');
+    checkEncryptedGenesis(json, identityHex);
+    return;
+  }
   const pg = PG_WORKSPACE_PATH.exec(path);
   let context;
   if (pg) {
@@ -359,12 +541,15 @@ export async function assertE1RequestAllowed({ url: input, method = 'GET', body,
   }
   const isRead = READ_METHODS.has(verb);
   const isSearch = /(^|\/)search(\/|$)/.test(path);
-  if (isRead && !isSearch) return;
+  // Typed reads are safe in every state and never resolve workspace state (hot sync path).
+  if (isRead && !isSearch && isTypedE1Read(url)) return;
   const resolved = await resolveWorkspaceE1State(context);
   if (resolved.state === E1_WORKSPACE_STATES.STANDARD) return;
-  if (isRead) throw unsupportedCapability('Server search');
+  if (isRead && isSearch) throw unsupportedCapability('Server search');
+  if (isRead) throw refusal('Read requests to encrypted workspaces may only carry typed ids and route words');
 
   const { json, bytes } = await normalizedBody(body);
+  assertCanonicalJsonText(body, json);
   const rest = pg ? (pg[2] || '/') : path;
   const structural = matchRoute(pg ? STRUCTURAL_WORKSPACE_ROUTES : STRUCTURAL_GLOBAL_ROUTES, verb, rest);
   if (structural) {
@@ -377,7 +562,7 @@ export async function assertE1RequestAllowed({ url: input, method = 'GET', body,
 
   const identityHex = sessionIdentityHex(context.sessionNpub);
   if (pg) {
-    const qualified = matchRoute(QUALIFIED_WORKSPACE_ROUTES, verb, rest);
+    const qualified = matchRoute(QUALIFIED_WORKSPACE_ROUTES, verb, rest) || matchRoute(GOVERNANCE_WORKSPACE_ROUTES, verb, rest);
     if (!qualified) throw unsupportedCapability('This action');
     await qualified.entry.check(json, { workspaceId: context.workspaceId, params: qualified.params, identityHex });
     return;

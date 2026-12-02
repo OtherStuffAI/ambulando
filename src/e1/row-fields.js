@@ -99,3 +99,28 @@ export function markE1Row(kind, row, raw) {
     e1_revision: null,
   };
 }
+
+// Families the pilot does not encrypt (comments, files, audio notes, reactions)
+// cannot be authentic content in an encrypted workspace: NStack refuses those
+// writes there. A row of such a family is hidden and its text cleared before
+// Dexie. Thread rows stay as structure only (their titles are not trusted).
+const UNQUALIFIED_TEXT_FIELDS = ['body', 'title', 'content', 'description', 'summary', 'transcript', 'emoji', 'emoji_shortcode', 'display_name'];
+
+export function hideUnqualifiedE1Row(kind, row) {
+  if (!row || !isE1WorkspaceExpectedSync(row.pg_workspace_id)) return row;
+  if (kind === 'thread') {
+    return { ...row, title: 'Thread', body: 'Thread', pg_metadata: {}, pg_thread_has_explicit_title: false, e1_unqualified: true };
+  }
+  const cleared = Object.fromEntries(UNQUALIFIED_TEXT_FIELDS.filter((key) => key in row).map((key) => [key, '']));
+  return {
+    ...row,
+    ...cleared,
+    ...('pg_metadata' in row ? { pg_metadata: {} } : {}),
+    ...('metadata' in row ? { metadata: {} } : {}),
+    ...('attachments' in row ? { attachments: [] } : {}),
+    ...('storage_object_id' in row ? { storage_object_id: null } : {}),
+    record_state: 'deleted',
+    e1_state: E1_ROW_STATES.UNSUPPORTED,
+    e1_unqualified: true,
+  };
+}

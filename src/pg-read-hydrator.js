@@ -1,5 +1,5 @@
 import { decodeDocumentContent } from './docs/stored-content.js';
-import { markE1Row } from './e1/row-fields.js';
+import { hideUnqualifiedE1Row, markE1Row } from './e1/row-fields.js';
 import { primeE1ExpectationsForStore } from './e1/workspace-mode.js';
 import { createDiagnosticOperation, finishDiagnosticOperation, emitDiagnostic } from './diagnostics-events.js';
 import { resolveTowerPgWorkspaceContext } from './pg-workspace-context.js';
@@ -572,7 +572,7 @@ export function mapPgThreadToLocal(thread, {
   const recordId = trimText(thread?.id || thread?.record_id);
   const updatedAt = isoTimestamp(thread?.updated_at || thread?.created_at);
   const title = trimText(thread?.title);
-  return {
+  return hideUnqualifiedE1Row('thread', {
     record_id: recordId,
     owner_npub: trimText(workspaceOwnerNpub),
     channel_id: trimText(thread?.channel_id),
@@ -600,7 +600,7 @@ export function mapPgThreadToLocal(thread, {
     pg_thread_has_explicit_title: Boolean(title),
     activity_version: activityVersion(thread?.activity_version),
     pg_archived_at: trimText(thread?.archived_at) || null,
-  };
+  });
 }
 
 export function mapPgMessageToLocal(message, {
@@ -772,7 +772,7 @@ export function mapPgTaskCommentToLocal(comment, {
   const metadata = comment?.metadata && typeof comment.metadata === 'object' && !Array.isArray(comment.metadata)
     ? comment.metadata
     : {};
-  return {
+  return hideUnqualifiedE1Row('comment', {
     record_id: trimText(comment?.id || comment?.record_id),
     owner_npub: trimText(workspaceOwnerNpub),
     target_record_id: trimText(comment?.task_id || comment?.target_record_id),
@@ -801,7 +801,7 @@ export function mapPgTaskCommentToLocal(comment, {
       || trimText(actorNpubByActorId.get(trimText(comment?.updated_by_actor_id))),
     pg_client_record_id: trimText(metadata.client_record_id),
     pg_metadata: metadata,
-  };
+  });
 }
 
 export function mapPgDocCommentToLocal(comment, {
@@ -820,7 +820,7 @@ export function mapPgDocCommentToLocal(comment, {
   const anchorEndLine = Number(metadata.anchor_end_line_number);
   const anchorStartOffset = Number(metadata.anchor_start_offset);
   const anchorEndOffset = Number(metadata.anchor_end_offset);
-  return {
+  return hideUnqualifiedE1Row('comment', {
     record_id: trimText(comment?.id || comment?.record_id),
     owner_npub: trimText(workspaceOwnerNpub),
     target_record_id: trimText(comment?.doc_id || comment?.target_record_id),
@@ -851,7 +851,7 @@ export function mapPgDocCommentToLocal(comment, {
     pg_updated_by_actor_id: trimText(comment?.updated_by_actor_id),
     pg_client_record_id: trimText(metadata.client_record_id),
     pg_metadata: metadata,
-  };
+  });
 }
 
 export function mapPgDocToLocal(doc, { workspaceOwnerNpub } = {}) {
@@ -1023,7 +1023,7 @@ export function mapPgFileToLocalDocument(file, { workspaceOwnerNpub } = {}) {
   const storageObject = file?.object?.storage_object && typeof file.object.storage_object === 'object'
     ? file.object.storage_object
     : {};
-  return {
+  return hideUnqualifiedE1Row('file', {
     record_id: trimText(file?.id || file?.record_id),
     owner_npub: trimText(workspaceOwnerNpub),
     title: displayName,
@@ -1070,7 +1070,7 @@ export function mapPgFileToLocalDocument(file, { workspaceOwnerNpub } = {}) {
     pg_object_route: trimText(file?.object?.route),
     pg_created_by_actor_id: trimText(file?.created_by_actor_id),
     pg_updated_by_actor_id: trimText(file?.updated_by_actor_id),
-  };
+  });
 }
 
 export function mapPgFileFolderToLocal(folder) {
@@ -1109,7 +1109,7 @@ export function mapPgAudioNoteToLocal(audioNote, {
 } = {}) {
   const updatedAt = isoTimestamp(audioNote?.updated_at || audioNote?.created_at);
   const targetType = trimText(audioNote?.target_type);
-  return {
+  return hideUnqualifiedE1Row('audio', {
     record_id: trimText(audioNote?.id || audioNote?.record_id),
     owner_npub: trimText(workspaceOwnerNpub),
     target_record_id: trimText(audioNote?.target_id) || null,
@@ -1141,7 +1141,7 @@ export function mapPgAudioNoteToLocal(audioNote, {
     pg_media_route: trimText(audioNote?.media?.route),
     pg_created_by_actor_id: trimText(audioNote?.created_by_actor_id),
     pg_updated_by_actor_id: trimText(audioNote?.updated_by_actor_id),
-  };
+  });
 }
 
 export function mapPgDailyNoteToLocal(note, { workspaceOwnerNpub } = {}) {
@@ -1281,7 +1281,7 @@ export function mapPgReactionToLocal(reaction, {
 } = {}) {
   const now = new Date().toISOString();
   const resolvedTargetType = trimText(targetType || reaction?.target_type);
-  return {
+  return hideUnqualifiedE1Row('reaction', {
     record_id: trimText(reaction?.id || reaction?.record_id),
     owner_npub: trimText(workspaceOwnerNpub),
     target_record_id: trimText(targetId || reaction?.target_id),
@@ -1299,7 +1299,7 @@ export function mapPgReactionToLocal(reaction, {
     pg_workspace_id: trimText(reaction?.workspace_id),
     pg_channel_id: trimText(reaction?.channel_id),
     pg_thread_id: trimText(reaction?.thread_id) || null,
-  };
+  });
 }
 
 function objectOrEmpty(value) {

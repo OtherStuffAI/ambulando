@@ -317,6 +317,21 @@
   </div>
   <section class="canvas-chat-embed-status" x-data x-show="$store.chat.canvasChatEmbedded &amp;&amp; (!$store.chat.canvasChatEmbedReady || $store.chat.canvasChatEmbedError)" x-cloak role="status"><p x-text="$store.chat.canvasChatEmbedError || ($store.chat.canvasTaskEmbedded ? 'Opening task…' : 'Opening conversation…')"></p><button type="button" x-show="$store.chat.canvasChatEmbedError" @click="$store.chat.canvasChatEmbedReady = false; $store.chat.initCanvasChatApp()">Retry</button></section>
   <main class="app-shell" x-sol-viewport>
+    <section class="e1-join-banner" x-data x-effect="$store.chat.e1PilotEnabled && $store.chat.currentWorkspace?.workspaceId !== undefined && $store.chat.refreshE1WorkspaceStatus()" x-show="$store.chat.e1PilotEnabled && ($store.chat.e1JoinToken || $store.chat.e1JoinState === 'invalid')" x-cloak role="region" aria-label="Encrypted workspace invite" data-testid="e1-join-banner">
+      <p x-show="$store.chat.e1JoinState === 'invalid'">This encrypted workspace invite link is not valid. Ask for a new one.</p>
+      <template x-if="$store.chat.e1JoinToken">
+        <div class="e1-join-body">
+          <p x-show="$store.chat.e1JoinState === 'ready'">You have been invited to an encrypted workspace. Sign in with the invited account, then accept. Nothing in it can be read until the person who invited you confirms you.</p>
+          <p x-show="$store.chat.e1JoinState === 'waiting_for_access'">Waiting for the person who invited you to confirm. This workspace stays locked on this device until then.</p>
+          <p class="access-alert access-alert-error" role="alert" x-show="$store.chat.e1PanelError" x-text="$store.chat.e1PanelError"></p>
+          <div class="access-inline-row">
+            <button type="button" class="btn-primary btn-compact" x-show="$store.chat.e1JoinState === 'ready'" :disabled="$store.chat.e1PanelBusy || !$store.chat.session?.npub" @click="$store.chat.acceptE1InviteFromLink()" data-testid="e1-accept-invite">Accept invite</button>
+            <button type="button" class="btn-secondary btn-compact" x-show="$store.chat.e1JoinState === 'waiting_for_access'" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.syncE1Access()" data-testid="e1-check-access">Check access</button>
+            <button type="button" class="btn-secondary btn-compact" @click="$store.chat.e1JoinToken = null; $store.chat.e1JoinState = ''">Dismiss</button>
+          </div>
+        </div>
+      </template>
+    </section>
     <template x-if="$store.chat.identityCard.open && $store.chat.identityCardProfile">
       <div
         class="identity-card-popover"
@@ -1028,7 +1043,14 @@
                     x-show="$store.chat.connectWorkspaceRequestDiagnostics && !$store.chat.connectWorkspacesBusy"
                     x-text="$store.chat.connectWorkspaceRequestSummary()"
                   ></p>
-                  <div class="connect-create-fields connect-v8-create-fields" :class="{ 'connect-hosted-fields': $store.chat.connectHostedConfig }">
+                  <label class="connect-e1-choice" x-show="$store.chat.e1PilotEnabled && !$store.chat.connectHostedConfig" x-cloak data-testid="connect-create-encrypted">
+                    <input type="checkbox" x-model="$store.chat.connectCreateEncrypted" :disabled="$store.chat.connectCreatingWorkspace" />
+                    <span>Create as an encrypted workspace (pilot)</span>
+                  </label>
+                  <p class="connect-e1-help" x-show="$store.chat.e1PilotEnabled && !$store.chat.connectHostedConfig && $store.chat.connectCreateEncrypted" x-cloak>
+                    Messages, tasks and documents are encrypted on your devices. This pilot uses a neutral workspace name. Comments, files, voice notes and schedules are not available yet. Existing workspaces cannot be converted.
+                  </p>
+                  <div class="connect-create-fields connect-v8-create-fields" x-show="!($store.chat.e1PilotEnabled && $store.chat.connectCreateEncrypted && !$store.chat.connectHostedConfig)" :class="{ 'connect-hosted-fields': $store.chat.connectHostedConfig }">
                     <label><span>New workspace name</span><input type="text" x-model="$store.chat.connectNewWorkspaceName" placeholder="My workspace" maxlength="80" autocomplete="off" /></label>
                     <label x-show="!$store.chat.connectHostedConfig"><span>Description</span><input type="text" x-model="$store.chat.connectNewWorkspaceDescription" placeholder="Optional" /></label>
                   </div>
@@ -1224,6 +1246,7 @@
         <div class="command-palette-search">
           <input
             type="search"
+            data-testid="global-search-input"
             data-command-palette-input
             data-sol-initial-focus
             x-model="$store.chat.commandPaletteQuery"
@@ -3451,7 +3474,8 @@
                   >
                     <template x-for="task in col.tasks" :key="task.record_id">
                       <div
-                        class="kanban-card"
+                        x-bind="$store.chat.e1RowAttrs(task)"
+                          class="kanban-card"
                         :class="{ 'summary-card': col.state === 'summary', 'kanban-card-selected': $store.chat.isTaskSelected(task.record_id), 'task-unread': $store.chat.isTaskUnread(task.record_id) }"
                         :draggable="col.state !== 'summary'"
                         @dragstart="col.state !== 'summary' && $store.chat.handleTaskDragStart($event, task.record_id)"
@@ -3546,6 +3570,7 @@
                     <template x-for="task in group.tasks" :key="task.record_id">
                       <div>
                         <div
+                          x-bind="$store.chat.e1RowAttrs(task)"
                           class="task-list-row"
                           :class="{ 'task-list-row-parent': group.state === 'summary', 'task-unread': $store.chat.isTaskUnread(task.record_id) }"
                           @click="$store.chat.handleTaskCardClick(task.record_id)"
@@ -3603,7 +3628,7 @@
 
           <!-- Task detail panel -->
           <template x-if="$store.chat.showTaskDetail && $store.chat.editingTask">
-            <div class="task-detail-panel">
+            <div class="task-detail-panel" x-bind="$store.chat.e1RowAttrs($store.chat.editingTask)">
                 <div class="internal-reference-feedback" x-show="$store.chat.internalLinkOpening || $store.chat.internalLinkOpenError" x-cloak>
                   <p role="status" x-show="$store.chat.internalLinkOpening">Opening linked record…</p>
                   <p class="error-text" role="alert" x-show="$store.chat.internalLinkOpenError" x-text="$store.chat.internalLinkOpenError"></p>
@@ -4136,10 +4161,10 @@
                     ></div>
                     <p id="task-comment-markdown-help" class="task-comment-markdown-help">Markdown supported: headings, lists, links, and ``` fenced code boxes. Shift+Enter adds a line.</p>
                     <div class="task-comment-actions">
-                      <button type="button" class="audio-trigger-btn" @click="$store.chat.openAudioRecorder('task-comment')" title="Record voice note">
+                      <button type="button" class="audio-trigger-btn" :disabled="$store.chat.e1WorkspaceEncrypted" @click="$store.chat.openAudioRecorder('task-comment')" title="Record voice note">
                         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path><path d="M19 10v2a7 7 0 0 1-14 0v-2"></path><line x1="12" y1="19" x2="12" y2="23"></line><line x1="8" y1="23" x2="16" y2="23"></line></svg>
                       </button>
-                      <button type="button" @click="if ($store.chat.editingTask?.record_id) $store.chat.addTaskComment($store.chat.editingTask?.record_id)" :disabled="!$store.chat.editingTask?.record_id || ((!$store.chat.newTaskCommentBody.trim() && $store.chat.taskCommentAudioDrafts.length === 0) || $store.chat.containsInlineImageUploadToken($store.chat.newTaskCommentBody))">Post</button>
+                      <button type="button" @click="if ($store.chat.editingTask?.record_id) $store.chat.addTaskComment($store.chat.editingTask?.record_id)" :disabled="$store.chat.e1WorkspaceEncrypted || !$store.chat.editingTask?.record_id || ((!$store.chat.newTaskCommentBody.trim() && $store.chat.taskCommentAudioDrafts.length === 0) || $store.chat.containsInlineImageUploadToken($store.chat.newTaskCommentBody))">Post</button>
                     </div>
                   </div>
                   <div class="audio-draft-list" x-show="$store.chat.taskCommentAudioDrafts.length > 0">
@@ -4211,7 +4236,7 @@
                           </template>
                           <button type="button" class="reaction-quick-btn" title="React with thumbs up" @click="$store.chat.toggleReaction(comment.record_id, $store.chat.reactionTargetFamilyHash('comment'), 'thumbs_up')" x-text="$store.chat.reactionLabel('thumbs_up')"></button>
                           <div class="reaction-picker-wrap" @click.outside="$store.chat.closeReactionPicker()">
-                            <button type="button" class="reaction-add-btn" title="Add reaction" @click="$store.chat.toggleReactionPicker($store.chat.reactionTargetFamilyHash('comment'), comment.record_id)">+</button>
+                            <button type="button" class="reaction-add-btn" :disabled="$store.chat.e1WorkspaceEncrypted" title="Add reaction" @click="$store.chat.toggleReactionPicker($store.chat.reactionTargetFamilyHash('comment'), comment.record_id)">+</button>
                             <div class="reaction-picker" x-show="$store.chat.isReactionPickerOpen($store.chat.reactionTargetFamilyHash('comment'), comment.record_id)" x-cloak>
                               <template x-for="option in $store.chat.reactionEmojiOptions" :key="option.emoji">
                                 <button type="button" @click="$store.chat.toggleReaction(comment.record_id, $store.chat.reactionTargetFamilyHash('comment'), option.emoji)" :title="option.shortcode" x-text="option.label"></button>
@@ -4480,7 +4505,7 @@
                 </div>
 
                 <template x-for="(msg, index) in $store.chat.visibleMainFeedMessages" :key="msg.record_id">
-                  <article class="chat-post channel-thread-card" :class="{ 'chat-post-focused': $store.chat.isFocusedMessage(msg.record_id), 'chat-post-unread': $store.chat.isMessageUnread(msg), 'chat-post-thread-unread': $store.chat.isRootThreadUnread(msg) }" :data-message-id="msg.record_id" tabindex="0" role="link" :aria-label="`Open ${$store.chat.getThreadCardTitle(msg)} conversation`" @keydown.enter.prevent="$store.chat.openThread(msg.record_id)" @keydown.space.prevent="$store.chat.openThread(msg.record_id)">
+                  <article class="chat-post channel-thread-card" x-bind="$store.chat.e1RowAttrs(msg)" :class="{ 'chat-post-focused': $store.chat.isFocusedMessage(msg.record_id), 'chat-post-unread': $store.chat.isMessageUnread(msg), 'chat-post-thread-unread': $store.chat.isRootThreadUnread(msg) }" :data-message-id="msg.record_id" tabindex="0" role="link" :aria-label="`Open ${$store.chat.getThreadCardTitle(msg)} conversation`" @keydown.enter.prevent="$store.chat.openThread(msg.record_id)" @keydown.space.prevent="$store.chat.openThread(msg.record_id)">
                     <div class="chat-msg-actions-menu" @keydown.enter.stop @keydown.space.stop @keydown.escape.stop.prevent="$store.chat.closeMessageActionsMenu(); $el.querySelector('.chat-msg-actions-toggle').focus()" @click.outside="$store.chat.isMessageActionsMenuOpen(msg.record_id) && $store.chat.closeMessageActionsMenu()">
                       <button type="button" class="chat-msg-actions-toggle" title="Message actions" aria-label="Message actions" :aria-expanded="$store.chat.isMessageActionsMenuOpen(msg.record_id).toString()" @click.stop="$store.chat.toggleMessageActionsMenu(msg.record_id)">
                         <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
@@ -4560,7 +4585,7 @@
                         </div>
                       </template>
                       <div class="chat-post-markdown" x-show="!$store.chat.isWorkroomAnnouncement(msg) && !$store.chat.isHangCallInvitation(msg)" x-stable-html="$store.chat.renderMarkdown(msg.body)"></div>
-                      <div class="chat-e1-instruction-notice" x-show="msg?.e1_instruction?.state === 'stale'" x-cloak role="status"><span>The agent was not asked: the request expired before it was delivered.</span> <button type="button" x-show="$store.chat.canResendE1Instruction(msg)" @click.stop.prevent="$store.chat.resendE1Instruction(msg.record_id)">Ask again</button></div>
+                      <span class="sr-only" data-testid="e1-verify-failed" x-show="msg?.e1_state === 'verify_failed'" x-cloak>Hidden: could not be verified</span><div class="chat-e1-instruction-notice" data-testid="e1-stale-instruction" x-show="msg?.e1_instruction?.state === 'stale'" x-cloak role="status"><span>The agent was not asked: the request expired before it was delivered.</span> <button type="button" x-show="$store.chat.canResendE1Instruction(msg)" data-testid="e1-ask-again" @click.stop.prevent="$store.chat.resendE1Instruction(msg.record_id)">Ask again</button></div>
 
                       <div class="chat-file-attachment-list" x-show="$store.chat.standaloneChatFileAttachments(msg).length > 0">
                         <template x-for="attachment in $store.chat.standaloneChatFileAttachments(msg)" :key="attachment.storage_object_id">
@@ -4613,7 +4638,7 @@
                       </template>
                       <button type="button" class="reaction-quick-btn" title="React with thumbs up" @click="$store.chat.toggleReaction(msg.record_id, $store.chat.reactionTargetFamilyHash('chat_message'), 'thumbs_up')" x-text="$store.chat.reactionLabel('thumbs_up')"></button>
                       <div class="reaction-picker-wrap" @click.outside="$store.chat.closeReactionPicker()">
-                        <button type="button" class="reaction-add-btn" title="Add reaction" @click="$store.chat.toggleReactionPicker($store.chat.reactionTargetFamilyHash('chat_message'), msg.record_id)">+</button>
+                        <button type="button" class="reaction-add-btn" :disabled="$store.chat.e1WorkspaceEncrypted" title="Add reaction" @click="$store.chat.toggleReactionPicker($store.chat.reactionTargetFamilyHash('chat_message'), msg.record_id)">+</button>
                         <div class="reaction-picker" x-show="$store.chat.isReactionPickerOpen($store.chat.reactionTargetFamilyHash('chat_message'), msg.record_id)" x-cloak>
                           <template x-for="option in $store.chat.reactionEmojiOptions" :key="option.emoji">
                             <button type="button" @click="$store.chat.toggleReaction(msg.record_id, $store.chat.reactionTargetFamilyHash('chat_message'), option.emoji)" :title="option.shortcode" x-text="option.label"></button>
@@ -4763,7 +4788,7 @@
                   @click="$store.chat.showMoreThreadMessages()"
                 >Load all messages in thread</button>
                 <template x-if="$store.chat.getThreadParentMessage() && $store.chat.getThreadParentMessage().pg_record_type !== 'thread'">
-                  <div class="thread-message" :class="{ 'thread-message-focused': $store.chat.isFocusedMessage($store.chat.getThreadParentMessage()?.record_id) }" :data-thread-message-id="$store.chat.getThreadParentMessage()?.record_id || ''">
+                  <div class="thread-message" x-bind="$store.chat.e1RowAttrs($store.chat.getThreadParentMessage())" :class="{ 'thread-message-focused': $store.chat.isFocusedMessage($store.chat.getThreadParentMessage()?.record_id) }" :data-thread-message-id="$store.chat.getThreadParentMessage()?.record_id || ''">
                     <span
                       class="thread-status-dot"
                       :class="$store.chat.getThreadParentMessage()?.sync_status === 'synced' ? 'thread-status-dot-synced' : $store.chat.getThreadParentMessage()?.sync_status === 'failed' ? 'thread-status-dot-failed' : 'thread-status-dot-pending'"
@@ -4820,7 +4845,7 @@
                           </div>
                         </template>
                         <div class="chat-post-markdown" x-show="!$store.chat.isHangCallInvitation($store.chat.getThreadParentMessage())" x-stable-html="$store.chat.renderMarkdown($store.chat.getThreadParentMessage()?.body || '')"></div>
-                      <div class="chat-e1-instruction-notice" x-show="$store.chat.getThreadParentMessage()?.e1_instruction?.state === 'stale'" x-cloak role="status"><span>The agent was not asked: the request expired before it was delivered.</span> <button type="button" x-show="$store.chat.canResendE1Instruction($store.chat.getThreadParentMessage())" @click.stop.prevent="$store.chat.resendE1Instruction($store.chat.getThreadParentMessage().record_id)">Ask again</button></div>
+                      <div class="chat-e1-instruction-notice" data-testid="e1-stale-instruction" x-show="$store.chat.getThreadParentMessage()?.e1_instruction?.state === 'stale'" x-cloak role="status"><span>The agent was not asked: the request expired before it was delivered.</span> <button type="button" x-show="$store.chat.canResendE1Instruction($store.chat.getThreadParentMessage())" data-testid="e1-ask-again" @click.stop.prevent="$store.chat.resendE1Instruction($store.chat.getThreadParentMessage().record_id)">Ask again</button></div>
                       </div>
                       <button
                         type="button"
@@ -4864,7 +4889,7 @@
                         </template>
                         <button type="button" class="reaction-quick-btn" title="React with thumbs up" @click="$store.chat.toggleReaction($store.chat.getThreadParentMessage()?.record_id, $store.chat.reactionTargetFamilyHash('chat_message'), 'thumbs_up')" x-text="$store.chat.reactionLabel('thumbs_up')"></button>
                         <div class="reaction-picker-wrap" @click.outside="$store.chat.closeReactionPicker()">
-                          <button type="button" class="reaction-add-btn" title="Add reaction" @click="$store.chat.toggleReactionPicker($store.chat.reactionTargetFamilyHash('chat_message'), $store.chat.getThreadParentMessage()?.record_id)">+</button>
+                          <button type="button" class="reaction-add-btn" :disabled="$store.chat.e1WorkspaceEncrypted" title="Add reaction" @click="$store.chat.toggleReactionPicker($store.chat.reactionTargetFamilyHash('chat_message'), $store.chat.getThreadParentMessage()?.record_id)">+</button>
                           <div class="reaction-picker" x-show="$store.chat.isReactionPickerOpen($store.chat.reactionTargetFamilyHash('chat_message'), $store.chat.getThreadParentMessage()?.record_id)" x-cloak>
                             <template x-for="option in $store.chat.reactionEmojiOptions" :key="option.emoji">
                               <button type="button" @click="$store.chat.toggleReaction($store.chat.getThreadParentMessage()?.record_id, $store.chat.reactionTargetFamilyHash('chat_message'), option.emoji)" :title="option.shortcode" x-text="option.label"></button>
@@ -4877,7 +4902,7 @@
                 </template>
 
                 <template x-for="reply in $store.chat.visibleThreadMessages" :key="reply.record_id">
-                  <div class="thread-message" :class="{ 'thread-message-focused': $store.chat.isFocusedMessage(reply.record_id) }" data-thread-reply :data-thread-message-id="reply.record_id">
+                  <div class="thread-message" x-bind="$store.chat.e1RowAttrs(reply)" :class="{ 'thread-message-focused': $store.chat.isFocusedMessage(reply.record_id) }" data-thread-reply :data-thread-message-id="reply.record_id">
                     <span
                       class="thread-status-dot"
                       :class="reply.sync_status === 'synced' ? 'thread-status-dot-synced' : reply.sync_status === 'failed' ? 'thread-status-dot-failed' : 'thread-status-dot-pending'"
@@ -4929,7 +4954,7 @@
                           </div>
                         </template>
                         <div class="chat-post-markdown" x-show="!$store.chat.isHangCallInvitation(reply)" x-stable-html="$store.chat.renderMarkdown(reply.body)"></div>
-                      <div class="chat-e1-instruction-notice" x-show="reply?.e1_instruction?.state === 'stale'" x-cloak role="status"><span>The agent was not asked: the request expired before it was delivered.</span> <button type="button" x-show="$store.chat.canResendE1Instruction(reply)" @click.stop.prevent="$store.chat.resendE1Instruction(reply.record_id)">Ask again</button></div>
+                      <span class="sr-only" data-testid="e1-verify-failed" x-show="reply?.e1_state === 'verify_failed'" x-cloak>Hidden: could not be verified</span><div class="chat-e1-instruction-notice" data-testid="e1-stale-instruction" x-show="reply?.e1_instruction?.state === 'stale'" x-cloak role="status"><span>The agent was not asked: the request expired before it was delivered.</span> <button type="button" x-show="$store.chat.canResendE1Instruction(reply)" data-testid="e1-ask-again" @click.stop.prevent="$store.chat.resendE1Instruction(reply.record_id)">Ask again</button></div>
                       </div>
                       <button
                         type="button"
@@ -4973,7 +4998,7 @@
                         </template>
                         <button type="button" class="reaction-quick-btn" title="React with thumbs up" @click="$store.chat.toggleReaction(reply.record_id, $store.chat.reactionTargetFamilyHash('chat_message'), 'thumbs_up')" x-text="$store.chat.reactionLabel('thumbs_up')"></button>
                         <div class="reaction-picker-wrap" @click.outside="$store.chat.closeReactionPicker()">
-                          <button type="button" class="reaction-add-btn" title="Add reaction" @click="$store.chat.toggleReactionPicker($store.chat.reactionTargetFamilyHash('chat_message'), reply.record_id)">+</button>
+                          <button type="button" class="reaction-add-btn" :disabled="$store.chat.e1WorkspaceEncrypted" title="Add reaction" @click="$store.chat.toggleReactionPicker($store.chat.reactionTargetFamilyHash('chat_message'), reply.record_id)">+</button>
                           <div class="reaction-picker" x-show="$store.chat.isReactionPickerOpen($store.chat.reactionTargetFamilyHash('chat_message'), reply.record_id)" x-cloak>
                             <template x-for="option in $store.chat.reactionEmojiOptions" :key="option.emoji">
                               <button type="button" @click="$store.chat.toggleReaction(reply.record_id, $store.chat.reactionTargetFamilyHash('chat_message'), option.emoji)" :title="option.shortcode" x-text="option.label"></button>
@@ -5057,14 +5082,15 @@
                 <div class="canvas-chat-origin" x-show="$store.chat.canvasChatEmbedded && $store.chat.canvasChatOrigin" x-cloak>
                   <a class="mention-pill canvas-reference-pill" :href="$store.chat.canvasChatOriginReference()?.url" target="_blank" rel="noopener noreferrer" x-text="$store.chat.canvasChatOriginReference()?.label" aria-label="Message Canvas origin"></a>
                 </div>
+                <p class="thread-composer-status" data-testid="e1-composer-locked" x-show="$store.chat.e1ComposerLocked" x-cloak role="status">This encrypted workspace is locked or not shared with you on this device. Unlock it, or ask a key holder for access in Members.</p>
                 <div class="thread-composer-body">
                   <div
                     class="chat-input"
                   data-chat-composer="thread"
                   data-channel-visible-mentions="true"
-                  :contenteditable="($store.chat.canComposeInThreadDestination && !$store.chat.deckThreadComposerBusy).toString()"
+                  :contenteditable="($store.chat.canComposeInThreadDestination && !$store.chat.deckThreadComposerBusy && !$store.chat.e1ComposerLocked).toString()"
                   role="textbox"
-                  :aria-disabled="(!$store.chat.canComposeInThreadDestination || $store.chat.deckThreadComposerBusy).toString()"
+                  :aria-disabled="(!$store.chat.canComposeInThreadDestination || $store.chat.deckThreadComposerBusy || $store.chat.e1ComposerLocked).toString()"
                   :aria-label="$store.chat.deckThreadComposerOpen ? 'First thread message' : 'Reply to thread'"
                   aria-multiline="true"
                   :data-placeholder="$store.chat.deckThreadComposerOpen ? 'Start a new thread…' : 'Reply to thread...'"
@@ -5087,9 +5113,9 @@
                       <button type="button" role="menuitem" @click="$store.chat.openAgentActivityDetails('thread'); open = false">Working history &amp; diagnostics</button>
                       <label class="chat-composer-file-action" role="menuitem">
                         <span>Attach photo or file</span>
-                        <input type="file" :disabled="!$store.chat.canComposeInThreadDestination || $store.chat.isEditingMessage('thread')" multiple aria-label="Choose photos or files to attach to reply" @change="$store.chat.handleChatAttachmentSelection($event, 'thread'); open = false" />
+                        <input type="file" :disabled="$store.chat.e1WorkspaceEncrypted || !$store.chat.canComposeInThreadDestination || $store.chat.isEditingMessage('thread')" multiple aria-label="Choose photos or files to attach to reply" @change="$store.chat.handleChatAttachmentSelection($event, 'thread'); open = false" />
                       </label>
-                      <button type="button" role="menuitem" :disabled="!$store.chat.canComposeInThreadDestination || $store.chat.isEditingMessage('thread')" @click="$store.chat.openAudioRecorder('thread'); open = false">Record Audio</button>
+                      <button type="button" role="menuitem" :disabled="$store.chat.e1WorkspaceEncrypted || !$store.chat.canComposeInThreadDestination || $store.chat.isEditingMessage('thread')" @click="$store.chat.openAudioRecorder('thread'); open = false">Record Audio</button>
                       <button type="button" role="menuitem" x-show="!$store.chat.deckThreadComposerOpen" @click="$store.chat.startThreadHangCall(); open = false" :disabled="!$store.chat.canComposeInThreadDestination || $store.chat.threadHangCallSending" x-text="$store.chat.threadHangCallSending ? 'Starting Hang call…' : 'Start Hang call'"></button>
                       <button type="button" role="menuitem" x-show="$store.chat.workroomsEnabled && !$store.chat.deckThreadComposerOpen" @click="$store.chat.openWorkroomCreation(); open = false" :disabled="!$store.chat.canComposeInThreadDestination || !$store.chat.isTowerPgMode || !$store.chat.selectedChannelId">Start Workroom</button>
                     </div>
@@ -5520,7 +5546,7 @@
                   <p role="status" x-show="$store.chat.internalLinkOpening">Opening linked record…</p>
                   <p class="error-text" role="alert" x-show="$store.chat.internalLinkOpenError" x-text="$store.chat.internalLinkOpenError"></p>
                 </div>
-                <div class="doc-editor-header">
+                <div class="doc-editor-header" x-bind="$store.chat.e1RowAttrs($store.chat.selectedDocument)">
                   <div class="doc-editor-primary">
                     <button type="button" class="task-back-btn doc-back-btn" @click="$store.chat.returnFromDoc()">
                       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>
@@ -6023,8 +6049,8 @@
                           </div>
                           <div class="doc-thread-reply-actions">
                             <button type="button" class="btn-cancel" @click="$store.chat.closeDocCommentModal()">Cancel</button>
-                            <button type="button" class="audio-trigger-btn" @click="$store.chat.openAudioRecorder('doc-comment')" title="Record voice note"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path><path d="M19 10v2a7 7 0 0 1-14 0v-2"></path><line x1="12" y1="19" x2="12" y2="23"></line><line x1="8" y1="23" x2="16" y2="23"></line></svg></button>
-                            <button type="button" class="doc-thread-reply-btn" @click="$store.chat.addDocComment()" :disabled="((!$store.chat.newDocCommentBody.trim() && $store.chat.docCommentAudioDrafts.length === 0) || $store.chat.containsInlineImageUploadToken($store.chat.newDocCommentBody))">Post</button>
+                            <button type="button" class="audio-trigger-btn" :disabled="$store.chat.e1WorkspaceEncrypted" @click="$store.chat.openAudioRecorder('doc-comment')" title="Record voice note"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path><path d="M19 10v2a7 7 0 0 1-14 0v-2"></path><line x1="12" y1="19" x2="12" y2="23"></line><line x1="8" y1="23" x2="16" y2="23"></line></svg></button>
+                            <button type="button" class="doc-thread-reply-btn" @click="$store.chat.addDocComment()" :disabled="$store.chat.e1WorkspaceEncrypted || ((!$store.chat.newDocCommentBody.trim() && $store.chat.docCommentAudioDrafts.length === 0) || $store.chat.containsInlineImageUploadToken($store.chat.newDocCommentBody))">Post</button>
                           </div>
                         </div>
 
@@ -6098,7 +6124,7 @@
                                   </template>
                                   <button type="button" class="reaction-quick-btn" title="React with thumbs up" @click="$store.chat.toggleReaction(root.record_id, $store.chat.reactionTargetFamilyHash('comment'), 'thumbs_up')" x-text="$store.chat.reactionLabel('thumbs_up')"></button>
                                   <div class="reaction-picker-wrap" @click.outside="$store.chat.closeReactionPicker()">
-                                    <button type="button" class="reaction-add-btn" title="Add reaction" @click="$store.chat.toggleReactionPicker($store.chat.reactionTargetFamilyHash('comment'), root.record_id)">+</button>
+                                    <button type="button" class="reaction-add-btn" :disabled="$store.chat.e1WorkspaceEncrypted" title="Add reaction" @click="$store.chat.toggleReactionPicker($store.chat.reactionTargetFamilyHash('comment'), root.record_id)">+</button>
                                     <div class="reaction-picker" x-show="$store.chat.isReactionPickerOpen($store.chat.reactionTargetFamilyHash('comment'), root.record_id)" x-cloak>
                                       <template x-for="option in $store.chat.reactionEmojiOptions" :key="option.emoji">
                                         <button type="button" @click="$store.chat.toggleReaction(root.record_id, $store.chat.reactionTargetFamilyHash('comment'), option.emoji)" :title="option.shortcode" x-text="option.label"></button>
@@ -6150,7 +6176,7 @@
                                     </template>
                                     <button type="button" class="reaction-quick-btn" title="React with thumbs up" @click="$store.chat.toggleReaction(reply.record_id, $store.chat.reactionTargetFamilyHash('comment'), 'thumbs_up')" x-text="$store.chat.reactionLabel('thumbs_up')"></button>
                                     <div class="reaction-picker-wrap" @click.outside="$store.chat.closeReactionPicker()">
-                                      <button type="button" class="reaction-add-btn" title="Add reaction" @click="$store.chat.toggleReactionPicker($store.chat.reactionTargetFamilyHash('comment'), reply.record_id)">+</button>
+                                      <button type="button" class="reaction-add-btn" :disabled="$store.chat.e1WorkspaceEncrypted" title="Add reaction" @click="$store.chat.toggleReactionPicker($store.chat.reactionTargetFamilyHash('comment'), reply.record_id)">+</button>
                                       <div class="reaction-picker" x-show="$store.chat.isReactionPickerOpen($store.chat.reactionTargetFamilyHash('comment'), reply.record_id)" x-cloak>
                                         <template x-for="option in $store.chat.reactionEmojiOptions" :key="option.emoji">
                                           <button type="button" @click="$store.chat.toggleReaction(reply.record_id, $store.chat.reactionTargetFamilyHash('comment'), option.emoji)" :title="option.shortcode" x-text="option.label"></button>
@@ -6199,8 +6225,8 @@
                                   @keydown.ctrl.enter.prevent="if (!$store.chat.mentionActive) $store.chat.addDocCommentReply()"
                                 ></div>
                                 <div class="doc-thread-reply-actions">
-                                  <button type="button" class="audio-trigger-btn" @click="$store.chat.openAudioRecorder('doc-reply')" title="Record voice note"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path><path d="M19 10v2a7 7 0 0 1-14 0v-2"></path><line x1="12" y1="19" x2="12" y2="23"></line><line x1="8" y1="23" x2="16" y2="23"></line></svg></button>
-                                  <button type="button" class="doc-thread-reply-btn" @click="$store.chat.addDocCommentReply()" :disabled="((!$store.chat.newDocCommentReplyBody.trim() && $store.chat.docCommentReplyAudioDrafts.length === 0) || $store.chat.containsInlineImageUploadToken($store.chat.newDocCommentReplyBody))">Reply</button>
+                                  <button type="button" class="audio-trigger-btn" :disabled="$store.chat.e1WorkspaceEncrypted" @click="$store.chat.openAudioRecorder('doc-reply')" title="Record voice note"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path><path d="M19 10v2a7 7 0 0 1-14 0v-2"></path><line x1="12" y1="19" x2="12" y2="23"></line><line x1="8" y1="23" x2="16" y2="23"></line></svg></button>
+                                  <button type="button" class="doc-thread-reply-btn" @click="$store.chat.addDocCommentReply()" :disabled="$store.chat.e1WorkspaceEncrypted || ((!$store.chat.newDocCommentReplyBody.trim() && $store.chat.docCommentReplyAudioDrafts.length === 0) || $store.chat.containsInlineImageUploadToken($store.chat.newDocCommentReplyBody))">Reply</button>
                                 </div>
                                 <div class="audio-draft-list" x-show="$store.chat.docCommentReplyAudioDrafts.length > 0">
                                   <template x-for="draft in $store.chat.docCommentReplyAudioDrafts" :key="draft.draft_id">
@@ -6553,8 +6579,8 @@
               </div>
               <div class="new-doc-modal-actions">
                 <button type="button" class="btn-cancel" @click="$store.chat.closeDocCommentModal()">Cancel</button>
-                <button type="button" class="audio-trigger-btn" @click="$store.chat.openAudioRecorder('doc-comment')" title="Record voice note"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path><path d="M19 10v2a7 7 0 0 1-14 0v-2"></path><line x1="12" y1="19" x2="12" y2="23"></line><line x1="8" y1="23" x2="16" y2="23"></line></svg></button>
-                <button type="button" class="btn-confirm" @click="$store.chat.addDocComment()" :disabled="((!$store.chat.newDocCommentBody.trim() && $store.chat.docCommentAudioDrafts.length === 0) || $store.chat.containsInlineImageUploadToken($store.chat.newDocCommentBody))">Post comment</button>
+                <button type="button" class="audio-trigger-btn" :disabled="$store.chat.e1WorkspaceEncrypted" @click="$store.chat.openAudioRecorder('doc-comment')" title="Record voice note"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path><path d="M19 10v2a7 7 0 0 1-14 0v-2"></path><line x1="12" y1="19" x2="12" y2="23"></line><line x1="8" y1="23" x2="16" y2="23"></line></svg></button>
+                <button type="button" class="btn-confirm" @click="$store.chat.addDocComment()" :disabled="$store.chat.e1WorkspaceEncrypted || ((!$store.chat.newDocCommentBody.trim() && $store.chat.docCommentAudioDrafts.length === 0) || $store.chat.containsInlineImageUploadToken($store.chat.newDocCommentBody))">Post comment</button>
               </div>
             </div>
           </div>
@@ -6696,7 +6722,7 @@
                   </div>
                   <div class="workroom-thread-composer thread-input-bar" x-sol-composer-focus x-show="$store.chat.selectedWorkroomAnnouncementMessageId">
                     <div class="chat-input" data-chat-composer="thread" data-workroom-composer="true" contenteditable="true" role="textbox" aria-label="Reply to workroom thread" aria-multiline="true" data-placeholder="Reply to thread..." x-init="$store.chat.initMentionComposer($el, 'thread'); $watch('$store.chat.threadInput', value => $store.chat.syncMentionComposerFromModel($el, 'thread', value))" @input="$store.chat.syncMentionComposerDraft($event.currentTarget); $store.chat.handleMentionInput($event.currentTarget, $event)" @keydown="$store.chat.handleComposerKeydown($event, () => $store.chat.sendSelectedWorkroomThreadReply())" @beforeinput="$store.chat.handleComposerBeforeInput($event)" @paste="$store.chat.handleMentionComposerPaste($event, 'thread')" @dragover.prevent @drop.prevent="$store.chat.handleChatFileDrop($event, 'thread')"></div>
-                    <div class="thread-input-actions"><div class="chat-composer-menu" x-data="{ open: false }" @click.outside="open = false"><button class="chat-composer-menu-trigger" type="button" @click="open = !open" :aria-expanded="open" aria-haspopup="menu" aria-label="Menu" title="Menu"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M4 6h16M4 12h16M4 18h16" /></svg></button><div class="chat-composer-menu-popover" x-show="open" x-cloak x-transition role="menu"><button type="button" role="menuitem" @click="$store.chat.openAudioRecorder('thread'); open = false">Record Audio</button><button type="button" role="menuitem" x-show="$store.chat.workroomsEnabled" @click="$store.chat.openWorkroomCreation(); open = false" :disabled="!$store.chat.isTowerPgMode || !$store.chat.selectedChannelId">Start Workroom</button></div></div><button type="button" class="thread-reply-btn" @click="$store.chat.sendSelectedWorkroomThreadReply()" :disabled="((!$store.chat.hasMentionComposerDraftText('thread') && $store.chat.threadAudioDrafts.length === 0) || $store.chat.threadImageUploadCount > 0)" aria-label="Reply" title="Reply"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m22 2-7 20-4-9-9-4Z M22 2 11 13" /></svg></button></div>
+                    <div class="thread-input-actions"><div class="chat-composer-menu" x-data="{ open: false }" @click.outside="open = false"><button class="chat-composer-menu-trigger" type="button" @click="open = !open" :aria-expanded="open" aria-haspopup="menu" aria-label="Menu" title="Menu"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M4 6h16M4 12h16M4 18h16" /></svg></button><div class="chat-composer-menu-popover" x-show="open" x-cloak x-transition role="menu"><button type="button" role="menuitem" :disabled="$store.chat.e1WorkspaceEncrypted" @click="$store.chat.openAudioRecorder('thread'); open = false">Record Audio</button><button type="button" role="menuitem" x-show="$store.chat.workroomsEnabled" @click="$store.chat.openWorkroomCreation(); open = false" :disabled="!$store.chat.isTowerPgMode || !$store.chat.selectedChannelId">Start Workroom</button></div></div><button type="button" class="thread-reply-btn" @click="$store.chat.sendSelectedWorkroomThreadReply()" :disabled="((!$store.chat.hasMentionComposerDraftText('thread') && $store.chat.threadAudioDrafts.length === 0) || $store.chat.threadImageUploadCount > 0)" aria-label="Reply" title="Reply"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m22 2-7 20-4-9-9-4Z M22 2 11 13" /></svg></button></div>
                   </div>
                   <div class="audio-draft-list" x-show="$store.chat.threadAudioDrafts.length > 0"><template x-for="draft in $store.chat.threadAudioDrafts" :key="draft.draft_id"><div class="audio-card audio-card-draft"><div class="audio-card-main"><div class="audio-card-title" x-text="draft.title || 'Voice note'"></div><div class="audio-card-meta"><span x-text="draft.duration_seconds ? $store.chat.formatAudioDuration(draft.duration_seconds) : 'Pending'"></span><span>Ready to reply</span></div></div><button type="button" class="audio-card-remove" @click="$store.chat.removeAudioDraft('thread', draft.draft_id)">&times;</button></div></template></div>
                 </aside>
@@ -10033,6 +10059,72 @@
               </form>
               <p class="access-alert access-alert-success" role="status" x-show="$store.chat.pgWorkspaceMemberAddNotice" x-text="$store.chat.pgWorkspaceMemberAddNotice"></p>
 
+              <section class="access-card e1-access-card" x-show="$store.chat.e1PilotEnabled && $store.chat.e1WorkspaceEncrypted" x-cloak aria-label="Encryption" data-testid="e1-access-card" :data-workspace-id="$store.chat.currentWorkspace?.workspaceId || ''"
+                x-effect="$store.chat.currentWorkspace?.workspaceId; $store.chat.sharingSection === 'members' && $store.chat.refreshE1WorkspaceStatus()">
+                <div class="access-panel-header">
+                  <div>
+                    <h3>Encryption</h3>
+                    <p>Only devices that hold this workspace key can read its messages, tasks and documents. Any member who holds the key and may invite can share it.</p>
+                  </div>
+                  <span class="access-badge access-badge-info" data-testid="e1-status" x-text="({ unlocked: 'Key held on this device', locked: 'Locked on this device', missing_key: 'No key on this device', fenced: 'Paused', verify_failed: 'Could not verify' })[$store.chat.e1CurrentStatus?.state] || 'Checking…'"></span>
+                </div>
+                <p class="access-alert access-alert-error" role="alert" x-show="$store.chat.e1SecurityAlert" x-text="$store.chat.e1SecurityAlert"></p>
+                <p role="status" x-show="$store.chat.e1PanelBusy">Working…</p>
+                <p class="access-help" data-testid="e1-unsupported" x-text="$store.chat.e1UnsupportedSummary"></p>
+                <p class="access-alert" role="status" data-testid="e1-pending-change" x-show="$store.chat.e1CurrentStatus?.pending_candidate_id">A key change was not confirmed by the server. It is kept on this device; retry it before making other key changes.</p>
+                <p class="access-alert access-alert-error" role="alert" x-show="$store.chat.e1PanelError" x-text="$store.chat.e1PanelError"></p>
+                <p class="access-alert access-alert-success" role="status" x-show="$store.chat.e1PanelNotice" x-text="$store.chat.e1PanelNotice"></p>
+                <div class="access-inline-row">
+                  <button type="button" class="btn-secondary btn-compact" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.syncE1Access()" data-testid="e1-sync">Check access</button>
+                  <button type="button" class="btn-secondary btn-compact" x-show="$store.chat.e1CurrentStatus?.state === 'locked'" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.unlockE1Workspaces()" data-testid="e1-unlock">Unlock</button>
+                  <button type="button" class="btn-secondary btn-compact" x-show="$store.chat.e1CurrentStatus?.state === 'unlocked'" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.lockE1Workspaces()" data-testid="e1-lock">Lock on this device</button>
+                  <button type="button" class="btn-secondary btn-compact" x-show="$store.chat.e1CurrentStatus?.state === 'unlocked' && $store.chat.canAdminWorkspace" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.rotateE1Key()" data-testid="e1-rotate">Rotate key</button>
+                  <button type="button" class="btn-secondary btn-compact" x-show="$store.chat.e1CurrentStatus?.pending_candidate_id" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.retryE1PendingChange()" data-testid="e1-retry">Retry unconfirmed change</button>
+                </div>
+
+                <form class="access-inline-form" x-show="$store.chat.e1CurrentStatus?.state === 'unlocked'" @submit.prevent="$store.chat.e1InviteMember()" data-testid="e1-invite-form">
+                  <label class="access-label" for="e1-invite-npub">Share the workspace key with a member</label>
+                  <div class="access-inline-row">
+                    <input id="e1-invite-npub" data-testid="e1-invite-npub" class="new-group-input" type="text" autocomplete="off" spellcheck="false" placeholder="npub1…" x-model="$store.chat.e1InviteNpub" :disabled="$store.chat.e1PanelBusy" />
+                    <button type="submit" class="btn-primary btn-compact" data-testid="e1-invite-submit" :disabled="$store.chat.e1PanelBusy || !$store.chat.e1InviteNpub">Create invite link</button>
+                  </div>
+                  <p class="access-help">People are added as members if needed. Add an agent through Agent Connect first. Send the link privately; nobody can read anything until you confirm them below.</p>
+                </form>
+                <div class="access-inline-row" x-show="$store.chat.e1InviteLink">
+                  <input class="new-group-input" type="text" readonly :value="$store.chat.e1InviteLink" aria-label="Invite link" data-testid="e1-invite-link" @focus="$el.select()" />
+                  <button type="button" class="btn-secondary btn-compact" @click="navigator.clipboard?.writeText($store.chat.e1InviteLink)">Copy</button>
+                </div>
+
+                <div class="e1-pending-access" x-show="$store.chat.e1CurrentStatus?.state === 'unlocked'">
+                  <div class="access-inline-row">
+                    <strong>Waiting for confirmation</strong>
+                    <button type="button" class="btn-secondary btn-compact" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.refreshE1PendingAccess()" data-testid="e1-refresh-pending">Refresh</button>
+                  </div>
+                  <label class="access-label"><input type="checkbox" data-testid="e1-share-history" x-model="$store.chat.e1ShareHistory" /> Share earlier messages, tasks and documents</label>
+                  <ul class="access-member-list" aria-label="Pending encrypted access">
+                    <template x-for="item in $store.chat.e1PendingAccess" :key="item.invitationUuid">
+                      <li class="access-member-row" data-testid="e1-pending-item" :data-recipient-npub="$store.chat.e1PubkeyLabel(item.recipientPubkey)">
+                        <code class="access-member-npub" x-text="$store.chat.e1PubkeyLabel(item.recipientPubkey)"></code>
+                        <span x-show="!item.proofEvent">Has not opened the invite yet</span>
+                        <button type="button" class="btn-primary btn-compact" x-show="item.proofEvent" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.confirmE1PendingAccess(item)" data-testid="e1-confirm-access">Confirm and share</button>
+                      </li>
+                    </template>
+                  </ul>
+                </div>
+
+                <details class="e1-recovery">
+                  <summary>Recovery backup</summary>
+                  <p class="access-help">A passphrase-protected backup lets you restore this workspace key on a new device. Keep it separate from the passphrase.</p>
+                  <div class="access-inline-row">
+                    <input class="new-group-input" type="password" autocomplete="new-password" placeholder="Passphrase (12+ characters)" data-testid="e1-backup-passphrase" x-model="$store.chat.e1BackupPassphrase" aria-label="Backup passphrase" />
+                    <button type="button" class="btn-secondary btn-compact" x-show="$store.chat.e1CurrentStatus?.state === 'unlocked'" :disabled="$store.chat.e1PanelBusy || ($store.chat.e1BackupPassphrase || '').length < 12" @click="$store.chat.exportE1RecoveryBackup()" data-testid="e1-export-backup">Create backup</button>
+                  </div>
+                  <textarea class="new-group-input" rows="3" readonly data-testid="e1-backup-text" x-show="$store.chat.e1BackupText" :value="$store.chat.e1BackupText" aria-label="Recovery backup" @focus="$el.select()"></textarea>
+                  <textarea class="new-group-input" rows="3" data-testid="e1-restore-text" placeholder="Paste a recovery backup to restore it on this device" x-model="$store.chat.e1RestoreText" aria-label="Restore recovery backup"></textarea>
+                  <button type="button" class="btn-secondary btn-compact" :disabled="$store.chat.e1PanelBusy || !$store.chat.e1RestoreText || ($store.chat.e1BackupPassphrase || '').length < 12" @click="$store.chat.restoreE1RecoveryBackup()" data-testid="e1-restore-backup">Restore backup</button>
+                </details>
+              </section>
+
               <div class="access-toolbar">
                 <label class="access-search">
                   <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
@@ -10085,7 +10177,7 @@
                       </template>
                     </div>
                     <button type="button" class="btn-secondary btn-compact" @click="$store.chat.openPgMemberAdmin(member)" :disabled="$store.chat.pgMemberAdminBusy">Inspect access</button>
-                    <button type="button" class="btn-secondary btn-compact" x-show="$store.chat.canAdminWorkspace" @click="$store.chat.openPgMemberRemoval(member)" :disabled="$store.chat.pgMemberAdminBusy" :aria-label="`Remove ${$store.chat.getPgWorkspaceMemberLabel(member)} from workspace`">Remove from workspace</button>
+                    <button type="button" class="btn-secondary btn-compact" data-testid="member-remove" :data-member-npub="member.npub" x-show="$store.chat.canAdminWorkspace" @click="$store.chat.openPgMemberRemoval(member)" :disabled="$store.chat.pgMemberAdminBusy" :aria-label="`Remove ${$store.chat.getPgWorkspaceMemberLabel(member)} from workspace`">Remove from workspace</button>
                     <button type="button" class="btn-secondary btn-compact access-row-action"
                       x-show="$store.chat.pgWorkspaceMemberProfileEditingActorId !== (member.actor_id || member.id) && $store.chat.canEditPgWorkspaceMemberProfile(member)"
                       :aria-label="`Rename ${$store.chat.getPgWorkspaceMemberLabel(member)}`"

@@ -939,6 +939,28 @@ describe('handleSSEStatus', () => {
     expect(JSON.stringify(flightDeckLog.mock.calls)).not.toContain(signingUrl);
   });
 
+  it('mints no live stream token for an encrypted workspace (E1 pilot pulls only)', async () => {
+    isTowerPgBackendMode.mockReturnValue(true);
+    const store = createStore({
+      session: { npub: 'npub1viewer' },
+      backendUrl: 'https://tower.example.com',
+      workspaceOwnerNpub: 'npub1owner',
+      currentWorkspace: { workspaceId: 'workspace-1', capabilities: ['pg_workspace_sync', 'workspace_e1_v1'], e1: { mode: 'encrypted_active' } },
+    });
+    store.sseConnectionKey = store.buildSSEConnectionKey();
+
+    await store.handleSSEStatus({
+      status: 'token-needed',
+      connectionKey: store.sseConnectionKey,
+      requestId: 'sse-token-e1',
+      signingUrl: 'https://tower.example.com/api/v4/flightdeck-pg/workspaces/workspace-1/events/stream?cursor=c1',
+    });
+
+    expect(createNip98AuthHeader).not.toHaveBeenCalled();
+    expect(provideSSEToken).not.toHaveBeenCalled();
+    expect(rejectSSEToken).toHaveBeenCalledWith('sse-token-e1', store.sseConnectionKey, 'e1-stream-disabled');
+  });
+
   it('discards signing completion after the workspace context changes', async () => {
     isTowerPgBackendMode.mockReturnValue(true);
     let resolveAuth;

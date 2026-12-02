@@ -1037,6 +1037,8 @@ export const connectSettingsManagerMixin = {
   connectPgCanContinue() {
     if (this.connectCreatingWorkspace) return false;
     if (this.connectHostedConfig) return Boolean(trimText(this.connectNewWorkspaceName)) && this.connectHostedTermsAccepted;
+    // Encrypted pilot workspaces use neutral names and no starter spaces.
+    if (this.connectPgOnboardingStep === 2 && this.connectCreateEncrypted && this.e1PilotEnabled) return true;
     if (this.connectPgOnboardingStep === 2) return Boolean(trimText(this.connectNewWorkspaceName));
     if (this.connectPgOnboardingStep === 5) return this.connectPgBootstrapCounts().scopes > 0;
     return true;
@@ -1044,6 +1046,7 @@ export const connectSettingsManagerMixin = {
 
   connectPgNext() {
     if (this.connectHostedConfig) return this.connectCreateWorkspace();
+    if (this.connectPgOnboardingStep === 2 && this.connectCreateEncrypted && this.e1PilotEnabled) return this.connectCreateEncryptedWorkspace();
     if (this.connectPgOnboardingStep < 5) {
       this.connectPgOnboardingStep += 1;
       return;
@@ -1535,6 +1538,8 @@ export const connectSettingsManagerMixin = {
 
   async connectCreateWorkspace() {
     if (isTowerPgBackendMode()) {
+      // Explicit pilot choice: a brand-new encrypted workspace (never a conversion).
+      if (this.connectCreateEncrypted && this.e1PilotEnabled) return this.connectCreateEncryptedWorkspace();
       if (this.connectHostedConfig) return this.connectCreateHostedWorkspace();
       // The personal login is the creator; workspace/service signing keys are not.
       const creatorNpub = trimText(this.session?.npub);

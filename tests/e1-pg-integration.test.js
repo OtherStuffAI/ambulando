@@ -3,7 +3,7 @@ import { finalizeEvent, generateSecretKey, getPublicKey, nip19 } from 'nostr-too
 import Dexie from 'dexie';
 import fixture from '../src/e1/vendor/workspace-e1-fixture-subset.json';
 import { createWorkspaceDb, openWorkspaceDb } from '../src/db.js';
-import { createE1KeyStore } from '../src/e1/key-store.js';
+import { makeCustodyStore, makeCustodyWithWorkspace, rotateCustody, shareCustodyByBackup } from './helpers/e1-custody.js';
 import { encodeBase64Url, parseInstructionEvent, verifyInstructionEvent, verifyWriteManifestEvent } from '../src/e1/sdk.js';
 import { runE1DecryptPass, decryptE1DocumentForHydration, quarantineUnsignedE1Rows } from '../src/e1/materialize.js';
 import { isE1WorkspaceExpectedSync, primeE1Expectations, primeE1ExpectationsForStore, resetE1ExpectationCacheForTests } from '../src/e1/workspace-mode.js';
@@ -69,10 +69,6 @@ const api = await import('../src/api.js');
 
 const docBody = (content) => JSON.stringify({ format: 'document_content_v1', content_model: { content, content_format: 'markdown', content_blocks: [] } });
 
-function hexToBytes(hex) {
-  return Uint8Array.from(hex.match(/../g).map((byte) => parseInt(byte, 16)));
-}
-
 function makeSigner() {
   const secret = generateSecretKey();
   const pubkeyHex = getPublicKey(secret);
@@ -80,17 +76,20 @@ function makeSigner() {
 }
 
 let dbCounter = 0;
-async function keyStoreFor(identity, { keys = true } = {}) {
-  const store = createE1KeyStore({ dbName: `e1-int-${Date.now()}-${dbCounter++}` });
+// One workspace created per test through a real shared-keyring genesis. Every
+// member device receives the same keys through the supported recovery path.
+const ISSUER = generateSecretKey();
+let origin = null;
+async function workspaceOrigin() {
+  origin ||= await makeCustodyWithWorkspace(getPublicKey(ISSUER), WS, { issuerSecret: ISSUER });
+  return origin;
+}
+
+async function keyStoreFor(identity, { keys = true, dbName = `e1-int-${Date.now()}-${dbCounter++}` } = {}) {
+  if (keys) return shareCustodyByBackup(await workspaceOrigin(), WS, identity, { store: makeCustodyStore({ dbName }) });
+  const store = makeCustodyStore({ dbName });
   await store.unlock(identity);
-  if (keys) {
-    await store.installVerifiedEpochKeys(WS, {
-      active: { epoch: '2', key_id: C.epoch_2.key_id, policy_generation: '4' },
-      epochs: [{ ...C.epoch_2, epoch_manifest_digest: 'a'.repeat(64), keyBytes: hexToBytes(C.epoch_2.key_hex) }],
-    });
-  } else {
-    await store.markEncryptedObserved(WS);
-  }
+  await store.markEncryptedObserved(WS);
   return store;
 }
 
@@ -153,6 +152,7 @@ describe('E1 pilot through the existing Tower write adapter', () => {
     vi.clearAllMocks();
     // The mapper expectation cache is module state; every test starts from a fresh device.
     resetE1ExpectationCacheForTests();
+    origin = null;
     author = makeSigner();
     keyring = await keyStoreFor(author.pubkeyHex);
     runtime.mode = { encrypted: true, keyring };
@@ -170,7 +170,7 @@ describe('E1 pilot through the existing Tower write adapter', () => {
     });
     const [, , body] = api.createTowerPgChannelMessage.mock.calls[0];
     expect(Object.keys(body).sort()).toEqual(['create_thread', 'e1', 'expected_policy_generation']);
-    expect(body.expected_policy_generation).toBe(4);
+    expect(body.expected_policy_generation).toBe(1);
     expect(allRequestText()).not.toContain(CANARY);
     expect(allRequestText()).not.toContain('message_signature');
     expect(accepted).toMatchObject({ record_id: recordId, body: `Plan ${CANARY}`, e1_state: 'decrypted' });
@@ -227,16 +227,13 @@ describe('E1 pilot through the existing Tower write adapter', () => {
     expect(kept.pg_create_command).toBeNull();
     expect(kept.pg_e1_superseded).toEqual({ thread_uuid: firstM.header.thread_uuid, attempts: [{ m_event_id: firstEvent.id, operation_uuid: firstM.operation_uuid }] });
 
-    // A verified roll installs epoch 3; the retry seals fresh revision/operation ids under it.
-    await keyring.installVerifiedEpochKeys(WS, {
-      active: { epoch: '3', key_id: C.epoch_3.key_id, policy_generation: '5' },
-      epochs: [{ ...C.epoch_3, epoch_manifest_digest: 'b'.repeat(64), keyBytes: hexToBytes(C.epoch_3.key_hex) }],
-    });
+    // A verified roll moves to epoch 2; the retry seals fresh revision/operation ids under it.
+    await rotateCustody(keyring, WS, ISSUER);
     api.createTowerPgChannelMessage.mockImplementation(async (_ws, _channel, body) => ({ message: serverEcho('message', body, { body: PLACEHOLDER }) }));
     await adapter.createTowerPgMessageFromLocal(store(author), { ...pending, pg_e1_superseded: kept.pg_e1_superseded });
     const [first, second] = api.createTowerPgChannelMessage.mock.calls.map((call) => verifyWriteManifestEvent(call[2].e1.m_event));
-    expect(first.header.epoch).toBe('2');
-    expect(second.header.epoch).toBe('3');
+    expect(first.header.epoch).toBe('1');
+    expect(second.header.epoch).toBe('2');
     expect(second.header.revision_write_uuid).not.toBe(first.header.revision_write_uuid);
     expect(second.operation_uuid).not.toBe(first.operation_uuid);
     expect(second.header.record_uuid).toBe(recordId);
@@ -257,10 +254,10 @@ describe('E1 pilot through the existing Tower write adapter', () => {
   function fakeMessageServer({ receiptFirst }) {
     const stored = new Map();
     const receipts = new Map();
-    let epoch = '2';
+    let epoch = '1';
     const server = {
       stored,
-      roll: () => { epoch = '3'; },
+      roll: () => { epoch = '2'; },
       post: async (_ws, _channel, body) => {
         const manifest = verifyWriteManifestEvent(body.e1.m_event);
         const receipt = receipts.get(manifest.operation_uuid);
@@ -743,7 +740,7 @@ describe('E1 materialisation', () => {
 
   it('a fresh device quarantines an unsigned row in the first bundle of a server-advertised encrypted workspace', async () => {
     const reader = makeSigner();
-    const device = createE1KeyStore({ dbName: `e1-advertised-${dbCounter++}` });
+    const device = makeCustodyStore({ dbName: `e1-advertised-${dbCounter++}` });
     resetE1ExpectationCacheForTests();
     const { syncManagerMixin } = await import('../src/sync-manager.js');
     // The real worker snapshot must carry the advisory statement from the summary.
@@ -775,7 +772,7 @@ describe('E1 materialisation', () => {
   it('the worker pass makes observed E1 rows sticky and quarantines in flag-off builds, without decrypting', async () => {
     const author = makeSigner();
     const keyring = await keyStoreFor(author.pubkeyHex, { keys: false });
-    const freshDevice = createE1KeyStore({ dbName: `e1-fresh-${dbCounter++}` });
+    const freshDevice = makeCustodyStore({ dbName: `e1-fresh-${dbCounter++}` });
     const server = await sealedServerRows(author, await keyStoreFor(author.pubkeyHex));
     resetE1ExpectationCacheForTests();
     resetE1WorkerPassForTests();
@@ -798,12 +795,7 @@ describe('E1 materialisation', () => {
   it('purges decrypted plaintext and search tokens on lock, identity change, restart-while-locked and sign-out', async () => {
     const author = makeSigner();
     const dbName = `e1-custody-${dbCounter++}`;
-    const keyring = createE1KeyStore({ dbName });
-    await keyring.unlock(author.pubkeyHex);
-    await keyring.installVerifiedEpochKeys(WS, {
-      active: { epoch: '2', key_id: C.epoch_2.key_id, policy_generation: '4' },
-      epochs: [{ ...C.epoch_2, epoch_manifest_digest: 'a'.repeat(64), keyBytes: hexToBytes(C.epoch_2.key_hex) }],
-    });
+    const keyring = await keyStoreFor(author.pubkeyHex, { dbName });
     const server = await sealedServerRows(author, keyring);
     const workspaceKey = `e1-purge-${dbCounter++}`;
     const db = openWorkspaceDb(workspaceKey);
@@ -832,7 +824,7 @@ describe('E1 materialisation', () => {
     await decryptAll();
     await keyring.lock();
     await db.tasks.update(server.rawTask.id, { e1_state: 'decrypted', title: `task ${CANARY}`, e1_reader: author.pubkeyHex });
-    const restarted = createE1KeyStore({ dbName });
+    const restarted = makeCustodyStore({ dbName });
     resetE1WorkerPassForTests();
     await runE1PassAfterMaterialization({ session: { npub: author.npub }, currentWorkspace: { workspaceId: WS } }, { env: { VITE_E1_PILOT: '1' }, keyring: restarted, db });
     expect(JSON.stringify(await db.tasks.toArray())).not.toContain(CANARY);
@@ -842,7 +834,7 @@ describe('E1 materialisation', () => {
     await decryptAll();
     const next = makeSigner();
     resetE1WorkerPassForTests();
-    await runE1PassAfterMaterialization({ session: { npub: next.npub }, currentWorkspace: { workspaceId: WS } }, { env: {}, keyring: createE1KeyStore({ dbName }), db });
+    await runE1PassAfterMaterialization({ session: { npub: next.npub }, currentWorkspace: { workspaceId: WS } }, { env: {}, keyring: makeCustodyStore({ dbName }), db });
     await assertPurged();
 
     // Sign-out: every known expected workspace is purged and in-memory keys are forgotten.
@@ -850,7 +842,8 @@ describe('E1 materialisation', () => {
     const purged = await purgeE1PlaintextForStoreSignOut({ session: { npub: author.npub }, currentWorkspace: { workspaceId: WS, workspaceKey } }, { keyring, openDb: createWorkspaceDb });
     expect(purged).toBe(2);
     await assertPurged();
-    await expect(keyring.withEpochKey(WS, '2', C.epoch_2.key_id, () => 'x')).rejects.toMatchObject({ code: 'keyring_locked' });
+    await expect(keyring.getActiveEpoch(WS)).rejects.toMatchObject({ code: 'keyring_locked' });
+    await expect(keyring.openContent({ workspace_uuid: WS, epoch: '1' })).rejects.toMatchObject({ code: 'keyring_locked' });
   });
 
   it('the service worker caches only the same-origin app shell and build assets, never API content', async () => {

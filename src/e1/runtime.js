@@ -34,10 +34,11 @@ export async function resolveE1WriteMode(context = {}, { env, store } = {}) {
     throw new E1Refusal('unsupported_crypto_capability', 'This workspace is encrypted and this version of the app cannot write to it. Your draft has been kept.');
   }
   await keys.ensureIdentity(sessionIdentityHex(context.sessionNpub));
-  // Readiness: locked custody, an observed-only workspace or an absent active key all refuse.
-  await keys.getActiveEpoch(context.workspaceId).catch((error) => {
-    if (error?.code === 'keyring_locked') throw new E1Refusal('keyring_locked', 'Unlock this workspace on this device to send. Your draft has been kept.');
-    throw new E1Refusal('missing_epoch_key', 'This device cannot write to this encrypted workspace yet. Your draft has been kept.');
-  });
+  // Readiness: locked custody, an observed-only workspace, a fenced/paused policy
+  // or an absent active key all refuse.
+  const status = await keys.status(context.workspaceId).catch(() => ({ state: 'verify_failed' }));
+  if (status.state === 'locked') throw new E1Refusal('keyring_locked', 'Unlock this workspace on this device to send. Your draft has been kept.');
+  if (status.state === 'fenced') throw new E1Refusal('authority_changed', 'This encrypted workspace is paused until a key holder rotates its key. Your draft has been kept.');
+  if (status.state !== 'unlocked') throw new E1Refusal('missing_epoch_key', 'This device cannot write to this encrypted workspace yet. Your draft has been kept.');
   return { encrypted: true, keyring: keys };
 }
