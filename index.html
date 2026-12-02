@@ -1023,7 +1023,7 @@
                   </div>
                   <div class="connect-workspace-list" data-testid="connect-pg-workspace-list">
                     <template x-for="ws in $store.chat.connectWorkspaces" :key="ws.workspaceId || ws.workspace_id || ws.identity?.workspace_id || ws.workspace_owner_npub || ws.workspaceOwnerNpub">
-                      <button type="button" class="connect-workspace-row" data-testid="connect-pg-workspace-row" @click="$store.chat.connectSelectWorkspace(ws)" x-show="!$store.chat.connectWorkspacesBusy" :disabled="$store.chat.connectCreatingWorkspace" :aria-label="`Open ${ws.name || 'Untitled workspace'}`">
+                      <button type="button" class="connect-workspace-row" data-testid="connect-pg-workspace-row" :data-workspace-id="ws.workspaceId || ws.workspace_id || ws.identity?.workspace_id || null" @click="$store.chat.connectSelectWorkspace(ws)" x-show="!$store.chat.connectWorkspacesBusy" :disabled="$store.chat.connectCreatingWorkspace" :aria-label="`Open ${ws.name || 'Untitled workspace'}`">
                         <span class="connect-workspace-name" x-text="ws.name || 'Untitled workspace'"></span><small x-show="ws.appNpub" x-text="`Registered app: ${ws.appNpub}`"></small>
                         <span class="connect-workspace-meta" x-text="ws.description || $store.chat.getShortNpub(ws.workspace_owner_npub || ws.workspaceOwnerNpub || '')"></span>
                       </button>
