@@ -394,6 +394,7 @@
         <button
           type="button"
           class="brand-lockup brand-lockup-button"
+          data-testid="command-palette-open"
           :class="{ 'brand-lockup-clickable': $store.chat.isLoggedIn }"
           @click="if ($store.chat.isLoggedIn) $store.chat.openCommandPalette()"
           :aria-label="$store.chat.isLoggedIn ? 'Open command palette' : 'Ambulando'"
@@ -580,7 +581,7 @@
           <button type="button" @click="$store.chat.syncNow()">Full sync</button>
           <button type="button" x-show="!$store.chat.isTowerPgMode" @click="$store.chat.openPendingWritesModal()">Pending Writes</button>
           <button type="button" @click="$store.chat.showAvatarMenu = false; $store.chat.navigateTo('settings'); $store.chat.openSettingsTab('apps')">App Management</button>
-          <button type="button" @click="$store.chat.openManageWorkspace()">Manage Workspace</button>
+          <button type="button" data-testid="manage-workspace-open" @click="$store.chat.openManageWorkspace()">Manage Workspace</button>
           <button type="button" @click="$store.chat.showAvatarMenu = false; $store.chat.navigateTo('settings'); $store.chat.openSettingsTab('deck')">Settings</button>
           <button type="button" @click="$store.chat.showAvatarMenu = false; $store.chat.navigateTo('settings'); $store.chat.openSettingsTab('connection')">Connection &amp; Diagnostics</button>
           <button type="button" @click="$store.chat.logout()">Log out</button>
@@ -1681,7 +1682,7 @@
             </button>
 
             <div class="sidebar-workspace-popover" x-show="$store.chat.showWorkspaceSwitcherMenu" x-cloak @click.outside="$store.chat.closeWorkspaceSwitcherMenu()">
-              <button type="button" class="sidebar-workspace-option" @click="$store.chat.openManageWorkspace()" :disabled="$store.chat.isWorkspaceSwitching">Manage Workspace</button>
+              <button type="button" class="sidebar-workspace-option" data-testid="manage-workspace-open" @click="$store.chat.openManageWorkspace()" :disabled="$store.chat.isWorkspaceSwitching">Manage Workspace</button>
               <div class="sidebar-workspace-popover-header">
                 <strong>Switch workspace</strong>
                 <span x-text="$store.chat.knownWorkspaces.length + ' available'"></span>
@@ -3684,6 +3685,7 @@
                   <button
                     type="button"
                     class="task-copy-btn task-save-btn"
+                    data-testid="task-save"
                     x-show="$store.chat.isTaskDetailEditing() && (!$store.chat.isTowerPgMode || $store.chat.taskDraftDirty)"
                     @click="$store.chat.saveEditingTask()"
                     :disabled="$store.chat.taskDetailSaving || $store.chat.containsInlineImageUploadToken($store.chat.editingTask?.description)"
@@ -3873,6 +3875,7 @@
                       <button
                         type="button"
                         class="task-desc-toggle"
+                        data-testid="task-description-edit"
                         x-show="!$store.chat.taskDescriptionEditing"
                         :disabled="!$store.chat.canEnterTaskDescriptionEdit() || $store.chat.taskDescriptionEntryPending"
                         @click="$store.chat.editTaskDescription($event)"
@@ -3891,6 +3894,7 @@
                         <template x-if="$store.chat.taskDescriptionEditing && $store.chat.isTaskDetailEditing()">
                           <div
                             class="task-rich-editor chat-post-markdown"
+                            data-testid="task-description-input"
                             x-init="$nextTick(() => $store.chat.mountTaskRichDescriptionEditor($el))"
                             x-effect="$store.chat.editingTask?.record_id; $store.chat.editingTask?.description; $nextTick(() => $store.chat.mountTaskRichDescriptionEditor($el))"
                             @input="$store.chat.handleMentionInput($event.target.closest('.ProseMirror'), $event)"
@@ -5082,7 +5086,7 @@
                 <div class="canvas-chat-origin" x-show="$store.chat.canvasChatEmbedded && $store.chat.canvasChatOrigin" x-cloak>
                   <a class="mention-pill canvas-reference-pill" :href="$store.chat.canvasChatOriginReference()?.url" target="_blank" rel="noopener noreferrer" x-text="$store.chat.canvasChatOriginReference()?.label" aria-label="Message Canvas origin"></a>
                 </div>
-                <p class="thread-composer-status" data-testid="e1-composer-locked" x-show="$store.chat.e1ComposerLocked" x-cloak role="status">This encrypted workspace is locked or not shared with you on this device. Unlock it, or ask a key holder for access in Members.</p>
+                <p class="thread-composer-status" data-testid="e1-composer-locked" x-show="$store.chat.e1ComposerLocked" x-cloak role="status">This encrypted workspace is locked or not shared with you on this device. Unlock it in Settings › Encryption, or ask a key holder for access.</p>
                 <div class="thread-composer-body">
                   <div
                     class="chat-input"
@@ -5327,7 +5331,7 @@
                     <button type="button" class="doc-actions-delete" @click="$store.chat.deleteCurrentDirectory(); open = false">Delete folder</button>
                   </div>
                 </div>
-                <button type="button" class="docs-new-doc-btn" @click="$store.chat.openNewDocModal('doc')" title="New document" aria-label="New document">
+                <button type="button" class="docs-new-doc-btn" data-testid="new-doc-button" @click="$store.chat.openNewDocModal('doc')" title="New document" aria-label="New document">
                   <span aria-hidden="true">+</span>
                   <span>Doc</span>
                 </button>
@@ -5605,6 +5609,7 @@
                       <button
                         type="button"
                         class="doc-mode-chip"
+                        data-testid="doc-edit-toggle"
                         :class="{ 'doc-mode-chip-active': $store.chat.docEditAccessState === 'editing' }"
                         :disabled="$store.chat.docEditAccessState === 'acquiring'
                           || $store.chat.docEditAccessState === 'recovery_available'
@@ -5801,7 +5806,7 @@
                       <h1 class="doc-title-display" x-text="$store.chat.docEditorTitle || 'Untitled document'" @click="$store.chat.startDocTitleEdit()"></h1>
                     </template>
                     <template x-if="$store.chat.docEditingTitle">
-                      <input class="doc-title-input" type="text" x-model="$store.chat.docEditorTitle" @blur="$store.chat.finishDocTitleEdit()" @keydown.enter.prevent="$store.chat.finishDocTitleEdit()" />
+                      <input class="doc-title-input" data-testid="doc-title-input" type="text" x-model="$store.chat.docEditorTitle" @blur="$store.chat.finishDocTitleEdit()" @keydown.enter.prevent="$store.chat.finishDocTitleEdit()" />
                     </template>
                   </div>
                   <button
@@ -5883,6 +5888,7 @@
                       <template x-if="$store.chat.docEditorMode === 'rich'">
                         <div
                           class="doc-rich-editor"
+                          data-testid="doc-body-input"
                           x-show="$store.chat.docRichEditorLoadState === 'ready'"
                           x-init="$nextTick(() => $store.chat.mountDocRichEditor($el))"
                           x-effect="$store.chat.docEditorMode; $store.chat.selectedDocument?.version; $store.chat.observeSelectedDocAuthoritativeVersion(); if ($store.chat.docEditorMode === 'rich') $nextTick(() => $store.chat.mountDocRichEditor($el))"
@@ -6599,6 +6605,7 @@
                   <span x-text="$store.chat.newDocModalType === 'folder' ? 'Folder name' : 'Document title'"></span>
                   <input
                     class="new-doc-modal-input"
+                    data-testid="new-doc-title-input"
                     type="text"
                     :placeholder="$store.chat.newDocModalType === 'folder' ? 'Folder name' : 'Document title'"
                     x-model="$store.chat.newDocModalTitle"
@@ -6673,7 +6680,7 @@
               </div>
               <div class="new-doc-modal-actions">
                 <button type="button" class="btn-cancel" :disabled="$store.chat.newDocModalSubmitting" @click="$store.chat.closeNewDocModal()">Cancel</button>
-                <button type="button" class="btn-confirm" :disabled="$store.chat.newDocModalSubmitting || !$store.chat.newDocModalTitle.trim() || !$store.chat.newDocModalScopeId || ($store.chat.isTowerPgMode && $store.chat.newDocModalType !== 'folder' && !$store.chat.newDocModalChannelId)" @click="$store.chat.confirmNewDocModal()" x-text="$store.chat.newDocModalSubmitting ? 'Creating…' : 'Create'"></button>
+                <button type="button" class="btn-confirm" data-testid="new-doc-submit" :disabled="$store.chat.newDocModalSubmitting || !$store.chat.newDocModalTitle.trim() || !$store.chat.newDocModalScopeId || ($store.chat.isTowerPgMode && $store.chat.newDocModalType !== 'folder' && !$store.chat.newDocModalChannelId)" @click="$store.chat.confirmNewDocModal()" x-text="$store.chat.newDocModalSubmitting ? 'Creating…' : 'Create'"></button>
               </div>
             </div>
           </div>
@@ -8038,6 +8045,7 @@
               <button x-show="$store.chat.canAdminWorkspace" class="settings-tab" :class="{ active: $store.chat.settingsTab === 'workspace' }" @click="$store.chat.openSettingsTab('workspace')" :aria-current="$store.chat.settingsTab === 'workspace' ? 'page' : null">Workspace</button>
               <button x-show="$store.chat.canAccessScopeSettings" class="settings-tab" :class="{ active: $store.chat.settingsTab === 'scopes' }" @click="$store.chat.openSettingsTab('scopes')" :aria-current="$store.chat.settingsTab === 'scopes' ? 'page' : null">Scopes &amp; Channels</button>
               <button x-show="$store.chat.canAdminWorkspace" class="settings-tab" :class="{ active: $store.chat.settingsTab === 'sharing' }" @click="$store.chat.openSettingsTab('sharing')" :aria-current="$store.chat.settingsTab === 'sharing' ? 'page' : null">Groups &amp; Members</button>
+              <button x-show="$store.chat.e1PilotEnabled && $store.chat.e1WorkspaceEncrypted" x-cloak class="settings-tab" data-testid="settings-tab-encryption" :class="{ active: $store.chat.settingsTab === 'encryption' }" @click="$store.chat.openSettingsTab('encryption')" :aria-current="$store.chat.settingsTab === 'encryption' ? 'page' : null">Encryption</button>
               <button x-show="$store.chat.isTowerPgMode" class="settings-tab" :class="{ active: $store.chat.settingsTab === 'permissions' }" @click="$store.chat.openSettingsTab('permissions')" :aria-current="$store.chat.settingsTab === 'permissions' ? 'page' : null">Permissions</button>
               <button class="settings-tab" :class="{ active: $store.chat.settingsTab === 'apps' }" @click="$store.chat.openSettingsTab('apps')" :aria-current="$store.chat.settingsTab === 'apps' ? 'page' : null">Apps &amp; Integrations</button>
               <button x-show="false" x-cloak class="settings-tab" :class="{ active: $store.chat.settingsTab === 'schedules' }" @click="$store.chat.openSettingsTab('schedules')">Schedules</button>
@@ -9981,6 +9989,90 @@
           </section>
           </div>
 
+          <div class="settings-tab-content" x-show="$store.chat.settingsTab === 'encryption'" x-cloak data-testid="settings-encryption">
+              <section class="access-card e1-access-card" x-show="$store.chat.e1PilotEnabled && $store.chat.e1WorkspaceEncrypted" x-cloak aria-label="Encryption" data-testid="e1-access-card" :data-workspace-id="$store.chat.currentWorkspace?.workspaceId || ''"
+                x-effect="$store.chat.currentWorkspace?.workspaceId; $store.chat.settingsTab === 'encryption' && $store.chat.refreshE1WorkspaceStatus()">
+                <div class="access-panel-header">
+                  <div>
+                    <h3>Encryption</h3>
+                    <p>Only devices that hold this workspace key can read its messages, tasks and documents. Any member who holds the key and may invite can share it.</p>
+                  </div>
+                  <span class="access-badge access-badge-info" data-testid="e1-status" x-text="({ unlocked: 'Key held on this device', locked: 'Locked on this device', missing_key: 'No key on this device', fenced: 'Paused', verify_failed: 'Could not verify' })[$store.chat.e1CurrentStatus?.state] || 'Checking…'"></span>
+                </div>
+                <p class="access-alert access-alert-error" role="alert" x-show="$store.chat.e1SecurityAlert" x-text="$store.chat.e1SecurityAlert"></p>
+                <p role="status" x-show="$store.chat.e1PanelBusy">Working…</p>
+                <p class="access-help" data-testid="e1-unsupported" x-text="$store.chat.e1UnsupportedSummary"></p>
+                <p class="access-alert" role="status" data-testid="e1-pending-change" x-show="$store.chat.e1CurrentStatus?.pending_candidate_id">A key change was not confirmed by the server. It is kept on this device; retry it before making other key changes.</p>
+                <p class="access-alert access-alert-error" role="alert" x-show="$store.chat.e1PanelError" x-text="$store.chat.e1PanelError"></p>
+                <p class="access-alert access-alert-success" role="status" data-testid="e1-notice" x-show="$store.chat.e1PanelNotice" x-text="$store.chat.e1PanelNotice"></p>
+                <div class="access-inline-row">
+                  <button type="button" class="btn-secondary btn-compact" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.syncE1Access()" data-testid="e1-sync">Check access</button>
+                  <button type="button" class="btn-secondary btn-compact" x-show="$store.chat.e1CurrentStatus?.state === 'locked'" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.unlockE1Workspaces()" data-testid="e1-unlock">Unlock</button>
+                  <button type="button" class="btn-secondary btn-compact" x-show="$store.chat.e1CurrentStatus?.state === 'unlocked'" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.lockE1Workspaces()" data-testid="e1-lock">Lock on this device</button>
+                  <button type="button" class="btn-secondary btn-compact" x-show="$store.chat.e1CurrentStatus?.state === 'unlocked' && $store.chat.canAdminWorkspace" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.previewE1KeyRotation()" data-testid="e1-rotate">Rotate key…</button>
+                  <button type="button" class="btn-secondary btn-compact" x-show="$store.chat.e1CurrentStatus?.pending_candidate_id" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.retryE1PendingChange()" data-testid="e1-retry">Retry unconfirmed change</button>
+                </div>
+                <button type="button" class="btn-secondary btn-compact" x-show="$store.chat.e1PendingRollGrants > 0" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.retryE1PendingChange()" data-testid="e1-retry-sharing" x-text="`Retry sharing new key (${$store.chat.e1PendingRollGrants})`"></button>
+                <div class="e1-rotation-preview" x-show="$store.chat.e1RotationPreview" x-cloak data-testid="e1-rotation-preview">
+                  <p><strong>Rotate the workspace key?</strong> New items will use a new key. People removed from the workspace cannot read them.</p>
+                  <p>Receives the new key from this device:</p>
+                  <ul data-testid="e1-rotation-recipients"><template x-for="pubkey in $store.chat.e1RotationPreview?.recipients || []" :key="pubkey"><li><code x-text="$store.chat.e1PubkeyLabel(pubkey)"></code></li></template></ul>
+                  <p x-show="!($store.chat.e1RotationPreview?.recipients || []).length">Nobody else. Only this device will hold the new key.</p>
+                  <p x-show="($store.chat.e1RotationPreview?.unverifiedMembers || []).length">Will <strong>not</strong> receive it from this device, because you have not verified them. A key holder who verified them can use Share current key afterwards:</p>
+                  <ul data-testid="e1-rotation-unverified"><template x-for="pubkey in $store.chat.e1RotationPreview?.unverifiedMembers || []" :key="pubkey"><li><code x-text="$store.chat.e1PubkeyLabel(pubkey)"></code></li></template></ul>
+                  <div class="access-inline-row">
+                    <button type="button" class="btn-primary btn-compact" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.rotateE1Key()" data-testid="e1-rotate-confirm">Rotate now</button>
+                    <button type="button" class="btn-secondary btn-compact" @click="$store.chat.cancelE1KeyRotation()">Cancel</button>
+                  </div>
+                </div>
+                <details class="e1-reshare" x-show="$store.chat.e1CurrentStatus?.state === 'unlocked'" @toggle="$el.open && $store.chat.loadE1ReshareCandidates()" data-testid="e1-reshare">
+                  <summary>Share current key with a verified member who missed a rotation</summary>
+                  <ul class="access-member-list"><template x-for="pubkey in $store.chat.e1ReshareCandidates" :key="pubkey"><li class="access-member-row" data-testid="e1-reshare-item" :data-recipient-npub="$store.chat.e1PubkeyLabel(pubkey)"><code class="access-member-npub" x-text="$store.chat.e1PubkeyLabel(pubkey)"></code><button type="button" class="btn-secondary btn-compact" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.shareE1CurrentKeyWith(pubkey)" data-testid="e1-share-current-key">Share current key</button></li></template></ul>
+                </details>
+
+                <form class="access-inline-form" x-show="$store.chat.e1CurrentStatus?.state === 'unlocked'" @submit.prevent="$store.chat.e1InviteMember()" data-testid="e1-invite-form">
+                  <label class="access-label" for="e1-invite-npub">Share the workspace key with a member</label>
+                  <div class="access-inline-row">
+                    <input id="e1-invite-npub" data-testid="e1-invite-npub" class="new-group-input" type="text" autocomplete="off" spellcheck="false" placeholder="npub1…" x-model="$store.chat.e1InviteNpub" :disabled="$store.chat.e1PanelBusy" />
+                    <button type="submit" class="btn-primary btn-compact" data-testid="e1-invite-submit" :disabled="$store.chat.e1PanelBusy || !$store.chat.e1InviteNpub">Create invite link</button>
+                  </div>
+                  <p class="access-help">People are added as members if needed. Add an agent through Agent Connect first. Send the link privately; nobody can read anything until you confirm them below.</p>
+                </form>
+                <div class="access-inline-row" x-show="$store.chat.e1InviteLink">
+                  <input class="new-group-input" type="text" readonly :value="$store.chat.e1InviteLink" aria-label="Invite link" data-testid="e1-invite-link" @focus="$el.select()" />
+                  <button type="button" class="btn-secondary btn-compact" @click="navigator.clipboard?.writeText($store.chat.e1InviteLink)">Copy</button>
+                </div>
+
+                <div class="e1-pending-access" x-show="$store.chat.e1CurrentStatus?.state === 'unlocked'">
+                  <div class="access-inline-row">
+                    <strong>Waiting for confirmation</strong>
+                    <button type="button" class="btn-secondary btn-compact" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.refreshE1PendingAccess()" data-testid="e1-refresh-pending">Refresh</button>
+                  </div>
+                  <label class="access-label"><input type="checkbox" data-testid="e1-share-history" x-model="$store.chat.e1ShareHistory" /> Share earlier messages, tasks and documents</label>
+                  <ul class="access-member-list" aria-label="Pending encrypted access">
+                    <template x-for="item in $store.chat.e1PendingAccess" :key="item.invitationUuid">
+                      <li class="access-member-row" data-testid="e1-pending-item" :data-recipient-npub="$store.chat.e1PubkeyLabel(item.recipientPubkey)">
+                        <code class="access-member-npub" x-text="$store.chat.e1PubkeyLabel(item.recipientPubkey)"></code>
+                        <span x-show="!item.proofEvent">Has not opened the invite yet</span>
+                        <button type="button" class="btn-primary btn-compact" x-show="item.proofEvent" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.confirmE1PendingAccess(item)" data-testid="e1-confirm-access">Confirm and share</button>
+                      </li>
+                    </template>
+                  </ul>
+                </div>
+
+                <details class="e1-recovery">
+                  <summary>Recovery backup</summary>
+                  <p class="access-help">A passphrase-protected backup lets you restore this workspace key on a new device. Keep it separate from the passphrase.</p>
+                  <div class="access-inline-row">
+                    <input class="new-group-input" type="password" autocomplete="new-password" placeholder="Passphrase (12+ characters)" data-testid="e1-backup-passphrase" x-model="$store.chat.e1BackupPassphrase" aria-label="Backup passphrase" />
+                    <button type="button" class="btn-secondary btn-compact" x-show="$store.chat.e1CurrentStatus?.state === 'unlocked'" :disabled="$store.chat.e1PanelBusy || ($store.chat.e1BackupPassphrase || '').length < 12" @click="$store.chat.exportE1RecoveryBackup()" data-testid="e1-export-backup">Create backup</button>
+                  </div>
+                  <textarea class="new-group-input" rows="3" readonly data-testid="e1-backup-text" x-show="$store.chat.e1BackupText" :value="$store.chat.e1BackupText" aria-label="Recovery backup" @focus="$el.select()"></textarea>
+                  <textarea class="new-group-input" rows="3" data-testid="e1-restore-text" placeholder="Paste a recovery backup to restore it on this device" x-model="$store.chat.e1RestoreText" aria-label="Restore recovery backup"></textarea>
+                  <button type="button" class="btn-secondary btn-compact" :disabled="$store.chat.e1PanelBusy || !$store.chat.e1RestoreText || ($store.chat.e1BackupPassphrase || '').length < 12" @click="$store.chat.restoreE1RecoveryBackup()" data-testid="e1-restore-backup">Restore backup</button>
+                </details>
+              </section>
+          </div>
           <div class="settings-tab-content" x-show="$store.chat.canAdminWorkspace && $store.chat.settingsTab === 'sharing'">
           <div class="access-settings" data-testid="groups-members-access">
             <header class="access-settings-header">
@@ -10059,71 +10151,7 @@
               </form>
               <p class="access-alert access-alert-success" role="status" x-show="$store.chat.pgWorkspaceMemberAddNotice" x-text="$store.chat.pgWorkspaceMemberAddNotice"></p>
 
-              <section class="access-card e1-access-card" x-show="$store.chat.e1PilotEnabled && $store.chat.e1WorkspaceEncrypted" x-cloak aria-label="Encryption" data-testid="e1-access-card" :data-workspace-id="$store.chat.currentWorkspace?.workspaceId || ''"
-                x-effect="$store.chat.currentWorkspace?.workspaceId; $store.chat.sharingSection === 'members' && $store.chat.refreshE1WorkspaceStatus()">
-                <div class="access-panel-header">
-                  <div>
-                    <h3>Encryption</h3>
-                    <p>Only devices that hold this workspace key can read its messages, tasks and documents. Any member who holds the key and may invite can share it.</p>
-                  </div>
-                  <span class="access-badge access-badge-info" data-testid="e1-status" x-text="({ unlocked: 'Key held on this device', locked: 'Locked on this device', missing_key: 'No key on this device', fenced: 'Paused', verify_failed: 'Could not verify' })[$store.chat.e1CurrentStatus?.state] || 'Checking…'"></span>
-                </div>
-                <p class="access-alert access-alert-error" role="alert" x-show="$store.chat.e1SecurityAlert" x-text="$store.chat.e1SecurityAlert"></p>
-                <p role="status" x-show="$store.chat.e1PanelBusy">Working…</p>
-                <p class="access-help" data-testid="e1-unsupported" x-text="$store.chat.e1UnsupportedSummary"></p>
-                <p class="access-alert" role="status" data-testid="e1-pending-change" x-show="$store.chat.e1CurrentStatus?.pending_candidate_id">A key change was not confirmed by the server. It is kept on this device; retry it before making other key changes.</p>
-                <p class="access-alert access-alert-error" role="alert" x-show="$store.chat.e1PanelError" x-text="$store.chat.e1PanelError"></p>
-                <p class="access-alert access-alert-success" role="status" x-show="$store.chat.e1PanelNotice" x-text="$store.chat.e1PanelNotice"></p>
-                <div class="access-inline-row">
-                  <button type="button" class="btn-secondary btn-compact" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.syncE1Access()" data-testid="e1-sync">Check access</button>
-                  <button type="button" class="btn-secondary btn-compact" x-show="$store.chat.e1CurrentStatus?.state === 'locked'" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.unlockE1Workspaces()" data-testid="e1-unlock">Unlock</button>
-                  <button type="button" class="btn-secondary btn-compact" x-show="$store.chat.e1CurrentStatus?.state === 'unlocked'" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.lockE1Workspaces()" data-testid="e1-lock">Lock on this device</button>
-                  <button type="button" class="btn-secondary btn-compact" x-show="$store.chat.e1CurrentStatus?.state === 'unlocked' && $store.chat.canAdminWorkspace" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.rotateE1Key()" data-testid="e1-rotate">Rotate key</button>
-                  <button type="button" class="btn-secondary btn-compact" x-show="$store.chat.e1CurrentStatus?.pending_candidate_id" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.retryE1PendingChange()" data-testid="e1-retry">Retry unconfirmed change</button>
-                </div>
 
-                <form class="access-inline-form" x-show="$store.chat.e1CurrentStatus?.state === 'unlocked'" @submit.prevent="$store.chat.e1InviteMember()" data-testid="e1-invite-form">
-                  <label class="access-label" for="e1-invite-npub">Share the workspace key with a member</label>
-                  <div class="access-inline-row">
-                    <input id="e1-invite-npub" data-testid="e1-invite-npub" class="new-group-input" type="text" autocomplete="off" spellcheck="false" placeholder="npub1…" x-model="$store.chat.e1InviteNpub" :disabled="$store.chat.e1PanelBusy" />
-                    <button type="submit" class="btn-primary btn-compact" data-testid="e1-invite-submit" :disabled="$store.chat.e1PanelBusy || !$store.chat.e1InviteNpub">Create invite link</button>
-                  </div>
-                  <p class="access-help">People are added as members if needed. Add an agent through Agent Connect first. Send the link privately; nobody can read anything until you confirm them below.</p>
-                </form>
-                <div class="access-inline-row" x-show="$store.chat.e1InviteLink">
-                  <input class="new-group-input" type="text" readonly :value="$store.chat.e1InviteLink" aria-label="Invite link" data-testid="e1-invite-link" @focus="$el.select()" />
-                  <button type="button" class="btn-secondary btn-compact" @click="navigator.clipboard?.writeText($store.chat.e1InviteLink)">Copy</button>
-                </div>
-
-                <div class="e1-pending-access" x-show="$store.chat.e1CurrentStatus?.state === 'unlocked'">
-                  <div class="access-inline-row">
-                    <strong>Waiting for confirmation</strong>
-                    <button type="button" class="btn-secondary btn-compact" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.refreshE1PendingAccess()" data-testid="e1-refresh-pending">Refresh</button>
-                  </div>
-                  <label class="access-label"><input type="checkbox" data-testid="e1-share-history" x-model="$store.chat.e1ShareHistory" /> Share earlier messages, tasks and documents</label>
-                  <ul class="access-member-list" aria-label="Pending encrypted access">
-                    <template x-for="item in $store.chat.e1PendingAccess" :key="item.invitationUuid">
-                      <li class="access-member-row" data-testid="e1-pending-item" :data-recipient-npub="$store.chat.e1PubkeyLabel(item.recipientPubkey)">
-                        <code class="access-member-npub" x-text="$store.chat.e1PubkeyLabel(item.recipientPubkey)"></code>
-                        <span x-show="!item.proofEvent">Has not opened the invite yet</span>
-                        <button type="button" class="btn-primary btn-compact" x-show="item.proofEvent" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.confirmE1PendingAccess(item)" data-testid="e1-confirm-access">Confirm and share</button>
-                      </li>
-                    </template>
-                  </ul>
-                </div>
-
-                <details class="e1-recovery">
-                  <summary>Recovery backup</summary>
-                  <p class="access-help">A passphrase-protected backup lets you restore this workspace key on a new device. Keep it separate from the passphrase.</p>
-                  <div class="access-inline-row">
-                    <input class="new-group-input" type="password" autocomplete="new-password" placeholder="Passphrase (12+ characters)" data-testid="e1-backup-passphrase" x-model="$store.chat.e1BackupPassphrase" aria-label="Backup passphrase" />
-                    <button type="button" class="btn-secondary btn-compact" x-show="$store.chat.e1CurrentStatus?.state === 'unlocked'" :disabled="$store.chat.e1PanelBusy || ($store.chat.e1BackupPassphrase || '').length < 12" @click="$store.chat.exportE1RecoveryBackup()" data-testid="e1-export-backup">Create backup</button>
-                  </div>
-                  <textarea class="new-group-input" rows="3" readonly data-testid="e1-backup-text" x-show="$store.chat.e1BackupText" :value="$store.chat.e1BackupText" aria-label="Recovery backup" @focus="$el.select()"></textarea>
-                  <textarea class="new-group-input" rows="3" data-testid="e1-restore-text" placeholder="Paste a recovery backup to restore it on this device" x-model="$store.chat.e1RestoreText" aria-label="Restore recovery backup"></textarea>
-                  <button type="button" class="btn-secondary btn-compact" :disabled="$store.chat.e1PanelBusy || !$store.chat.e1RestoreText || ($store.chat.e1BackupPassphrase || '').length < 12" @click="$store.chat.restoreE1RecoveryBackup()" data-testid="e1-restore-backup">Restore backup</button>
-                </details>
-              </section>
 
               <div class="access-toolbar">
                 <label class="access-search">

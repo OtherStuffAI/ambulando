@@ -10,6 +10,8 @@ vi.mock('../src/auth/nostr.js', async (importOriginal) => ({
 
 vi.mock('../src/api.js', async (importOriginal) => ({
   ...(await importOriginal()),
+  getTowerPgE1State: vi.fn(async () => ({ policies: net.created.slice(0, 1).map((body) => body.policy_event) })),
+  getTowerPgWorkspaceDescriptor: vi.fn(async (workspaceId) => ({ identity: { workspace_id: workspaceId }, capabilities: ['pg_workspace_sync', 'workspace_e1_v1'], e1: { mode: 'encrypted_active' } })),
   createTowerPgEncryptedWorkspace: vi.fn(async (body) => {
     net.created.push(body);
     return {
@@ -130,6 +132,30 @@ describe('existing-app encrypted workspace UI', () => {
     expect(store.connectWithPgDescriptor).toHaveBeenCalledTimes(1);
   });
 
+  it('a genesis 409 race is reconciled from server state and the workspace still opens', async () => {
+    const api = await import('../src/api.js');
+    api.createTowerPgEncryptedWorkspace.mockImplementationOnce(async (body) => { net.created.push(body); throw Object.assign(new Error('conflict'), { status: 409, code: 'record_id_conflict' }); });
+    const store = makeStore({
+      session: { npub: nip19.npubEncode(net.identity.pubkeyHex) },
+      connectHostUrl: 'https://tower.example',
+      connectWithPgDescriptor: vi.fn(async () => ({})),
+    });
+    await store.connectCreateEncryptedWorkspace();
+    expect(store.connectWorkspacesError).toBeFalsy();
+    expect(api.getTowerPgWorkspaceDescriptor).toHaveBeenCalledWith(net.created[0].workspace_id, expect.any(Object));
+    expect(store.connectWithPgDescriptor).toHaveBeenCalledTimes(1);
+    expect(await getE1KeyStore().status(net.created[0].workspace_id)).toMatchObject({ state: 'unlocked', pending_candidate_id: null });
+  });
+
+  it('rotation is two steps: the first click only previews', async () => {
+    const store = makeStore();
+    store.previewE1KeyRotation = vi.fn(async () => { store.e1RotationPreview = { recipients: [], unverifiedMembers: [] }; });
+    await store.rotateE1Key();
+    expect(store.previewE1KeyRotation).toHaveBeenCalledTimes(1);
+    store.cancelE1KeyRotation();
+    expect(store.e1RotationPreview).toBeNull();
+  });
+
   it('refuses when the signer is not the signed-in account', async () => {
     const store = makeStore({
       session: { npub: nip19.npubEncode(getPublicKey(generateSecretKey())) },
@@ -180,6 +206,10 @@ describe('stable harness hooks (ENC12 selector contract S1-S12)', () => {
       'e1-refresh-pending', 'e1-pending-item', 'e1-share-history', 'e1-confirm-access', 'e1-backup-passphrase', 'e1-backup-text',
       'e1-export-backup', 'e1-restore-text', 'e1-restore-backup', 'e1-unsupported', 'e1-pending-change', 'e1-composer-locked',
       'e1-stale-instruction', 'e1-ask-again', 'e1-verify-failed', 'member-remove', 'global-search-input',
+      'e1-rotation-preview', 'e1-rotation-recipients', 'e1-rotation-unverified', 'e1-rotate-confirm', 'e1-retry-sharing',
+      'e1-reshare', 'e1-reshare-item', 'e1-share-current-key', 'settings-tab-encryption', 'settings-encryption',
+      'command-palette-open', 'task-description-edit', 'doc-title-input', 'new-doc-button', 'new-doc-submit',
+      'manage-workspace-open', 'task-description-input', 'task-save', 'new-doc-title-input', 'doc-edit-toggle', 'doc-body-input', 'e1-notice',
     ]) {
       expect(html, id).toContain(`data-testid="${id}"`);
     }
@@ -197,6 +227,19 @@ describe('stable harness hooks (ENC12 selector contract S1-S12)', () => {
     expect(store.e1RowAttrs({ record_id: 'r3', e1_state: 'verify_failed', sender_npub: 'npub1forged', pg_created_by_actor_npub: 'npub1forged' }))
       .toEqual({ 'data-record-id': 'r3', 'data-e1-state': 'unverifiable', 'data-author-npub': '', 'data-creator-npub': '', 'data-creator-verified': 'false' });
     expect(store.e1RowAttrs({ record_id: 'r4', e1_state: 'locked' })['data-e1-state']).toBe('locked');
+  });
+
+  it('the Encryption settings tab is reachable for non-admin members of an encrypted workspace only', async () => {
+    const { workspaceManagerMixin } = await import('../src/workspace-manager.js');
+    const store = makeStore();
+    Object.defineProperties(store, { normalizeSettingsTab: Object.getOwnPropertyDescriptor(workspaceManagerMixin, 'normalizeSettingsTab') });
+    Object.assign(store, { canAdminWorkspace: false, canAccessScopeSettings: false, workspaceAdvancedOptionsEnabled: false, settingsTab: 'encryption' });
+    store.normalizeSettingsTab();
+    expect(store.settingsTab).toBe('connection');
+    store.e1CurrentState = 'encrypted';
+    store.settingsTab = 'encryption';
+    store.normalizeSettingsTab();
+    expect(store.settingsTab).toBe('encryption');
   });
 
   it('composers lock in an encrypted workspace until the current key is held', () => {

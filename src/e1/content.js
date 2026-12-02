@@ -302,6 +302,7 @@ export async function openE1Record({ family, metadataE1, route, keyring, contain
     const opened = await keyring.openContent({
       workspace_uuid: header.workspace_uuid,
       epoch: header.epoch,
+      key_id: header.key_id,
       containerBytes: bytes,
       expectedContext,
       expectedContentDigest: manifest.content_digest,

@@ -25,7 +25,7 @@ never sends plaintext to a workspace whose state is encrypted or unknown.
 | `purge.js` | Local plaintext custody: lock, sign-out and identity-change purges. |
 | `transport.js` | Typed governance seam for `/encryption` over the tested ENC-03 routes. Operations whose signed API function is not supplied keep refusing. |
 | `governance.js` | Create, invite, accept, confirm access, catch-up sync, manual rotation and retry. Every step is verified by the shared keyring. |
-| `e1-workspace-manager.js` | Store mixin for the existing app UI: Connect create choice, Members > Encryption card, invite banner, lock/unlock, recovery backup. |
+| `e1-workspace-manager.js` | Store mixin for the existing app UI: Connect create choice, Settings › Encryption tab, invite banner, lock/unlock, recovery backup. |
 
 ## Workspace encryption state (H1)
 
@@ -224,11 +224,25 @@ are Tower PG only.
   work, and full-table sweeps run once per custody state, not per bundle.
 - **Cache API.** The app writes no E1 plaintext to it. The service worker caches
   only the same-origin app shell and build assets.
-- **Hosted-web limit.** Custody auto-unlocks on sign-in with an origin-wide,
-  non-extractable device key. Decrypted rows stay in IndexedDB while the same
-  identity remains signed in and unlocked, including across restarts. Anyone
-  with that browser profile and session can read them. Local drafts are
-  user-authored plaintext and are kept.
+- **Hosted-web limits (honest custody scope).**
+  - *One device key per origin.* All identities on a browser profile share one
+    non-extractable device key. The state AAD binds identity, workspace and
+    device id, but any same-origin script can construct that AAD and ask
+    WebCrypto to unprotect. Separation between identities on one profile is
+    policy, not cryptography.
+  - *Local rollback.* The generation floor lives in the same IndexedDB record
+    as the blob. A stale write from another tab is refused (CAS and floor), but
+    someone who can rewrite this profile's storage can roll both back together;
+    that is the local trust domain. The server-side check (a server head behind
+    or forked from the verified head raises a security alert) still applies on
+    the next sync.
+  - *Lock is not a passphrase.* Lock zeroes in-memory keyrings in every realm and
+    purges decrypted rows, but the protected blob stays on disk and the next
+    sign-in auto-unlocks with the device key. Use a recovery backup with a
+    passphrase for off-device protection, and sign out plus clear site data to
+    remove keys from a shared device.
+  - Decrypted rows stay in IndexedDB while the same identity is signed in and
+    unlocked, including across restarts. Local drafts are user plaintext and kept.
 
 ## Key custody and governance
 
@@ -265,7 +279,21 @@ are Tower PG only.
   behind the local head is a security alert.
 - **Rotate and remove.** Removal is the normal membership API, with no forced
   roll. Manual rotation wraps only to verified holders who are still members.
-  Members this device has not verified are reported, never wrapped.
+  - *Preview first.* Before rotating, the holder sees who will receive the new
+    key and which members will not (members this device has not verified).
+  - *Durable delivery.* Roll grants are sealed on the device before the policy
+    POST and delivered idempotently after commit. The holder's next retry, sync
+    or rotation redelivers anything undelivered; a grant for someone no longer a
+    member is dropped.
+  - *Re-share.* A holder who verified a member who missed a rotation can
+    deliberately share the current key with them (`issueEpochRollGrant`, active
+    epoch only). Nobody is shared automatically, and unverified members never
+    block a rotation.
+- **Genesis 409.** A `409 record_id_conflict` on genesis is reconciled from
+  server state: committed means commit, a provably different genesis means
+  discard, and an unreadable state keeps the candidate for retry.
+- **Forks.** A different policy at the verified generation is a security alert,
+  like a server head behind the local one.
 - **Recovery.** A passphrase-protected offline backup in the keyring format is
   restored on a fresh profile, re-bound to the new device, then re-synced. A
   stored floor above the backup refuses it.
@@ -305,7 +333,7 @@ are Tower PG only.
 
 - Connect > New workspace has an "Encrypted workspace (pilot)" choice
   (`VITE_E1_PILOT=1` only). It hides the name and description.
-- Members > Encryption shows the custody state and these actions:
+- Settings › Encryption (a tab every member of an encrypted workspace can open, not only admins) shows the custody state and these actions:
   - check access, lock or unlock, rotate (manage permission), and retry an
     unconfirmed change;
   - create an invite link, then confirm pending access with "Share earlier
@@ -326,7 +354,7 @@ alternative UI.
 |---|---|
 | Create | `connect-create-encrypted` |
 | Invite banner | `e1-join-banner`, `e1-accept-invite`, `e1-check-access` |
-| Encryption card | `e1-access-card[data-workspace-id]`, `e1-status`, `e1-sync`, `e1-unlock`, `e1-lock`, `e1-rotate`, `e1-retry`, `e1-pending-change`, `e1-unsupported` |
+| Encryption tab | `settings-tab-encryption` (Settings navigation), `settings-encryption`, `e1-access-card[data-workspace-id]`, `e1-rotation-preview`, `e1-rotation-recipients`, `e1-rotation-unverified`, `e1-rotate-confirm`, `e1-retry-sharing`, `e1-reshare`, `e1-reshare-item[data-recipient-npub]`, `e1-share-current-key`, `e1-status`, `e1-sync`, `e1-unlock`, `e1-lock`, `e1-rotate`, `e1-retry`, `e1-pending-change`, `e1-unsupported` |
 | Invites and pending access | `e1-invite-form`, `e1-invite-npub`, `e1-invite-submit`, `e1-invite-link`, `e1-refresh-pending`, `e1-pending-item[data-recipient-npub]`, `e1-share-history`, `e1-confirm-access` |
 | Recovery | `e1-backup-passphrase`, `e1-backup-text`, `e1-export-backup`, `e1-restore-text`, `e1-restore-backup` |
 | Rows | messages, replies, thread parents, task cards and rows, task detail and the document editor header carry `data-record-id` |
@@ -343,7 +371,11 @@ Other hooks:
 - `e1-verify-failed`, `e1-stale-instruction` and `e1-ask-again` in message rows;
 - `e1-composer-locked`;
 - `member-remove[data-member-npub]`;
-- `global-search-input` (command palette).
+- `global-search-input` (command palette), opened with `command-palette-open`;
+- navigation: `manage-workspace-open` (avatar menu and sidebar) → `settings-tab-encryption`;
+- tasks: `task-description-edit` → `task-description-input` (rich editor; commit with `task-save`, never on blur or Enter), and the existing `[data-new-task-input]`;
+- documents: `new-doc-button` → `new-doc-title-input` (Enter or `new-doc-submit`); in an open document `doc-title-input` is the title, `doc-edit-toggle` enters edit mode and saves on exit, `doc-body-input` is the rich body (remote autosave after 15 s otherwise);
+- `e1-notice` holds the Encryption card's result message.
 
 The pilot build sets `VITE_E1_PILOT=1`; any other value hides the pilot UI.
 
@@ -356,10 +388,10 @@ The page never receives key material.
 
 | ID | Owner | Need |
 |---|---|---|
-| D1 | Shared keyring (ENC-02) | Synced at Tower `d9e743f` (SDK `ebf40c2b`, keyring `66d3c798`) and integrated as above. Shared gap: `decryptForWorkspace` does not compare the container's `key_id` with the held key for that epoch. AEAD and the signed M still bind it. |
+| D1 | Shared keyring (ENC-02) | Synced at Tower `d9e743f` (SDK `ebf40c2b`, keyring `66d3c798`) and integrated as above. Shared gap: `decryptForWorkspace` does not compare the container's `key_id` with the held key for that epoch. Custody now refuses a container naming the active epoch with a different `key_id`; historical epochs still rely on AEAD and the signed M until the keyring adds the check. |
 | G1 | Backend | Revocation of open SSE streams. Until qualified, encrypted workspaces use pulls only. |
 | G2 | Decision | No new notifications for this milestone: the inviter refreshes pending access and the invitee checks access explicitly. |
-| G3 | Backend | No holder-lineage discovery. A holder sees only grants they issued, so a roll by a holder who did not invite a member skips that member, and the UI reports it. |
+| G3 | Backend | No holder-lineage discovery. A holder sees only grants they issued, so a roll by a holder who did not invite a member skips that member. The rotation preview lists those members before the action, and a holder who verified them can re-share the current key. |
 | G4 | Autopilot (2ab) | Bot join: consume `wm-e1-invite` v1 in the owner control plane, sign the RP as the bot, and fetch the bot's own grants (`GET …/grants?role=recipient`) instead of taking an owner-supplied grant event. |
 | G5 | Decision | Multi-gap re-wrap (`issueEpochRollGrant` for a holder several rolls behind) is unsupported in the pilot. Catch-up works only from the roll grants issued at each roll, verified one generation at a time; otherwise the device stays waiting with a clear message. Recovery uses a fresh backup. The P chain is never skipped. |
 | D2 | Backend (ENC-03) | The tested contract (`tower tmp/docs/handoffs/enc03-api-contract.md`) is not yet independently reviewed or committed. It specifies what this client consumes: `workspace_e1_v1` plus `e1`/`encryption` summaries; `body.e1` on the record routes with the `expected_policy_generation` fence; receipts checked before the epoch check; split `e1_receipts`; `POST …/encryption/instructions` (body `{ i_event }`, confirmed against the route); `GET …/encryption/receipts/:operationUuid`; the JSON `body.base64_data` document body read (confirmed live); and storage container guards. API guard defects are being repaired by the backend owner. |

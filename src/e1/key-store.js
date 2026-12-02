@@ -483,8 +483,13 @@ export function createE1KeyStore({
     },
 
     /** Opens one container with the held key for its epoch; the signed digest is mandatory. */
-    async openContent({ workspace_uuid: workspaceId, epoch, containerBytes, expectedContext, expectedContentDigest }) {
+    async openContent({ workspace_uuid: workspaceId, epoch, key_id: keyId = '', containerBytes, expectedContext, expectedContentDigest }) {
       const keyring = await requireKeyring(workspaceId);
+      // Hygiene (G6): a container naming the active epoch must name the held active key id.
+      const held = keyring.getWorkspaceStatus(workspaceId);
+      if (keyId && String(held.active_epoch) === String(epoch) && held.active_key_id && held.active_key_id !== keyId) {
+        throw keyringError(E1_ERROR_CODES.INVALID_E1_ENVELOPE, 'Container key id does not match the held key for its epoch');
+      }
       return keyring.decryptForWorkspace({ workspace_uuid: workspaceId, epoch: String(epoch), containerBytes, expectedContext, expectedContentDigest });
     },
 

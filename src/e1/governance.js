@@ -56,8 +56,9 @@ function isDefinitiveRejection(error, kind) {
   const status = Number(error?.status);
   const code = String(error?.code || '');
   if (status === 409 && code === 'authority_changed') return true;
-  if (status === 422 && (code === 'invalid_e1_envelope' || code === 'plaintext_write_rejected')) return true;
-  return kind === 'genesis' && status === 409 && code === 'record_id_conflict';
+  // A genesis 409 record_id_conflict is NOT definitive: an identical retry can race the
+  // still-open first insert. It is reconciled from server state instead (see settlePrepared).
+  return status === 422 && (code === 'invalid_e1_envelope' || code === 'plaintext_write_rejected');
 }
 
 function uncertain(error) {
@@ -72,22 +73,112 @@ function uncertain(error) {
  * definitive rejection (candidate discarded) or an unconfirmed outcome
  * (candidate kept for exact retry).
  */
-async function settlePrepared({ keyring, persist, workspaceId, prepared, post, acceptedId }) {
+async function settlePrepared({ custody, keyring, persist, workspaceId, prepared, post, acceptedId, reconcile = null }) {
   let result;
   try {
     result = await post();
   } catch (error) {
     if (isDefinitiveRejection(error, prepared.kind)) {
-      keyring.discardPreparedPolicyChange({ workspace_uuid: workspaceId, candidate_id: prepared.candidate_id });
-      await persist();
+      await discardCandidate({ custody, keyring, persist, workspaceId, prepared });
       throw refusal(error.code || 'authority_changed', 'The server rejected this change. Nothing was applied; refresh and try again.', { status: error.status });
+    }
+    if (reconcile && Number(error?.status) === 409 && error?.code === 'record_id_conflict') {
+      const outcome = await reconcile().catch(() => 'unknown');
+      if (outcome === 'committed') {
+        await commitCandidate({ keyring, persist, workspaceId, prepared });
+        return { accepted_policy_event_id: prepared.candidate_id, reconciled: true };
+      }
+      if (outcome === 'different') {
+        await discardCandidate({ custody, keyring, persist, workspaceId, prepared });
+        throw refusal('record_id_conflict', 'This workspace id is already used by a different workspace. Nothing was applied.', { status: 409 });
+      }
     }
     throw uncertain(error);
   }
   if (acceptedId(result) !== prepared.candidate_id) throw uncertain({ code: 'accepted_other_candidate' });
+  await commitCandidate({ keyring, persist, workspaceId, prepared });
+  return result;
+}
+
+async function commitCandidate({ keyring, persist, workspaceId, prepared }) {
   await keyring.commitPreparedPolicyChange({ workspace_uuid: workspaceId, candidate_id: prepared.candidate_id, acceptedPolicyEventId: prepared.candidate_id });
   await persist();
-  return result;
+}
+
+async function discardCandidate({ custody, keyring, persist, workspaceId, prepared }) {
+  keyring.discardPreparedPolicyChange({ workspace_uuid: workspaceId, candidate_id: prepared.candidate_id });
+  await persist();
+  // A rejected roll never delivers its grants.
+  await custody?.deleteSealed(ROLL_GRANTS, workspaceId, prepared.candidate_id);
+}
+
+/** Server-state reconciliation for a genesis candidate: committed, different or unknown. */
+function genesisReconciler(getState, workspaceId, prepared) {
+  if (typeof getState !== 'function') return null;
+  return async () => {
+    const state = await getState(workspaceId);
+    const first = (state?.policies || [])[0];
+    if (!first) return 'unknown';
+    return first.id === prepared.candidate_id ? 'committed' : 'different';
+  };
+}
+
+// --- Durable roll-grant delivery (F1) ----------------------------------------
+
+const ROLL_GRANTS = 'roll-grants';
+
+/** Seals a roll's grant events on this device before its policy is posted. */
+async function sealRollGrants(custody, workspaceId, prepared) {
+  if (!prepared.grantEvents?.length) return;
+  // Re-sealing after a partial delivery is safe: the server replays an exact grant.
+  if ((await custody.listSealed(ROLL_GRANTS, workspaceId)).some((entry) => entry.id === prepared.candidate_id)) return;
+  await custody.saveSealed(ROLL_GRANTS, workspaceId, prepared.candidate_id, {
+    candidate_id: prepared.candidate_id,
+    grant_events: [...prepared.grantEvents],
+  });
+}
+
+/**
+ * Posts every sealed, undelivered roll grant whose policy the server has
+ * accepted. Idempotent: the server replays an exact grant. A grant for someone
+ * who is no longer a member is dropped; other failures stay for the next
+ * attempt (retry, sync or rotation). Grants of a still-pending or unknown
+ * candidate are left alone.
+ */
+export async function deliverPendingE1RollGrants({ custody, transport, workspaceId, state = null }) {
+  const records = await custody.listSealed(ROLL_GRANTS, workspaceId);
+  if (!records.length) return { delivered: [], remaining: [], dropped: [] };
+  const snapshot = state || await transport.getState(workspaceId);
+  const accepted = new Set((snapshot?.policies || []).map((event) => event?.id));
+  const delivered = [];
+  const remaining = [];
+  const dropped = [];
+  for (const { id, value } of records) {
+    if (!accepted.has(value.candidate_id)) continue;
+    const left = [];
+    for (const grantEvent of value.grant_events || []) {
+      const recipientPubkey = verifyKeyGrantOuterEvent(grantEvent).recipient_pubkey;
+      try {
+        await transport.submitGrant(workspaceId, { expected_membership_revision: Number(snapshot.membership_revision), grant_event: grantEvent });
+        delivered.push(recipientPubkey);
+      } catch (error) {
+        if (Number(error?.status) === 403 && error?.code === 'recipient_not_workspace_member') dropped.push(recipientPubkey);
+        else {
+          left.push(grantEvent);
+          remaining.push({ recipientPubkey, code: error?.code || null });
+        }
+      }
+    }
+    if (left.length) await custody.saveSealed(ROLL_GRANTS, workspaceId, id, { ...value, grant_events: left });
+    else await custody.deleteSealed(ROLL_GRANTS, workspaceId, id);
+  }
+  return { delivered, remaining, dropped };
+}
+
+/** Number of roll grants this device still has to deliver for a workspace. */
+export async function countPendingE1RollGrants({ custody, workspaceId }) {
+  const records = await custody.listSealed(ROLL_GRANTS, workspaceId);
+  return records.reduce((total, { value }) => total + (value.grant_events || []).length, 0);
 }
 
 function genesisBody(workspaceId, prepared) {
@@ -106,7 +197,7 @@ function genesisBody(workspaceId, prepared) {
  * Creates a brand-new encrypted workspace with a client UUID and a pinned
  * encrypted genesis. Never converts an existing workspace.
  */
-export async function createEncryptedWorkspace({ custody, identity, createWorkspace, workspaceId = randomUuidV4() }) {
+export async function createEncryptedWorkspace({ custody, identity, createWorkspace, getState = null, workspaceId = randomUuidV4() }) {
   const identityHex = requireIdentity(custody, identity);
   if (!UUID.test(workspaceId)) throw refusal(E1_ERROR_CODES.INVALID_E1_ENVELOPE, 'Workspace id must be a UUIDv4');
   // Pinned before anything is signed: this workspace never resolves as plaintext here.
@@ -126,9 +217,10 @@ export async function createEncryptedWorkspace({ custody, identity, createWorksp
     }
     if (prepared.kind !== 'genesis') throw refusal(E1_ERROR_CODES.IDEMPOTENCY_CONFLICT, 'Another key change is pending for this workspace.');
     const result = await settlePrepared({
-      keyring, persist, workspaceId, prepared,
+      custody, keyring, persist, workspaceId, prepared,
       post: () => createWorkspace(genesisBody(workspaceId, prepared)),
       acceptedId: (response) => response?.accepted_policy_event_id,
+      reconcile: genesisReconciler(getState, workspaceId, prepared),
     });
     return { workspaceId, response: result };
   });
@@ -398,6 +490,12 @@ export async function syncE1WorkspaceAccess({ custody, transport, identity, work
     if (!serverHead || Number(serverHead.parsed.generation) < localGeneration) {
       throw refusal(E1_ERROR_CODES.STALE_EPOCH, 'The server is behind the workspace state this device has verified. Writes stay paused.', { security_alert: true });
     }
+    // A different policy at the verified generation is a fork, never adopted.
+    const localHeadId = localPolicyHeadId(keyring, workspaceId);
+    const serverAtLocal = policies.find((entry) => Number(entry.parsed.generation) === localGeneration);
+    if (localHeadId && serverAtLocal && serverAtLocal.event.id !== localHeadId) {
+      throw refusal(E1_ERROR_CODES.INVALID_E1_ENVELOPE, 'The server reports a different key policy than the one this device verified. Writes stay paused.', { security_alert: true });
+    }
     for (const { event, parsed } of policies) {
       if (Number(parsed.generation) <= Number(keyring.getWorkspaceStatus(workspaceId).policy_generation)) continue;
       const current = keyring.getWorkspaceStatus(workspaceId);
@@ -416,8 +514,18 @@ export async function syncE1WorkspaceAccess({ custody, transport, identity, work
       }
     }
     await persist();
-    return { state: 'current', status: keyring.getWorkspaceStatus(workspaceId) };
+    // A holder redelivers any roll grants it still owes (F1).
+    const delivery = await deliverPendingE1RollGrants({ custody, transport, workspaceId, state });
+    return { state: 'current', status: keyring.getWorkspaceStatus(workspaceId), delivery };
   });
+}
+
+function localPolicyHeadId(keyring, workspaceId) {
+  try {
+    return keyring.getActiveEpochInfo(workspaceId).latest_policy_event?.id || '';
+  } catch {
+    return '';
+  }
 }
 
 /**
@@ -443,9 +551,10 @@ export async function rotateE1WorkspaceKey({ custody, transport, identity, works
       });
       await persist();
     }
+    if (prepared.kind === 'epoch_roll') await sealRollGrants(custody, workspaceId, prepared);
     if (prepared.kind !== 'epoch_roll') throw refusal(E1_ERROR_CODES.IDEMPOTENCY_CONFLICT, 'Another key change is pending for this workspace.');
     await settlePrepared({
-      keyring, persist, workspaceId, prepared,
+      custody, keyring, persist, workspaceId, prepared,
       post: () => transport.submitPolicy(workspaceId, {
         expected_policy_generation: prepared.base_policy_generation,
         expected_membership_revision: prepared.membership_revision,
@@ -454,14 +563,8 @@ export async function rotateE1WorkspaceKey({ custody, transport, identity, works
       }),
       acceptedId: (response) => response?.accepted_policy_event_id,
     });
-    const unshared = [];
-    for (const grantEvent of prepared.grantEvents) {
-      try {
-        await transport.submitGrant(workspaceId, { expected_membership_revision: prepared.membership_revision, grant_event: grantEvent });
-      } catch (error) {
-        unshared.push({ recipientPubkey: verifyKeyGrantOuterEvent(grantEvent).recipient_pubkey, code: error?.code || null });
-      }
-    }
+    const delivery = await deliverPendingE1RollGrants({ custody, transport, workspaceId }).catch(() => null);
+    const unshared = delivery ? delivery.remaining : prepared.grantEvents.map((event) => ({ recipientPubkey: verifyKeyGrantOuterEvent(event).recipient_pubkey, code: null }));
     const members = (state.current_member_pubkeys || []).filter((pubkey) => HEX64.test(pubkey));
     const holders = keyring.getVerifiedHolders(workspaceId);
     return {
@@ -472,37 +575,94 @@ export async function rotateE1WorkspaceKey({ custody, transport, identity, works
   });
 }
 
-/** Re-posts the exact persisted candidate (genesis or roll) after an unconfirmed outcome. */
+/**
+ * Re-posts the exact persisted candidate (genesis or roll) after an unconfirmed
+ * outcome, reconciling with server state first, then redelivers any roll grants
+ * this device still owes.
+ */
 export async function retryPendingE1Change({ custody, transport, identity, workspaceId, createWorkspace }) {
   requireIdentity(custody, identity);
-  return custody.withGovernance(workspaceId, async ({ keyring, persist }) => {
+  const result = await custody.withGovernance(workspaceId, async ({ keyring, persist }) => {
     const prepared = keyring.getPreparedPolicyChange(workspaceId);
     if (!prepared) return { state: 'none' };
+    const getState = (id) => transport.getState(id);
     if (prepared.kind === 'genesis') {
+      const reconcile = genesisReconciler(getState, workspaceId, prepared);
+      if ((await reconcile().catch(() => 'unknown')) === 'committed') {
+        await commitCandidate({ keyring, persist, workspaceId, prepared });
+        return { state: 'committed', reconciled: true };
+      }
       const response = await settlePrepared({
-        keyring, persist, workspaceId, prepared,
+        custody, keyring, persist, workspaceId, prepared,
         post: () => createWorkspace(genesisBody(workspaceId, prepared)),
-        acceptedId: (result) => result?.accepted_policy_event_id,
+        acceptedId: (body) => body?.accepted_policy_event_id,
+        reconcile,
       });
       return { state: 'committed', response };
     }
+    // A crash between persisting the roll and sealing its grants is closed here.
+    await sealRollGrants(custody, workspaceId, prepared);
     // Reconcile first: the server may already hold this exact candidate.
     const serverState = await transport.getState(workspaceId).catch(() => null);
     if (serverState?.policy_event_id === prepared.candidate_id) {
-      await keyring.commitPreparedPolicyChange({ workspace_uuid: workspaceId, candidate_id: prepared.candidate_id, acceptedPolicyEventId: prepared.candidate_id });
-      await persist();
+      await commitCandidate({ keyring, persist, workspaceId, prepared });
       return { state: 'committed' };
     }
     await settlePrepared({
-      keyring, persist, workspaceId, prepared,
+      custody, keyring, persist, workspaceId, prepared,
       post: () => transport.submitPolicy(workspaceId, {
         expected_policy_generation: prepared.base_policy_generation,
         ...(prepared.membership_revision === null ? {} : { expected_membership_revision: prepared.membership_revision }),
         policy_event: prepared.policyEvent,
         ...(prepared.epochEvent ? { epoch_event: prepared.epochEvent } : {}),
       }),
-      acceptedId: (result) => result?.accepted_policy_event_id,
+      acceptedId: (body) => body?.accepted_policy_event_id,
     });
     return { state: 'committed' };
+  });
+  const delivery = await deliverPendingE1RollGrants({ custody, transport, workspaceId }).catch(() => null);
+  return { ...result, delivery };
+}
+
+// --- Rotation preview and current-key reshare (F3) ---------------------------
+
+/**
+ * Who a rotation from this device would and would not re-key. Server
+ * membership alone never makes someone a recipient: only holders this device
+ * verified who are still members receive the new key.
+ */
+export async function previewE1Rotation({ custody, transport, identity, workspaceId }) {
+  const identityHex = requireIdentity(custody, identity);
+  const state = await transport.getState(workspaceId);
+  const members = (state.current_member_pubkeys || []).filter((pubkey) => HEX64.test(pubkey));
+  return custody.withGovernance(workspaceId, async ({ keyring }) => {
+    const holders = keyring.getVerifiedHolders(workspaceId);
+    return {
+      recipients: holders.filter((pubkey) => members.includes(pubkey) && pubkey !== identityHex),
+      unverifiedMembers: members.filter((pubkey) => !holders.includes(pubkey)),
+      formerHolders: holders.filter((pubkey) => !members.includes(pubkey)),
+      membershipRevision: Number(state.membership_revision),
+    };
+  });
+}
+
+/**
+ * Deliberately re-shares the CURRENT key with one verified holder who is still
+ * a member and missed the latest rotation. Never older keys, never someone this
+ * device has not verified.
+ */
+export async function shareE1CurrentKey({ custody, transport, identity, workspaceId, recipientPubkey }) {
+  requireIdentity(custody, identity);
+  const state = await transport.getState(workspaceId);
+  return custody.withGovernance(workspaceId, async ({ keyring }) => {
+    const issued = await keyring.issueEpochRollGrant({
+      workspace_uuid: workspaceId,
+      issuerIdentity: identity,
+      recipientPubkey,
+      currentMemberPubkeys: (state.current_member_pubkeys || []).filter((pubkey) => HEX64.test(pubkey)),
+      membershipRevision: Number(state.membership_revision),
+    });
+    await transport.submitGrant(workspaceId, { expected_membership_revision: Number(state.membership_revision), grant_event: issued.grantEvent });
+    return { recipientPubkey, epochs: issued.epochs };
   });
 }

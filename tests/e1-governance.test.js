@@ -13,8 +13,11 @@ import {
   inviteTokenFromHash,
   listPendingE1Access,
   neutralWorkspaceName,
+  countPendingE1RollGrants,
+  previewE1Rotation,
   retryPendingE1Change,
   rotateE1WorkspaceKey,
+  shareE1CurrentKey,
   syncE1WorkspaceAccess,
 } from '../src/e1/governance.js';
 import { openE1Record, sealE1Write } from '../src/e1/content.js';
@@ -504,5 +507,143 @@ describe('invite, history, rotation and removal between two devices', () => {
     const fresh = makeCustodyStore({ dbName, locks });
     await fresh.unlock(alice.identity.pubkeyHex);
     expect(await fresh.getActiveEpoch(tabWorkspace)).toMatchObject({ epoch: '3' });
+  });
+});
+
+describe('review fixes F1-F4', () => {
+  let tower;
+  let alice;
+  let bob;
+  let workspaceId;
+  beforeEach(async () => {
+    tower = fakeTower();
+    alice = await device(generateSecretKey());
+    bob = await device(generateSecretKey());
+    workspaceId = crypto.randomUUID();
+    await createEncryptedWorkspace({ custody: alice.custody, identity: alice.identity, createWorkspace: tower.createWorkspace, workspaceId });
+  });
+
+  async function invite(inviter, invitee) {
+    tower.addMember(workspaceId, invitee.identity.pubkeyHex);
+    const inviterTransport = tower.transportFor(inviter.identity.pubkeyHex);
+    const inviteeTransport = tower.transportFor(invitee.identity.pubkeyHex);
+    const { token, invitationUuid } = await createE1Invite({ custody: inviter.custody, transport: inviterTransport, identity: inviter.identity, workspaceId, recipientPubkey: invitee.identity.pubkeyHex });
+    await acceptE1Invite({ custody: invitee.custody, transport: inviteeTransport, identity: invitee.identity, token });
+    await confirmE1Access({ custody: inviter.custody, transport: inviterTransport, identity: inviter.identity, workspaceId, invitationUuid, confirmedRecipientPubkey: invitee.identity.pubkeyHex });
+    expect((await syncE1WorkspaceAccess({ custody: invitee.custody, transport: inviteeTransport, identity: invitee.identity, workspaceId })).state).toBe('current');
+    return inviteeTransport;
+  }
+  const sync = (dev) => syncE1WorkspaceAccess({ custody: dev.custody, transport: tower.transportFor(dev.identity.pubkeyHex), identity: dev.identity, workspaceId });
+
+  it('F1: roll grants are sealed before the policy POST and delivered by Retry after a lost ack', async () => {
+    await invite(alice, bob);
+    const aliceTransport = tower.transportFor(alice.identity.pubkeyHex);
+    const lossy = {
+      ...aliceTransport,
+      submitPolicy: async (id, body) => {
+        expect(await countPendingE1RollGrants({ custody: alice.custody, workspaceId })).toBe(1);
+        await aliceTransport.submitPolicy(id, body);
+        throw httpError(504, null);
+      },
+    };
+    await expect(rotateE1WorkspaceKey({ custody: alice.custody, transport: lossy, identity: alice.identity, workspaceId })).rejects.toMatchObject({ code: 'e1_outcome_unconfirmed' });
+    const retried = await retryPendingE1Change({ custody: alice.custody, transport: aliceTransport, identity: alice.identity, workspaceId });
+    expect(retried).toMatchObject({ state: 'committed', delivery: { delivered: [bob.identity.pubkeyHex], remaining: [] } });
+    expect(await countPendingE1RollGrants({ custody: alice.custody, workspaceId })).toBe(0);
+    expect((await sync(bob)).state).toBe('current');
+    expect(await bob.custody.status(workspaceId)).toMatchObject({ active_epoch: '2' });
+  });
+
+  it('F1: a grant POST failing after commit stays durable and is redelivered by the holder\'s next sync, exactly once', async () => {
+    await invite(alice, bob);
+    const aliceTransport = tower.transportFor(alice.identity.pubkeyHex);
+    const flaky = { ...aliceTransport, submitGrant: async () => { throw httpError(503, null); } };
+    const rolled = await rotateE1WorkspaceKey({ custody: alice.custody, transport: flaky, identity: alice.identity, workspaceId });
+    expect(rolled.unshared).toEqual([{ recipientPubkey: bob.identity.pubkeyHex, code: null }]);
+    expect(await countPendingE1RollGrants({ custody: alice.custody, workspaceId })).toBe(1);
+    expect((await sync(bob)).state).toBe('waiting_for_key');
+    expect((await sync(alice)).delivery).toMatchObject({ delivered: [bob.identity.pubkeyHex] });
+    expect((await sync(alice)).delivery).toMatchObject({ delivered: [] });
+    expect((await sync(bob)).state).toBe('current');
+    const rollGrantsToBob = tower.ws.get(workspaceId).grants.filter((event) => {
+      const outer = verifyKeyGrantOuterEvent(event);
+      return outer.recipient_pubkey === bob.identity.pubkeyHex && outer.grant_reason === 'epoch_roll';
+    });
+    expect(rollGrantsToBob).toHaveLength(1);
+  });
+
+  it('F1: an undelivered grant for someone removed meanwhile is dropped, never forced', async () => {
+    await invite(alice, bob);
+    const aliceTransport = tower.transportFor(alice.identity.pubkeyHex);
+    await rotateE1WorkspaceKey({ custody: alice.custody, transport: { ...aliceTransport, submitGrant: async () => { throw httpError(503, null); } }, identity: alice.identity, workspaceId });
+    tower.removeMember(workspaceId, bob.identity.pubkeyHex);
+    expect((await sync(alice)).delivery).toMatchObject({ delivered: [], dropped: [bob.identity.pubkeyHex], remaining: [] });
+    expect(await countPendingE1RollGrants({ custody: alice.custody, workspaceId })).toBe(0);
+  });
+
+  it('F1: a definitively rejected roll deletes its sealed grants', async () => {
+    await invite(alice, bob);
+    const aliceTransport = tower.transportFor(alice.identity.pubkeyHex);
+    const rejecting = { ...aliceTransport, submitPolicy: async () => { throw httpError(409, 'authority_changed'); } };
+    await expect(rotateE1WorkspaceKey({ custody: alice.custody, transport: rejecting, identity: alice.identity, workspaceId })).rejects.toMatchObject({ code: 'authority_changed' });
+    expect(await countPendingE1RollGrants({ custody: alice.custody, workspaceId })).toBe(0);
+  });
+
+  it('F2: a genesis 409 race is reconciled from server state and keeps K(1)', async () => {
+    const creator = await device(generateSecretKey());
+    const id = crypto.randomUUID();
+    const racing = async (body) => { await tower.createWorkspace(body); throw httpError(409, 'record_id_conflict'); };
+    const out = await createEncryptedWorkspace({ custody: creator.custody, identity: creator.identity, createWorkspace: racing, getState: (wid) => tower.transportFor(creator.identity.pubkeyHex).getState(wid), workspaceId: id });
+    expect(out.response).toMatchObject({ reconciled: true });
+    expect(await creator.custody.status(id)).toMatchObject({ state: 'unlocked', policy_generation: '1', pending_candidate_id: null });
+  });
+
+  it('F2: without readable state the 409 candidate is kept; a different server genesis discards it', async () => {
+    const creator = await device(generateSecretKey());
+    const id = crypto.randomUUID();
+    const conflict = async () => { throw httpError(409, 'record_id_conflict'); };
+    await expect(createEncryptedWorkspace({ custody: creator.custody, identity: creator.identity, createWorkspace: conflict, getState: async () => { throw httpError(403, 'forbidden'); }, workspaceId: id }))
+      .rejects.toMatchObject({ code: 'e1_outcome_unconfirmed' });
+    expect((await creator.custody.status(id)).pending_candidate_id).toMatch(/^[0-9a-f]{64}$/);
+    // Someone else's genesis now holds the id: provably different, so the candidate is discarded.
+    const other = await device(generateSecretKey());
+    await createEncryptedWorkspace({ custody: other.custody, identity: other.identity, createWorkspace: tower.createWorkspace, workspaceId: id });
+    const otherState = tower.transportFor(other.identity.pubkeyHex);
+    await expect(retryPendingE1Change({ custody: creator.custody, transport: { getState: otherState.getState }, identity: creator.identity, workspaceId: id, createWorkspace: conflict }))
+      .rejects.toMatchObject({ code: 'record_id_conflict' });
+    expect((await creator.custody.status(id)).pending_candidate_id ?? null).toBeNull();
+  });
+
+  it('F3: the rotation preview lists unverified members, and a verified holder can re-share the current key', async () => {
+    const carol = await device(generateSecretKey());
+    await invite(alice, bob);
+    await invite(alice, carol);
+    // Bob rotates: he verified Alice, not Carol (Alice invited her).
+    const bobTransport = tower.transportFor(bob.identity.pubkeyHex);
+    const preview = await previewE1Rotation({ custody: bob.custody, transport: bobTransport, identity: bob.identity, workspaceId });
+    expect(preview.recipients).toEqual([alice.identity.pubkeyHex]);
+    expect(preview.unverifiedMembers).toEqual([carol.identity.pubkeyHex]);
+    await rotateE1WorkspaceKey({ custody: bob.custody, transport: bobTransport, identity: bob.identity, workspaceId });
+    expect((await sync(carol)).state).toBe('waiting_for_key');
+    expect((await sync(alice)).state).toBe('current');
+    // Alice verified Carol and deliberately shares the current key; nobody is auto-shared.
+    await shareE1CurrentKey({ custody: alice.custody, transport: tower.transportFor(alice.identity.pubkeyHex), identity: alice.identity, workspaceId, recipientPubkey: carol.identity.pubkeyHex });
+    expect((await sync(carol)).state).toBe('current');
+    expect(await carol.custody.status(workspaceId)).toMatchObject({ active_epoch: '2' });
+    // Re-share is refused for someone this device has not verified.
+    const dave = await device(generateSecretKey());
+    tower.addMember(workspaceId, dave.identity.pubkeyHex);
+    await expect(shareE1CurrentKey({ custody: bob.custody, transport: bobTransport, identity: bob.identity, workspaceId, recipientPubkey: dave.identity.pubkeyHex })).rejects.toMatchObject({ code: 'recipient_unverified' });
+  });
+
+  it('F4: a different policy at the verified generation raises a security alert', async () => {
+    await invite(alice, bob);
+    const forkTower = fakeTower();
+    const mallory = await device(generateSecretKey());
+    await createEncryptedWorkspace({ custody: mallory.custody, identity: mallory.identity, createWorkspace: forkTower.createWorkspace, workspaceId });
+    const real = tower.transportFor(bob.identity.pubkeyHex);
+    const forked = { ...real, getState: async (id) => ({ ...(await real.getState(id)), policies: forkTower.ws.get(workspaceId).policies, epochs: forkTower.ws.get(workspaceId).epochs }) };
+    await expect(syncE1WorkspaceAccess({ custody: bob.custody, transport: forked, identity: bob.identity, workspaceId }))
+      .rejects.toMatchObject({ details: { security_alert: true } });
   });
 });

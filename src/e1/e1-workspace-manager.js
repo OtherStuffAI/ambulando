@@ -4,6 +4,7 @@ import {
   createTowerPgEncryptedWorkspace,
   getTowerPgE1InviteAnchor,
   getTowerPgE1Receipt,
+  getTowerPgWorkspaceDescriptor,
   getTowerPgE1State,
   listTowerPgE1Grants,
   listTowerPgE1RecipientProofs,
@@ -20,6 +21,9 @@ import { FLIGHT_DECK_PG_APP_NPUB } from '../app-identity.js';
 import { getE1KeyStore, isE1PilotEnabled } from './gate.js';
 import {
   acceptE1Invite,
+  countPendingE1RollGrants,
+  previewE1Rotation,
+  shareE1CurrentKey,
   confirmE1Access,
   createE1Invite,
   createEncryptedWorkspace,
@@ -84,6 +88,9 @@ export const e1WorkspaceManagerMixin = {
   e1ShareHistory: true,
   e1SecurityAlert: '',
   e1PendingGenesisWorkspaceId: '',
+  e1RotationPreview: null,
+  e1ReshareCandidates: [],
+  e1PendingRollGrants: 0,
 
   get e1PilotEnabled() {
     return isE1PilotEnabled();
@@ -148,6 +155,9 @@ export const e1WorkspaceManagerMixin = {
     this.e1CurrentStatus = resolved.state === E1_WORKSPACE_STATES.ENCRYPTED
       ? await getE1KeyStore().status(context.workspaceId).catch(() => null)
       : null;
+    this.e1PendingRollGrants = this.e1CurrentStatus?.state === 'unlocked'
+      ? await countPendingE1RollGrants({ custody: getE1KeyStore(), workspaceId: context.workspaceId }).catch(() => 0)
+      : 0;
     return this.e1CurrentStatus;
   },
 
@@ -169,12 +179,18 @@ export const e1WorkspaceManagerMixin = {
       const workspaceId = this.e1PendingGenesisWorkspaceId || randomUuidV4();
       let response;
       try {
-        ({ response } = await createEncryptedWorkspace({ custody, identity, workspaceId, createWorkspace: (body) => createTowerPgEncryptedWorkspace(body, options) }));
+        ({ response } = await createEncryptedWorkspace({
+          custody, identity, workspaceId,
+          createWorkspace: (body) => createTowerPgEncryptedWorkspace(body, options),
+          getState: (id) => getTowerPgE1State(id, options),
+        }));
       } catch (error) {
         this.e1PendingGenesisWorkspaceId = error?.code === 'e1_outcome_unconfirmed' ? workspaceId : '';
         throw error;
       }
       this.e1PendingGenesisWorkspaceId = '';
+      // A genesis reconciled from server state (409 race) has no create response body.
+      if (!response?.descriptor && response?.reconciled) response = { ...response, descriptor: await getTowerPgWorkspaceDescriptor(workspaceId, options) };
       if (!response?.descriptor) throw new Error('Tower did not return a workspace descriptor');
       const workspace = await this.connectWithPgDescriptor(JSON.stringify({ ...response.descriptor, tower_base_url: response.descriptor.tower_base_url || baseUrl }), {
         closeModal: true,
@@ -338,16 +354,52 @@ export const e1WorkspaceManagerMixin = {
     }
   },
 
+  /** Step 1 of rotation: show who will and will not receive the new key. */
+  async previewE1KeyRotation() {
+    return this.e1Run('Rotation preview', async () => {
+      const context = this.e1Context();
+      this.e1RotationPreview = await previewE1Rotation({ custody: await this.e1Custody(), transport: context.transport, identity: await this.e1Identity(), workspaceId: context.workspaceId });
+      return this.e1RotationPreview;
+    });
+  },
+
+  cancelE1KeyRotation() {
+    this.e1RotationPreview = null;
+  },
+
+  /** Verified holders who are still members: the only people a current-key re-share may go to. */
+  async loadE1ReshareCandidates() {
+    return this.e1Run('Load members', async () => {
+      const context = this.e1Context();
+      const preview = await previewE1Rotation({ custody: await this.e1Custody(), transport: context.transport, identity: await this.e1Identity(), workspaceId: context.workspaceId });
+      this.e1ReshareCandidates = preview.recipients;
+      return preview.recipients;
+    });
+  },
+
+  /** Step 2: the holder confirms after reading the preview. */
   async rotateE1Key() {
+    if (!this.e1RotationPreview) return this.previewE1KeyRotation();
     return this.e1Run('Rotate key', async () => {
       const context = this.e1Context();
       const result = await rotateE1WorkspaceKey({ custody: await this.e1Custody(), transport: context.transport, identity: await this.e1Identity(), workspaceId: context.workspaceId });
+      this.e1RotationPreview = null;
       const notes = ['Key rotated. New items use the new key; people who were removed cannot read them.'];
-      if (result.unshared.length) notes.push(`${result.unshared.length} member(s) could not be sent the new key yet.`);
-      if (result.unverifiedMembers.length) notes.push(`${result.unverifiedMembers.length} member(s) were not verified by this device and need a key holder who invited them to share again.`);
+      if (result.unshared.length) notes.push(`${result.unshared.length} member(s) have not received the new key yet. It is kept on this device; use Retry sharing new key.`);
+      if (result.unverifiedMembers.length) notes.push(`${result.unverifiedMembers.length} member(s) were not verified by this device and did not receive the new key. A key holder who verified them can use Share current key.`);
       this.e1PanelNotice = notes.join(' ');
       await this.refreshE1WorkspaceStatus();
       return result;
+    });
+  },
+
+  /** Deliberate re-share of the current key with a verified holder who missed a rotation. */
+  async shareE1CurrentKeyWith(recipientPubkey) {
+    return this.e1Run('Share current key', async () => {
+      const context = this.e1Context();
+      await shareE1CurrentKey({ custody: await this.e1Custody(), transport: context.transport, identity: await this.e1Identity(), workspaceId: context.workspaceId, recipientPubkey });
+      this.e1PanelNotice = 'Current key shared. They can open new items after their device checks access.';
+      return true;
     });
   },
 
@@ -359,6 +411,8 @@ export const e1WorkspaceManagerMixin = {
         custody: await this.e1Custody(), transport: context.transport, identity: await this.e1Identity(), workspaceId: context.workspaceId,
         createWorkspace: (body) => createTowerPgEncryptedWorkspace(body, options),
       });
+      const left = result.delivery?.remaining?.length || 0;
+      this.e1PanelNotice = left ? `${left} member(s) still have not received the new key. It stays on this device for another retry.` : 'Done. Nothing is waiting on this device.';
       await this.refreshE1WorkspaceStatus();
       return result;
     });

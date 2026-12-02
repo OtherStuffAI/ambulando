@@ -221,6 +221,18 @@ describe('E1 web write boundary', () => {
     expect(await keyring.getActiveEpoch(WS)).toMatchObject({ epoch: '2' });
   });
 
+  it('custody refuses a container whose key id does not match the held key for the active epoch (G6)', async () => {
+    const keyring = await makeKeyStore('b'.repeat(64));
+    const context = {
+      workspace_uuid: WS, app_namespace: 'flightdeck', family: 'message', record_uuid: crypto.randomUUID(), revision_write_uuid: crypto.randomUUID(),
+      purpose: 'record', channel_uuid: C.channel_uuid, thread_uuid: '', scope_uuid: C.scope_uuid, parent_family: '', parent_record_uuid: '', thread_mode: 'none',
+    };
+    const sealed = await keyring.sealContent({ ...context, plaintext: new TextEncoder().encode('{}') });
+    const open = (keyId) => keyring.openContent({ workspace_uuid: WS, epoch: sealed.header.epoch, key_id: keyId, containerBytes: sealed.containerBytes, expectedContext: context, expectedContentDigest: sealed.contentDigest });
+    expect((await open(sealed.header.key_id)).plaintext).toBeInstanceOf(Uint8Array);
+    await expect(open(crypto.randomUUID())).rejects.toMatchObject({ code: 'invalid_e1_envelope' });
+  });
+
   it('device custody never exposes key bytes, binds keys to the identity and refuses tampered backups', async () => {
     const held = await makeKeyStore('b'.repeat(64));
     const status = await held.status(WS);

@@ -472,6 +472,8 @@ export const workspaceManagerMixin = {
     const visibleTabs = this.canAdminWorkspace
       ? ['connection', 'workspace', ...personalTabs, 'permissions', 'scopes', 'sharing', ...advancedTabs, ...adminAdvancedTabs]
       : ['connection', ...personalTabs, 'permissions', ...(this.canAccessScopeSettings ? ['scopes'] : []), ...advancedTabs];
+    // Encrypted pilot workspaces: every member reaches their own key custody, not only admins.
+    if (this.e1PilotEnabled && this.e1WorkspaceEncrypted) visibleTabs.push('encryption');
     if (!visibleTabs.includes(this.settingsTab)) {
       this.settingsTab = 'connection';
     }

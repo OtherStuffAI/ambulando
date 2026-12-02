@@ -6119,6 +6119,12 @@
       "label": "Encrypted workspace pilot key custody and sharing",
       "notes": [],
       "noUserVisibleChanges": true
+    },
+    {
+      "buildNumber": 2789,
+      "label": "Encrypted workspace pilot key delivery and recovery fixes",
+      "notes": [],
+      "noUserVisibleChanges": true
     }
   ]
 }
