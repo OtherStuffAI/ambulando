@@ -29,9 +29,29 @@ export async function applyGenericInboxOperation(input, db = getWorkspaceDb()) {
     };
     if (input.action === 'source-hold') { state.fileSourcesFresh = false; }
     else if (input.action === 'source-selection') { state.sourceSelection = input.selection; state.fileSourcesFresh = false; }
-    else if (input.action === 'source-error') { state.fileSourcesFresh = false; state.fileSourceError = input.error; }
-    else if (input.action === 'sources') { state.fileSources = input.sources; state.fileSourcesFresh = true; state.fileSourceError = ''; }
-    else if (input.action === 'profile') { state.everGeneric = true; state.error = ''; }
+    else if (input.action === 'source-error') {
+      if (input.resourceId) {
+        state.fileSources ??= {};
+        state.fileSources[input.resourceId] = { ...state.fileSources[input.resourceId], held: true, error: input.error };
+      } else state.fileSourcesFresh = false;
+      state.fileSourceError = input.error;
+    }
+    else if (input.action === 'sources') {
+      const held = Object.values(input.sources).filter(source => source.held);
+      state.fileSources = Object.fromEntries(Object.entries(input.sources).map(([id, source]) => [id, source.held ? { ...state.fileSources?.[id], ...source } : source]));
+      state.fileSourcesFresh = true;
+      state.fileSourceError = held[0]?.error ?? '';
+    }
+    else if (input.action === 'profile') {
+      state.everGeneric = true; state.error = '';
+      if (input.profile) {
+        if (!state.readProfile || !['readVersion', 'readChecksum', 'storageVersion', 'storageChecksum'].every(key => state.readProfile[key] === input.profile[key])) {
+          state.cursor = null;
+          state.ready = false;
+        }
+        state.readProfile = input.profile;
+      }
+    }
     else if (input.action === 'sync') {
       if (input.snapshot) await db.generic_inbox_rows.where('context').equals(context.key).filter(entry => !entry.row.deleted_at).delete();
       for (const entry of input.rows) await putRow(entry);
@@ -60,6 +80,7 @@ export async function applyGenericInboxOperation(input, db = getWorkspaceDb()) {
       state.cursor = null;
       state.ready = false;
     } else if (input.action === 'error') { state.error = input.error; state.ready = false; state.fileSourcesFresh = false; }
+    else if (input.action === 'attempt-held') { state.error = input.error; }
     else throw new Error('Unknown generic inbox operation');
     await db.generic_inbox_state.put(state);
     return state;

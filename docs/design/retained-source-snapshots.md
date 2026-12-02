@@ -1,23 +1,32 @@
 # Retained source snapshots for private inbox controls
 
 This client implementation is source-only. No production source installation is
-pinned in `APPROVED_SOURCE_INSTALLATIONS`; existing profiles remain held. The
-current inbox transport and capability verifier still pin profile 2. A future
-reviewed installation contract must supply the exact approved manifest version,
-digest, source alias and immutable provider descriptor before those pins and the
-transport can be updated together. No provider is selected by name guessing or
-by inspecting app data. Existing manifests are not modified by this client.
+pinned in `APPROVED_SOURCE_INSTALLATIONS`; file source controls remain held. The
+inbox network owner discovers storage through legacy profile1, selects only an
+explicit read/storage pair, and verifies the selected capabilities before sync.
+`TowerSyncService` accepts app-owned constructor `inboxConfiguration` containing
+`compatibility` and `approvedSourceInstallations`; isolated fixtures may inject
+these ports. Production retains read2 on exact storage2 or reviewed storage3,
+with an EMPTY source list; read3 is still injected only.
+No discovery response can enroll a profile or provider. Unknown pairs hold.
 
-`INBOX_COMPATIBILITY` pins explicit read-profile/storage-identity pairs. Its
-production matrix still contains only read2/storage2. `planInboxReadProfile`
-prepares legacy1-first discovery and chooses a reviewed pair for the discovered
-storage identity; a selected response must then pass the capability verifier.
-Draft read2/storage3 and read3/storage3 pairs exist only in injected tests.
+All selected requests (capabilities, query, row, sync, mutation and source) use
+the reviewed read header. Durable attempts freeze that exact pair and file
+provider selection alongside their serialized request. A changed pair/provider
+holds the attempt except immutable read2 across the exact reviewed storage2→3
+upgrade. Backend read-profile verification preserves every old column/policy,
+and its receipt hash excludes storage version. That retry retains the original
+profile metadata, serialized bytes and mutation ID. Unsupported pending requests
+remain visible for compatibility review without suspending other valid actions. File intent
+also retains its source selection before attempt preparation. Existing legacy
+presentation fallback is unchanged; no typed write fallback is added.
+
 Retaining immutable profile2 does not keep old frozen clients available on
 storage3: their exact storage2 check correctly holds. Rollout must explicitly
 resolve or accept that old-client hold before activation; legacy headerless
-clients require separate backend acceptance. No automatic negotiation is
-activated by this preparatory helper.
+clients require separate backend acceptance. This compatibility build explicitly
+accepts read2/storage3; older strict-storage2 clients still need an upgrade.
+Read3/storage3 remains injected only and enrolls no production source provider.
 
 The generic source contract is a signed POST to
 `/api/v5/workspaces/{workspace}/apps/{app}/sources/{alias}/snapshot`, with the
@@ -37,11 +46,12 @@ sum overflow. It preserves the rows with the completed witness.
 
 The owner captures only independently authorized current-scope file cards in
 the existing five-day window, bounded to 200 files, 100 pages per file and
-20,000 retained rows per file. It publishes the complete set through the existing
-worker transaction. Failure retains the prior witnesses and original pending
-request bytes while holding freshness. Each witness has a conservative local
-30-second lease; expiry requires recapture. Actor, workspace, generation and
-profile changes cannot reuse a witness. A per-page process nonce also holds
+20,000 retained rows per file. It publishes each completed witness through the existing
+worker transaction. File-specific failure retains that file’s prior witness and
+original pending bytes while holding only that file; other files and tasks can
+continue. Profile, actor and workspace boundary failures hold the affected family. Each witness has a conservative local
+30-second wall-clock and monotonic lease; expiry requires recapture. Actor, workspace, generation and
+profile changes cannot reuse a witness. A source-hint epoch fences an in-flight capture or final file send. A per-page process nonce also holds
 persisted witnesses on cold start until recapture. A denied, incomplete, expired,
 schema-changed or resource-limited response cannot create partial exactness.
 

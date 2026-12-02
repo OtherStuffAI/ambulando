@@ -3103,8 +3103,11 @@ export async function ensureTowerPgGeneral(workspaceId, { baseUrl = _baseUrl, ap
 }
 
 // Generic app-owned inbox requests retain their serialized bytes across retries.
-export async function executeInboxRequest(request, { baseUrl = _baseUrl, appNpub = FLIGHT_DECK_PG_APP_NPUB, signal } = {}) {
-  if (!request.path.startsWith('/api/v5/workspaces/') || request.headers?.['x-nstack-app-data-manifest-version'] !== '2') throw new Error('Invalid inbox request');
-  const response = await signedTowerPgFetch(request.path, { method: request.method, ...(request.body !== null ? { body: request.body } : {}), rawBody: true, readProfile: '2', baseUrl, appNpub, signal });
+export async function executeInboxRequest(request, { baseUrl = _baseUrl, appNpub = FLIGHT_DECK_PG_APP_NPUB, signal, readProfile, beforeRequest } = {}) {
+  const version = request.headers?.['x-nstack-app-data-manifest-version'];
+  const discovery = version === '1' && request.method === 'GET' && request.path.endsWith('/capabilities');
+  if (!request.path.startsWith('/api/v5/workspaces/') || !/^[1-9][0-9]*$/.test(version ?? '')
+    || !discovery && version !== (readProfile?.readVersion ?? '2')) throw new Error('Invalid inbox request');
+  const response = await signedTowerPgFetch(request.path, { method: request.method, ...(request.body !== null ? { body: request.body } : {}), rawBody: true, readProfile: version, baseUrl, appNpub, signal, beforeRequest });
   return { status: response.status, body: await response.json() };
 }

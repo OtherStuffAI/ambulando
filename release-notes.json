@@ -6093,6 +6093,13 @@
       "label": "Retained source compatibility preparation",
       "notes": [],
       "noUserVisibleChanges": true
+    },
+    {
+      "buildNumber": 2783,
+      "label": "Inbox compatibility on workspace upgrades",
+      "notes": [
+        "Keeps existing inbox controls and saved actions available when a workspace upgrades. File inbox controls remain gated."
+      ]
     }
   ]
 }

@@ -16,9 +16,9 @@ const revision = value => {
 export const APPROVED_SOURCE_INSTALLATIONS = Object.freeze([]);
 // A persisted complete witness must still be recaptured on a new page/process.
 export const SOURCE_CAPTURE_SESSION = crypto.randomUUID();
-const sameSelection = (a, b) => a && b && ['alias', 'profileVersion', 'profileChecksum', 'providerId', 'providerVersion', 'providerChecksum'].every(key => a[key] === b[key]);
+export const sameSourceSelection = (a, b) => a && b && ['alias', 'profileVersion', 'profileChecksum', 'providerId', 'providerVersion', 'providerChecksum'].every(key => a[key] === b[key]);
 export function verifySourceSelection(capabilities, selection, approved = APPROVED_SOURCE_INSTALLATIONS) {
-  const pinned = approved.find(entry => sameSelection(entry, selection));
+  const pinned = approved.find(entry => sameSourceSelection(entry, selection));
   if (!pinned || !selection || capabilities?.contract !== 'app-data-v5' || capabilities.ready !== true
     || capabilities.manifest_version !== selection.profileVersion || capabilities.manifest_sha256 !== selection.profileChecksum
     || capabilities.storage_manifest_version !== selection.profileVersion || capabilities.storage_manifest_sha256 !== selection.profileChecksum
@@ -26,11 +26,12 @@ export function verifySourceSelection(capabilities, selection, approved = APPROV
   return Object.freeze({ ...selection });
 }
 
-export function freshFileSource(state, resourceId, context, now, approved = APPROVED_SOURCE_INSTALLATIONS) {
+export function freshFileSource(state, resourceId, context, now, approved = APPROVED_SOURCE_INSTALLATIONS, monotonicNow = performance.now()) {
   const source = state?.fileSources?.[resourceId];
-  if (!state?.fileSourcesFresh || !source || !context || source.captureSession !== SOURCE_CAPTURE_SESSION || source.contextKey !== context.key || source.generation !== context.generation
+  if (!state?.fileSourcesFresh || !source || source.held || !context || source.captureSession !== SOURCE_CAPTURE_SESSION || source.contextKey !== context.key || source.generation !== context.generation || (source.sourceEpoch ?? 0) !== (context.sourceEpoch ?? 0)
+    || !Number.isFinite(source.monotonicExpiresAt) || monotonicNow >= source.monotonicExpiresAt
     || !Number.isFinite(now) || !Number.isFinite(source.expiresAt) || now >= source.expiresAt
-    || !sameSelection(state.sourceSelection, source.selection) || !approved.some(entry => sameSelection(entry, source.selection))) return null;
+    || !sameSourceSelection(state.sourceSelection, source.selection) || !approved.some(entry => sameSourceSelection(entry, source.selection))) return null;
   return source;
 }
 

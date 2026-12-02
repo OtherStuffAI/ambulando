@@ -266,3 +266,14 @@ describe('TowerSyncService ownership', () => {
     expect(reconcile).not.toHaveBeenCalled();
   });
 });
+
+it('snapshots constructor inbox pins so caller mutation cannot change the owner selection', () => {
+  const configuration = { compatibility: [{ readVersion: '3', storageVersion: '3' }], approvedSourceInstallations: [{ alias: 'fixture', providerChecksum: 'original' }] };
+  const service = new TowerSyncService({ workspaceKey: 'configuration-only', inboxConfiguration: configuration });
+  configuration.compatibility[0].readVersion = '4';
+  configuration.approvedSourceInstallations[0].providerChecksum = 'changed';
+  expect(service.inboxConfiguration.compatibility[0].readVersion).toBe('3');
+  expect(service.inboxConfiguration.approvedSourceInstallations[0].providerChecksum).toBe('original');
+  expect(Object.isFrozen(service.inboxConfiguration.approvedSourceInstallations)).toBe(true);
+  service.dispose();
+});

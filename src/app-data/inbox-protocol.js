@@ -6,8 +6,12 @@ import { inboxCounter, inboxTable, planInboxCommand } from './inbox-commands.js'
 export const INBOX_PROFILE = Object.freeze({ version: '2', checksum: manifest.checksum });
 export const INBOX_TABLES = Object.freeze(['resource_view_states', 'file_resource_view_states']);
 // Explicit read/storage pairs. A retained read manifest alone does not promise
-// compatibility with newer installed storage. Draft pairs belong in fixtures.
-export const INBOX_COMPATIBILITY = Object.freeze([Object.freeze({ readVersion: '2', readChecksum: manifest.checksum, storageVersion: '2', storageChecksum: manifest.checksum })]);
+// compatibility with newer installed storage. Retain immutable read2 across this
+// exact additive upgrade; read3 and source installations remain fixture-only.
+export const INBOX_COMPATIBILITY = Object.freeze([
+  Object.freeze({ readVersion: '2', readChecksum: manifest.checksum, storageVersion: '2', storageChecksum: manifest.checksum }),
+  Object.freeze({ readVersion: '2', readChecksum: manifest.checksum, storageVersion: '3', storageChecksum: '835d0fa72e64f168213251594d6dfe12c0a6b0e94b7f4a9290cda34617adadbc' }),
+]);
 const fail = code => { throw new MappingError(code); };
 const part = value => encodeURIComponent(String(value));
 function base(ctx) {
@@ -15,7 +19,7 @@ function base(ctx) {
   return `/api/v5/workspaces/${part(ctx.workspaceId)}/apps/${part(ctx.appNpub)}`;
 }
 export function inboxRequest(ctx, suffix, method = 'GET', body = null) {
-  return { method, path: `${base(ctx)}/${suffix}`, headers: { 'x-nstack-app-data-manifest-version': '2' }, body: body === null ? null : JSON.stringify(body) };
+  return { method, path: `${base(ctx)}/${suffix}`, headers: { 'x-nstack-app-data-manifest-version': ctx.readProfile?.readVersion ?? '2' }, body: body === null ? null : JSON.stringify(body) };
 }
 export function planInboxReadProfile(discovered, matrix = INBOX_COMPATIBILITY) {
   // Discovery remains on the known legacy profile; never guess a newer header
@@ -38,6 +42,22 @@ export function verifyInboxCapabilities(capabilities, matrix = INBOX_COMPATIBILI
   }
   return true;
 }
+// Backend read-profile verification preserves every old column/policy, and its
+// receipt hash excludes storage version. Only this reviewed read2 upgrade may
+// cross a frozen storage pair; neither request bytes nor saved metadata change.
+export function verifyInboxAttemptCompatibility(attempt, profile, matrix = INBOX_COMPATIBILITY) {
+  const same = (a, b) => ['readVersion', 'readChecksum', 'storageVersion', 'storageChecksum'].every(key => a?.[key] === b?.[key]);
+  const known = (candidate, allowed) => allowed.some(pair => same(pair, candidate));
+  const prior = attempt.profile ?? INBOX_COMPATIBILITY[0]; // historical writers only emitted header2
+  const unchanged = known(prior, matrix) && same(prior, profile);
+  const forward = known(prior, INBOX_COMPATIBILITY) && known(profile, INBOX_COMPATIBILITY)
+    && prior.readVersion === '2' && profile.readVersion === '2' && prior.storageVersion === '2' && profile.storageVersion === '3';
+  if (!known(profile, matrix) || !unchanged && !forward
+    || attempt.request && attempt.request.headers?.['x-nstack-app-data-manifest-version'] !== profile.readVersion) {
+    throw Object.assign(new Error('A saved inbox change needs compatibility review. Its original request has been kept.'), { code: 'inbox_attempt_profile_held' });
+  }
+  return true;
+}
 export function inboxPlanRequest(ctx, plan) {
   if (plan.op === 'noop') return null;
   if (!['insert', 'update'].includes(plan.op) || !INBOX_TABLES.includes(plan.table)) fail('bad_inbox_plan');
@@ -50,7 +70,7 @@ export function inboxPlanRequest(ctx, plan) {
 // retries this exact path/body/id. Only an explicit CAS rejection may replan.
 export function prepareInboxAttempt(ctx, command, existing) {
   const plan = planInboxCommand({ ...command, existing });
-  return { command, plan, request: ['noop', 'conflict'].includes(plan.op) ? null : inboxPlanRequest(ctx, plan) };
+  return { command, plan, profile: ctx.readProfile ?? INBOX_COMPATIBILITY[0], sourceSelection: command.resourceType === 'file' ? ctx.sourceSelection ?? null : null, request: ['noop', 'conflict'].includes(plan.op) ? null : inboxPlanRequest(ctx, plan) };
 }
 export function rebaseInboxAttempt(ctx, previous, canonical, newMutationId) {
   if (!newMutationId || newMutationId === previous.command.mutationId) fail('rebase_requires_new_mutation_id');

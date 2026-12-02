@@ -2,9 +2,9 @@ import { liveQuery } from 'dexie';
 import { getWorkspaceDb } from '../db.js';
 import { genericInboxContext } from './inbox-store.js';
 import { inboxCounter, joinInboxSource } from './inbox-commands.js';
-import { freshFileSource } from './source-snapshot.js';
+import { freshFileSource, sameSourceSelection } from './source-snapshot.js';
 const subscriptions = new WeakMap();
-const contextOrNull = store => { try { return genericInboxContext(store); } catch { return null; } };
+const contextOrNull = store => { try { return { ...genericInboxContext(store), sourceEpoch: store.genericInboxSourceEpoch ?? 0 }; } catch { return null; } };
 export const genericInboxManagerMixin = {
   genericInboxRows: [],
   genericInboxSources: [],
@@ -12,6 +12,7 @@ export const genericInboxManagerMixin = {
   genericInboxShowDismissed: false,
   genericInboxNotice: '',
   holdGenericInboxFileSources() {
+    this.genericInboxSourceEpoch = (this.genericInboxSourceEpoch ?? 0) + 1;
     if (this.genericInboxState) this.genericInboxState = { ...this.genericInboxState, fileSourcesFresh: false };
   },
   disposeGenericInbox() {
@@ -55,7 +56,7 @@ export const genericInboxManagerMixin = {
       let source;
       if (resourceType === 'file') {
         const now = this.getAgentActivityNowMs?.() ?? Date.now();
-        source = freshFileSource(this.genericInboxState, resourceId, contextOrNull(this), Date.now());
+        source = freshFileSource(this.genericInboxState, resourceId, contextOrNull(this), Date.now(), this.getTowerSyncService?.()?.inboxConfiguration?.approvedSourceInstallations);
         if (!source) {
           const time = Date.parse(card.inboxActivityAt);
           return !this.genericInboxShowDismissed && Number.isFinite(time) && time >= now - 5 * 86400000 && time <= now ? [{ ...card, genericInbox: undefined }] : [];
@@ -67,7 +68,7 @@ export const genericInboxManagerMixin = {
       let joined;
       try { joined = joinInboxSource({ ...source, authorized: true, activity_at: card.inboxActivityAt }, state, { now: this.getAgentActivityNowMs?.() ?? Date.now() }); } catch { return []; }
       if (!joined || joined.inbox_dismissed !== this.genericInboxShowDismissed) return [];
-      return [{ ...card, isUnread: joined.inbox_unread, genericInbox: { resourceType, resourceId, scopeId: source.scope_id, channelId: source.channel_id, activityVersion: inboxCounter(source.activity_version), observedInboxVersion: String(joined.inbox_version) } }];
+      return [{ ...card, isUnread: joined.inbox_unread, genericInbox: { resourceType, resourceId, scopeId: source.scope_id, channelId: source.channel_id, activityVersion: inboxCounter(source.activity_version), observedInboxVersion: String(joined.inbox_version), ...(resourceType === 'file' ? { sourceSelection: source.selection } : {}) } }];
     });
   },
   openGenericInboxCard(card, trigger = null) {
@@ -75,10 +76,12 @@ export const genericInboxManagerMixin = {
     if (card.inboxKind === 'task') return this.openAutopilotOverviewTask(card);
     if (card.inboxKind === 'document') return this.openAutopilotOverviewDocument(card);
     if (card.inboxKind === 'file') {
+      const openedContext = contextOrNull(this);
       const preview = this.openFilePreview(card, trigger);
       const requestId = this.filePreviewRequestId;
       if (card.genericInbox) void Promise.resolve(preview).then(() => {
-        if (this.filePreviewRequestId === requestId && this.chatImagePreviewModal?.open && !this.chatImagePreviewModal.loading && !this.chatImagePreviewModal.error) return this.runGenericInboxCommand(card, 'view');
+        const activeContext = contextOrNull(this);
+        if (openedContext && activeContext?.key === openedContext.key && activeContext.generation === openedContext.generation && activeContext.sourceEpoch === openedContext.sourceEpoch && this.filePreviewRequestId === requestId && this.chatImagePreviewModal?.open && !this.chatImagePreviewModal.loading && !this.chatImagePreviewModal.error) return this.runGenericInboxCommand(card, 'view');
       }).catch(() => {});
       return preview;
     }
@@ -86,18 +89,20 @@ export const genericInboxManagerMixin = {
   async runGenericInboxCommand(card, intent) {
     const observed = card.genericInbox;
     if (!observed || !this.genericInboxState?.ready) return false;
-    const context = genericInboxContext(this);
+    const context = contextOrNull(this);
+    if (!context) return false;
     if (observed.resourceType === 'file') {
       const now = this.getAgentActivityNowMs?.() ?? Date.now();
-      const witness = freshFileSource(this.genericInboxState, observed.resourceId, context, Date.now());
+      const witness = freshFileSource(this.genericInboxState, observed.resourceId, context, Date.now(), this.getTowerSyncService?.()?.inboxConfiguration?.approvedSourceInstallations);
       const visible = this.autopilotOverviewFiles?.find(row => row.record_id === observed.resourceId);
       const time = Date.parse(visible?.activityAt || visible?.updated_at || visible?.created_at || visible?.uploaded_at || '');
-      if (!witness || !visible || this.genericInboxSourceMatchesContext?.(visible) === false || !Number.isFinite(time) || time < now - 5 * 86400000 || time > now) return false;
+      if (!witness || !sameSourceSelection(witness.selection, observed.sourceSelection) || !visible || this.genericInboxSourceMatchesContext?.(visible) === false || !Number.isFinite(time) || time < now - 5 * 86400000 || time > now) return false;
     }
+    const sourceSelection = observed.resourceType === 'file' ? observed.sourceSelection : undefined;
     const service = this.getTowerSyncService();
     const mutationId = crypto.randomUUID();
     try {
-      await service.materialize('workspace-bundle', { generic_inbox_operation: { action: 'queue', context, command: { ...observed, intent, mutationId } } }, { workspaceDbKey: this.workspaceDbKey, store: this.buildTowerPgMaterializationStoreSnapshot() });
+      await service.materialize('workspace-bundle', { generic_inbox_operation: { action: 'queue', context, command: { ...observed, ...(sourceSelection ? { sourceSelection } : {}), intent, mutationId } } }, { workspaceDbKey: this.workspaceDbKey, store: this.buildTowerPgMaterializationStoreSnapshot() });
       await this.requestTowerSyncFamily('generic-inbox');
       if (contextOrNull(this)?.key !== context.key) return false;
       const state = await getWorkspaceDb().generic_inbox_state.get(context.key);
@@ -114,7 +119,7 @@ export const genericInboxManagerMixin = {
     if (!this.genericInboxState?.everGeneric) return null;
     if (!this.genericInboxState.ready) return false;
     const source = resourceType === 'file'
-      ? freshFileSource(this.genericInboxState, resourceId, contextOrNull(this), Date.now())
+      ? freshFileSource(this.genericInboxState, resourceId, contextOrNull(this), Date.now(), this.getTowerSyncService?.()?.inboxConfiguration?.approvedSourceInstallations)
       : this.genericInboxSources.find(row => row.record_id === `${resourceType}:${resourceId}` && row.attention_eligible);
     if (!source) return false;
     const state = this.genericInboxRows.find(entry => entry.row.resource_type === resourceType && entry.row.resource_id === resourceId)?.row;

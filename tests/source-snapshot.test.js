@@ -50,7 +50,7 @@ describe('generic retained source capture', () => {
   });
   it.each(['actor', 'workspace', 'profile', 'generation'])('holds a persisted witness after %s switch', field => {
     const ctx = { key: 'actor-workspace', generation: 1 };
-    const source = { contextKey: ctx.key, generation: 1, expiresAt: 200, selection, captureSession: SOURCE_CAPTURE_SESSION };
+    const source = { contextKey: ctx.key, generation: 1, expiresAt: 200, selection, monotonicExpiresAt: performance.now() + 30000, captureSession: SOURCE_CAPTURE_SESSION };
     const state = { fileSourcesFresh: true, sourceSelection: selection, fileSources: { [id]: source } };
     expect(freshFileSource(state, id, ctx, 100, [selection])).toBe(source);
     if (field === 'profile') state.sourceSelection = { ...selection, profileVersion: '100' };
@@ -60,7 +60,7 @@ describe('generic retained source capture', () => {
   });
   it('holds an expired/revoked witness and fences a context switch during transport', async () => {
     const ctx = { key: 'actor-workspace', generation: 1 };
-    const state = { fileSourcesFresh: true, sourceSelection: selection, fileSources: { [id]: { contextKey: ctx.key, generation: 1, expiresAt: 200, selection, captureSession: SOURCE_CAPTURE_SESSION } } };
+    const state = { fileSourcesFresh: true, sourceSelection: selection, fileSources: { [id]: { contextKey: ctx.key, generation: 1, expiresAt: 200, selection, monotonicExpiresAt: performance.now() + 30000, captureSession: SOURCE_CAPTURE_SESSION } } };
     expect(freshFileSource(state, id, ctx, 200, [selection])).toBeNull();
     expect(freshFileSource(state, id, null, 100, [selection])).toBeNull();
     state.fileSources[id].captureSession = 'prior-process';
@@ -84,4 +84,13 @@ describe('generic retained source capture', () => {
     expect(verifySourceSelection(caps, selection, [selection])).toEqual(selection);
     expect(() => verifySourceSelection({ ...caps, storage_manifest_sha256: 'different' }, selection, [selection])).toThrow();
   });
+});
+
+it('holds a witness on monotonic lease expiry despite a backwards wall clock and on a newer source hint', () => {
+  const ctx = { key: 'lease', generation: 1, sourceEpoch: 0 };
+  const source = { contextKey: ctx.key, generation: 1, sourceEpoch: 0, expiresAt: 1000, monotonicExpiresAt: 200, selection, captureSession: SOURCE_CAPTURE_SESSION };
+  const state = { fileSourcesFresh: true, sourceSelection: selection, fileSources: { [id]: source } };
+  expect(freshFileSource(state, id, ctx, 100, [selection], 199)).toBe(source);
+  expect(freshFileSource(state, id, ctx, 1, [selection], 200)).toBeNull();
+  expect(freshFileSource(state, id, { ...ctx, sourceEpoch: 1 }, 100, [selection], 199)).toBeNull();
 });

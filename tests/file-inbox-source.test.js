@@ -17,7 +17,7 @@ function harness() {
   const store = { ...genericInboxManagerMixin, testContext: { key: 'fixture-actor-workspace', generation: 1 }, genericInboxRows: [], genericInboxSources: [],
     genericInboxShowDismissed: false, getAgentActivityNowMs: () => joins.now, autopilotOverviewFiles: [card], genericInboxSourceMatchesContext: () => true };
   store.genericInboxState = { ready: true, everGeneric: true, fileSourcesFresh: true, sourceSelection: fixture.selection, fileSources: {
-    [id]: { resource_type: 'file', resource_id: id, contextKey: store.testContext.key, generation: 1, selection: fixture.selection, captureSession: SOURCE_CAPTURE_SESSION, expiresAt: Date.now() + 30000,
+    [id]: { resource_type: 'file', resource_id: id, contextKey: store.testContext.key, generation: 1, selection: fixture.selection, monotonicExpiresAt: performance.now() + 30000, captureSession: SOURCE_CAPTURE_SESSION, expiresAt: Date.now() + 30000,
       scope_id: card.scope_id, channel_id: card.channel_id, activity_version: vector.input.activityVersion },
   } };
   const project = () => store.projectGenericInboxCards([card]);
@@ -74,4 +74,16 @@ it.each(['expiry', 'revocation', 'actor', 'workspace', 'profile', 'generation', 
   if (reason === 'generation') store.testContext.generation++;
   if (reason === 'scope') store.genericInboxSourceMatchesContext = () => false;
   expect(await store.runGenericInboxCommand(card, 'dismiss')).toBe(false);
+});
+
+it('does not mark a decoded preview read after its workspace generation changes', async () => {
+  const { store, project } = harness();
+  let finish;
+  store.openFilePreview = () => new Promise(resolve => { finish = resolve; });
+  store.runGenericInboxCommand = vi.fn();
+  const pending = store.openGenericInboxCard(project()[0]);
+  store.testContext = { ...store.testContext, generation: 2 };
+  store.chatImagePreviewModal = { open: true, loading: false, error: '' };
+  finish(); await pending; await Promise.resolve();
+  expect(store.runGenericInboxCommand).not.toHaveBeenCalled();
 });

@@ -144,3 +144,30 @@ it('Canvas uses exact NIP-98 workspace routes and signed mutation payloads', asy
     expect(options.headers['x-flightdeck-pg-app-npub']).toBe('app');
   }
 });
+
+it('routes inbox discovery1 and injected selected3 through the same signer with exact bytes', async () => {
+  const root = '/api/v5/workspaces/workspace/apps/app';
+  await api.executeInboxRequest({ method: 'GET', path: `${root}/capabilities`, body: null, headers: { 'x-nstack-app-data-manifest-version': '1' } });
+  const body = '{"client_mutation_id":"frozen", "expected_row_version":"9007199254740997"}';
+  await api.executeInboxRequest({ method: 'PATCH', path: `${root}/tables/resource_view_states/rows/id`, body, headers: { 'x-nstack-app-data-manifest-version': '3' } }, { readProfile: { readVersion: '3' } });
+  expect(native.fetch.mock.calls[0][1].headers['x-nstack-app-data-manifest-version']).toBe('1');
+  const sent = native.fetch.mock.calls[1][1];
+  expect(sent.headers['x-nstack-app-data-manifest-version']).toBe('3');
+  expect(sent.body).toBe(body);
+  expect(JSON.parse(sent.headers.Authorization).body).toBe(body);
+  await expect(api.executeInboxRequest({ method: 'POST', path: `${root}/sync`, body: '{}', headers: { 'x-nstack-app-data-manifest-version': '3' } })).rejects.toThrow('Invalid inbox request');
+  expect(native.fetch).toHaveBeenCalledTimes(2);
+});
+it('rechecks inbox generation after signing and before the actual network send', async () => {
+  let release, current = true;
+  createNip98AuthHeader.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+  const pending = api.executeInboxRequest({ method: 'POST', path: '/api/v5/workspaces/w/apps/a/sync', body: '{}', headers: { 'x-nstack-app-data-manifest-version': '2' } }, { beforeRequest: () => { if (!current) throw new Error('generation changed'); } });
+  await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+  current = false; release('signed');
+  await expect(pending).rejects.toThrow('generation changed');
+  expect(native.fetch).not.toHaveBeenCalled();
+});
+it.each([401, 403, 404])('keeps typed file-reader HTTP%s classification available to the inbox owner', async status => {
+  native.fetch.mockImplementationOnce(async () => Response.json({ code: 'denied' }, { status }));
+  await expect(api.getTowerPgFile('workspace', 'file')).rejects.toMatchObject({ status, code: 'denied', method: 'GET' });
+});
