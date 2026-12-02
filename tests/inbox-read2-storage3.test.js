@@ -1,0 +1,137 @@
+import 'fake-indexeddb/auto';
+import Dexie from 'dexie';
+import { afterEach, expect, it, vi } from 'vitest';
+import { applyGenericInboxOperation } from '../src/app-data/inbox-store.js';
+import { synchronizeGenericInbox } from '../src/app-data/inbox-sync.js';
+import { INBOX_COMPATIBILITY, INBOX_PROFILE, prepareInboxAttempt } from '../src/app-data/inbox-protocol.js';
+import { APPROVED_SOURCE_INSTALLATIONS } from '../src/app-data/source-snapshot.js';
+import vectors from './fixtures/app-data/inbox-commands.v1.json';
+
+vi.mock('../src/app-data/inbox-store.js', async original => ({ ...await original(), genericInboxContext: store => store.testContext }));
+const context = { key: 'read2-compatibility', workspaceId: '2e5caefd-dd65-45d2-b747-ee874e8e5fc9', actorId: 'actor', appNpub: 'npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5' };
+const command = vectors.vectors.find(vector => vector.name === 'dismiss-preserves-read-and-override').input;
+const row = { ...command.existing, workspace_id: context.workspaceId, created_by_actor_id: context.actorId };
+const databases = [];
+const capabilities = profile => ({ contract: 'app-data-v5', app_slug: 'ambulando', ready: true,
+  manifest_version: profile.readVersion, manifest_sha256: profile.readChecksum,
+  storage_manifest_version: profile.storageVersion, storage_manifest_sha256: profile.storageChecksum,
+  read_profile: { version: profile.readVersion, verified: true },
+  tables: ['resource_view_states', 'file_resource_view_states'].map(name => ({ name, key_scope: 'actor', policy_mode: 'owner_only', binding: { state: 'active', verified: true } })),
+});
+const apply = (db, action, fields = {}) => applyGenericInboxOperation({ context, action, ...fields }, db);
+async function database() {
+  const db = new Dexie(`read2-storage3-${crypto.randomUUID()}`);
+  db.version(1).stores({ generic_inbox_rows: '&key, context', generic_inbox_state: '&key' });
+  databases.push(db);
+  await apply(db, 'sync', { rows: [], cursor: 'storage2-cursor' });
+  await apply(db, 'queue', { command });
+  return db;
+}
+afterEach(async () => { for (const db of databases.splice(0)) await db.delete(); });
+function harness(db, transport) {
+  const service = { disposed: false, readAbortController: new AbortController(), coalesce: (_key, run) => run(),
+    materialize: (_family, input) => applyGenericInboxOperation(input.generic_inbox_operation, db) };
+  const store = { testContext: context, workspaceDbKey: 'isolated', getTowerSyncService: () => service, buildTowerPgMaterializationStoreSnapshot: () => ({}) };
+  return { store, options: { db, transport, readSource: async () => ({ id: command.resourceId, scope_id: command.scopeId, channel_id: command.channelId, activity_version: command.activityVersion }) } };
+}
+function transport(state, requests, writes) {
+  return async request => {
+    requests.push(structuredClone(request));
+    if (request.path.endsWith('/capabilities')) return { status: 200, body: state.caps ?? capabilities(state.profile) };
+    if (request.path.endsWith('/sync')) {
+      if (state.reset) { state.reset = false; return { status: 409, body: { code: 'reset_required' } }; }
+      return { status: 200, body: { rows: [], cursor: 'compatible-cursor', has_more: false } };
+    }
+    if (request.path.endsWith('/query')) return { status: 200, body: { rows: [row], has_more: false } };
+    if (request.path.includes('/tables/resource_view_states/rows/')) {
+      writes.push(structuredClone(request));
+      if (state.loseReply) { state.loseReply = false; throw new Error('Response lost after commit'); }
+      return { status: 200, body: { status: 'committed', replayed: true } };
+    }
+    throw new Error(`Unexpected compatibility request: ${request.path}`);
+  };
+}
+
+it.each(['legacy', 'frozen'])('replays exact %s read2 request after storage2 to storage3 and reload', async kind => {
+  const db = await database(), requests = [], writes = [];
+  const attempt = prepareInboxAttempt(context, command, row);
+  if (kind === 'legacy') delete attempt.profile;
+  await apply(db, 'attempt', { id: command.mutationId, attempt });
+  const state = { profile: INBOX_COMPATIBILITY[0], loseReply: true };
+  const send = transport(state, requests, writes);
+  let h = harness(db, send);
+  await expect(synchronizeGenericInbox(h.store, h.options)).rejects.toThrow('Response lost');
+  const original = (await db.generic_inbox_state.get(context.key)).pending[0].attempt;
+  db.close(); await db.open();
+  h = harness(db, send);
+  state.profile = INBOX_COMPATIBILITY[1]; state.reset = true;
+  await expect(synchronizeGenericInbox(h.store, h.options)).resolves.toEqual({ reset: true });
+  expect((await db.generic_inbox_state.get(context.key)).pending[0].attempt).toEqual(original);
+  await synchronizeGenericInbox(h.store, h.options);
+  expect(writes).toEqual([original.request, original.request]);
+  expect(JSON.parse(writes[1].body).client_mutation_id).toBe(command.mutationId);
+  expect(requests.every(request => request.headers['x-nstack-app-data-manifest-version'] === '2')).toBe(true);
+  expect((await db.generic_inbox_state.get(context.key)).pending).toEqual([]);
+  expect(APPROVED_SOURCE_INSTALLATIONS).toEqual([]);
+});
+
+it('freezes a new storage3 attempt under immutable read2 and holds it on storage rollback', async () => {
+  const db = await database(), requests = [], writes = [];
+  const state = { profile: INBOX_COMPATIBILITY[1], loseReply: true };
+  const h = harness(db, transport(state, requests, writes));
+  await expect(synchronizeGenericInbox(h.store, h.options)).rejects.toThrow('Response lost');
+  const original = (await db.generic_inbox_state.get(context.key)).pending[0].attempt;
+  expect(original.profile).toEqual(INBOX_COMPATIBILITY[1]);
+  state.profile = INBOX_COMPATIBILITY[0];
+  await expect(synchronizeGenericInbox(h.store, h.options)).rejects.toMatchObject({ code: 'inbox_attempt_profile_held' });
+  const held = await db.generic_inbox_state.get(context.key);
+  expect(held.pending[0].attempt).toEqual(original);
+  expect(held.error).toContain('original request has been kept');
+  expect(writes).toHaveLength(1);
+});
+
+it.each([
+  { readVersion: '3', readChecksum: INBOX_COMPATIBILITY[1].storageChecksum },
+  { readChecksum: 'wrong-reader' },
+  { storageVersion: '3', storageChecksum: 'wrong-storage' },
+  { storageVersion: '4', storageChecksum: 'unknown' },
+])('holds unknown selected pair %j without writing or losing pending bytes', async changed => {
+  const db = await database(), requests = [], writes = [];
+  const attempt = prepareInboxAttempt(context, command, row);
+  await apply(db, 'attempt', { id: command.mutationId, attempt });
+  const state = { profile: { ...INBOX_COMPATIBILITY[0], ...changed } };
+  const h = harness(db, transport(state, requests, writes));
+  await expect(synchronizeGenericInbox(h.store, h.options)).rejects.toThrow();
+  expect(writes).toEqual([]);
+  expect((await db.generic_inbox_state.get(context.key)).pending[0].attempt).toEqual(attempt);
+  expect(requests.every(request => request.headers['x-nstack-app-data-manifest-version'] === '2')).toBe(true);
+});
+
+it.each(['read-digest', 'storage-digest', 'header3'])('visibly holds incompatible frozen %s without re-encoding it', async reason => {
+  const db = await database(), requests = [], writes = [];
+  const attempt = prepareInboxAttempt(context, command, row);
+  if (reason === 'header3') attempt.request.headers['x-nstack-app-data-manifest-version'] = '3';
+  else attempt.profile = { ...attempt.profile, [reason === 'read-digest' ? 'readChecksum' : 'storageChecksum']: 'unapproved' };
+  await apply(db, 'attempt', { id: command.mutationId, attempt });
+  const state = { profile: INBOX_COMPATIBILITY[1] };
+  const h = harness(db, transport(state, requests, writes));
+  await expect(synchronizeGenericInbox(h.store, h.options)).rejects.toMatchObject({ code: 'inbox_attempt_profile_held' });
+  const held = await db.generic_inbox_state.get(context.key);
+  expect(held.pending[0].attempt).toEqual(attempt);
+  expect(held.error).toContain('compatibility review');
+  expect(writes).toEqual([]);
+});
+
+it('keeps file source controls held while an unrelated read2 command uses storage3', async () => {
+  const db = await database(), requests = [], writes = [];
+  const file = { ...vectors.vectors.find(vector => vector.name === 'file-partition').input, mutationId: 'compat-file.1' };
+  await apply(db, 'queue', { command: file });
+  const h = harness(db, transport({ profile: INBOX_COMPATIBILITY[1] }, requests, writes));
+  await synchronizeGenericInbox(h.store, h.options);
+  expect(writes).toHaveLength(1);
+  expect(requests.every(request => !request.path.includes('/sources/'))).toBe(true);
+  const held = await db.generic_inbox_state.get(context.key);
+  expect(held.pending.map(op => op.id)).toEqual([file.mutationId]);
+  expect(held.fileSourcesFresh).toBe(false);
+  expect(INBOX_PROFILE.version).toBe('2');
+});

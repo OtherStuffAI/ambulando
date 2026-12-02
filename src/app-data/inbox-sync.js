@@ -3,7 +3,7 @@ import { APPROVED_SOURCE_INSTALLATIONS, SOURCE_CAPTURE_SESSION, captureSourceSna
 import { getWorkspaceDb } from '../db.js';
 import { inboxCounter } from './inbox-commands.js';
 import { genericInboxContext } from './inbox-store.js';
-import { inboxRequest, inboxRowRequest, inboxNaturalKeyRequest, inboxSyncRequest, parseInboxSyncPage, prepareInboxAttempt, rebaseInboxAttempt, verifyInboxCapabilities } from './inbox-protocol.js';
+import { inboxRequest, inboxRowRequest, inboxNaturalKeyRequest, inboxSyncRequest, parseInboxSyncPage, prepareInboxAttempt, rebaseInboxAttempt, verifyInboxCapabilities, verifyInboxAttemptCompatibility, INBOX_COMPATIBILITY } from './inbox-protocol.js';
 
 export async function readAuthorizedInboxSource(context, command) {
   const readers = { thread: getTowerPgThread, task: getTowerPgTask, document: getTowerPgDoc, file: getTowerPgFile };
@@ -46,7 +46,7 @@ export async function captureInboxFileSources({ context, capabilities, cards, se
 // A family of TowerSyncService, never a second poller or writer. The transport
 // and source reader are injectable for isolated client conformance tests.
 export async function synchronizeGenericInbox(store, options = {}) {
-  const context = genericInboxContext(store);
+  const context = { ...genericInboxContext(store) };
   const service = store.getTowerSyncService();
   const db = options.db ?? getWorkspaceDb();
   if (!service) return;
@@ -71,6 +71,8 @@ export async function synchronizeGenericInbox(store, options = {}) {
       if (caps.status === 200 || caps.body?.code === 'unsupported_read_profile') await materialize({ action: 'profile' });
       if (caps.status !== 200) throw new Error(caps.body?.code ?? 'Inbox profile unavailable');
       verifyInboxCapabilities(caps.body);
+      context.readProfile = INBOX_COMPATIBILITY.find(pair => pair.readVersion === caps.body.manifest_version && pair.readChecksum === caps.body.manifest_sha256
+        && pair.storageVersion === caps.body.storage_manifest_version && pair.storageChecksum === caps.body.storage_manifest_sha256);
       await materialize({ action: 'profile' });
       // An approved identity is pinned in source by a later reviewed release.
       // Injectable fixture pins exercise this path without a live installation.
@@ -112,6 +114,7 @@ export async function synchronizeGenericInbox(store, options = {}) {
         if (op.conflict) continue;
         let attempt = op.attempt;
         if (op.command.resourceType === 'file' && (!selection || !fileCaptureReady)) continue;
+        if (attempt) verifyInboxAttemptCompatibility(attempt, context.readProfile);
         let authorized;
         if (op.command.resourceType === 'file') {
           try {
