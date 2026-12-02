@@ -367,22 +367,39 @@ describe('qualified E1 routes are admitted only by content inspection', () => {
     await expectNothingLeft(() => api.createTowerPgChannelMessage(otherWs, CHANNEL, body, { baseUrl: BASE }));
   });
 
+  it('the live transport resend body (I plus its signed generation) passes the real gate unchanged', async () => {
+    const { signE1Instruction } = await import('../src/e1/content.js');
+    const { createTowerE1Transport } = await import('../src/e1/transport.js');
+    const body = await messageBody();
+    const resend = await signE1Instruction({ mEvent: body.e1.m_event, recipients: [['agent', makeSigner().pubkeyHex, 'explicit_mention', '']], signer, parentInstructionUuid: crypto.randomUUID(), currentPolicyGeneration: '1' });
+    net.fetch = vi.fn(async () => okResponse({ instruction: { status: 'admitted' } }));
+    const transport = createTowerE1Transport({ baseUrl: BASE, appNpub: 'app' }, api);
+    await transport.submitInstructionResend(WS, { i_event: resend, expected_policy_generation: 1 });
+    expect(JSON.parse(net.fetch.mock.calls[0][1].body)).toEqual({ i_event: resend, expected_policy_generation: 1 });
+  });
+
   it('instruction resends pass only as same-author, workspace-bound, parent-linked I events', async () => {
     const { signE1Instruction } = await import('../src/e1/content.js');
     const body = await messageBody();
     const recipients = [['agent', makeSigner().pubkeyHex, 'explicit_mention', '']];
     const resend = await signE1Instruction({ mEvent: body.e1.m_event, recipients, signer, parentInstructionUuid: crypto.randomUUID(), currentPolicyGeneration: '4' });
-    await api.submitTowerPgE1Instruction(WS, { i_event: resend }, { baseUrl: BASE });
+    // Tower's route requires expected_policy_generation; it must be exactly I[17] (here '4').
+    await api.submitTowerPgE1Instruction(WS, { i_event: resend, expected_policy_generation: 4 }, { baseUrl: BASE });
     expect(net.fetch).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(net.fetch.mock.calls[0][1].body)).toEqual({ i_event: resend, expected_policy_generation: 4 });
     net.fetch.mockClear();
     net.sign.mockClear();
     const initial = await signE1Instruction({ mEvent: body.e1.m_event, recipients, signer });
-    await expectNothingLeft(() => api.submitTowerPgE1Instruction(WS, { i_event: initial }, { baseUrl: BASE }));
-    await expectNothingLeft(() => api.submitTowerPgE1Instruction(WS, { i_event: resend, note: CANARY }, { baseUrl: BASE }));
-    await expectNothingLeft(() => api.submitTowerPgE1Instruction(WS, { i_event: { ...resend, content: resend.content.replace('flightdeck', 'flightdesk') } }, { baseUrl: BASE }));
+    await expectNothingLeft(() => api.submitTowerPgE1Instruction(WS, { i_event: initial, expected_policy_generation: 4 }, { baseUrl: BASE }));
+    await expectNothingLeft(() => api.submitTowerPgE1Instruction(WS, { i_event: resend }, { baseUrl: BASE }));
+    await expectNothingLeft(() => api.submitTowerPgE1Instruction(WS, { i_event: resend, expected_policy_generation: 3 }, { baseUrl: BASE }));
+    await expectNothingLeft(() => api.submitTowerPgE1Instruction(WS, { i_event: resend, expected_policy_generation: '4' }, { baseUrl: BASE }));
+    await expectNothingLeft(() => api.submitTowerPgE1Instruction(WS, { i_event: resend, expected_policy_generation: 4, expected_membership_revision: 1 }, { baseUrl: BASE }));
+    await expectNothingLeft(() => api.submitTowerPgE1Instruction(WS, { i_event: resend, expected_policy_generation: 4, note: CANARY }, { baseUrl: BASE }));
+    await expectNothingLeft(() => api.submitTowerPgE1Instruction(WS, { i_event: { ...resend, content: resend.content.replace('flightdeck', 'flightdesk') }, expected_policy_generation: 4 }, { baseUrl: BASE }));
     const otherWs = crypto.randomUUID();
     await keys.markEncryptedExpected(me.pubkeyHex, otherWs, 'explicit_pin');
-    await expectNothingLeft(() => api.submitTowerPgE1Instruction(otherWs, { i_event: resend }, { baseUrl: BASE }));
+    await expectNothingLeft(() => api.submitTowerPgE1Instruction(otherWs, { i_event: resend, expected_policy_generation: 4 }, { baseUrl: BASE }));
   });
 
   it('document bodies upload only as a registered, workspace-bound E1 container and bind to the manifest', async () => {

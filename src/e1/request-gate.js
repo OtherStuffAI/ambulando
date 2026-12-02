@@ -262,7 +262,7 @@ const QUALIFIED_WORKSPACE_ROUTES = Object.freeze([
   route('PATCH', `/docs/${SEG}`, e1RecordRoute('document', 'update'), [FIELD.uuid]),
   // Explicit same-author resend after a terminal instruction_stale (the only standalone I this client sends).
   route('POST', '/encryption/instructions', (body, { workspaceId, identityHex }) => {
-    if (!plainObject(body) || Object.keys(body).some((key) => key !== 'i_event')) throw refusal('Instruction resend carries non-allowlisted fields');
+    if (!plainObject(body) || Object.keys(body).some((key) => key !== 'i_event' && key !== 'expected_policy_generation')) throw refusal('Instruction resend carries non-allowlisted fields');
     assertStrictEvent(body.i_event, 'Instruction');
     let instruction;
     try {
@@ -273,6 +273,10 @@ const QUALIFIED_WORKSPACE_ROUTES = Object.freeze([
     if (instruction.author_pubkey !== identityHex || instruction.workspace_uuid !== workspaceId
       || !instruction.parent_instruction_uuid || instruction.trigger_revision !== '') {
       throw refusal('Only a same-author resend bound to this workspace is allowed');
+    }
+    // The required policy fence must be exactly the generation the I was signed under.
+    if (!FIELD.count(body.expected_policy_generation) || body.expected_policy_generation !== Number(instruction.policy_generation)) {
+      throw refusal('Instruction resend policy generation must match the signed instruction');
     }
   }),
   route('POST', '/storage/prepare', (body) => {

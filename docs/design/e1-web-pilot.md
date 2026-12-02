@@ -274,6 +274,15 @@ are Tower PG only.
   ("Share earlier items" is on by default), the consumed challenge is persisted,
   and then the grants are posted. Access stays locked until the grant verifies
   against the pinned anchor policy.
+- **Agents.** The holder explicitly chooses Person or Agent when inviting a new
+  member; the existing member `kind` is used (no npub guessing). A bot must be a
+  member of kind `agent`, otherwise the mention picker offers it as a person and
+  no agent instruction (I) is signed. A choice that contradicts an existing
+  member's kind is refused.
+- **Instruction resend.** `POST …/encryption/instructions` sends
+  `{ i_event, expected_policy_generation }`. The generation is exactly the I's
+  signed `I[17]`; the gate refuses a missing, different or non-integer value
+  and any other field.
 - **Catch-up.** `syncE1WorkspaceAccess` installs roll grants for new epochs and
   applies policy updates on held epochs, one generation at a time. A server head
   behind the local head is a security alert.
@@ -355,7 +364,7 @@ alternative UI.
 | Create | `connect-create-encrypted` |
 | Invite banner | `e1-join-banner`, `e1-accept-invite`, `e1-check-access` |
 | Encryption tab | `settings-tab-encryption` (Settings navigation), `settings-encryption`, `e1-access-card[data-workspace-id]`, `e1-rotation-preview`, `e1-rotation-recipients`, `e1-rotation-unverified`, `e1-rotate-confirm`, `e1-retry-sharing`, `e1-reshare`, `e1-reshare-item[data-recipient-npub]`, `e1-share-current-key`, `e1-status`, `e1-sync`, `e1-unlock`, `e1-lock`, `e1-rotate`, `e1-retry`, `e1-pending-change`, `e1-unsupported` |
-| Invites and pending access | `e1-invite-form`, `e1-invite-npub`, `e1-invite-submit`, `e1-invite-link`, `e1-refresh-pending`, `e1-pending-item[data-recipient-npub]`, `e1-share-history`, `e1-confirm-access` |
+| Invites and pending access | `e1-invite-form`, `e1-invite-kind-person`, `e1-invite-kind-agent`, `e1-invite-npub`, `e1-invite-submit`, `e1-invite-link`, `e1-refresh-pending`, `e1-pending-item[data-recipient-npub]`, `e1-share-history`, `e1-confirm-access` |
 | Recovery | `e1-backup-passphrase`, `e1-backup-text`, `e1-export-backup`, `e1-restore-text`, `e1-restore-backup` |
 | Rows | messages, replies, thread parents, task cards and rows, task detail and the document editor header carry `data-record-id` |
 

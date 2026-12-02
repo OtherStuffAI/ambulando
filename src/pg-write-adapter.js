@@ -62,7 +62,7 @@ import { getE1Signer, resolveE1WriteMode } from './e1/runtime.js';
 import { E1Refusal } from './e1/errors.js';
 import { createTowerE1Transport } from './e1/transport.js';
 import { instructionStateFor } from './e1/content.js';
-import { verifyWriteManifestEvent } from './e1/sdk.js';
+import { parseInstructionEvent, verifyWriteManifestEvent } from './e1/sdk.js';
 import {
   buildE1InstructionResend,
   buildE1MessageCommand,
@@ -1001,7 +1001,9 @@ export async function resendTowerPgMessageInstructionFromLocal(store, message, {
   const e1Mode = await resolveE1WriteMode(context);
   if (!e1Mode.encrypted) refuseUnsupportedE1Operation('Resending agent instructions');
   const iEvent = await buildE1InstructionResend({ row: message, keyring: e1Mode.keyring, signer: await getE1Signer(context) });
-  const receipt = await (transport || createTowerE1Transport(context, e1Api())).submitInstructionResend(context.workspaceId, { i_event: iEvent });
+  // Tower requires the policy fence; it is exactly the verified generation this I was signed under (I[17]).
+  const expectedPolicyGeneration = Number(parseInstructionEvent(iEvent).policy_generation);
+  const receipt = await (transport || createTowerE1Transport(context, e1Api())).submitInstructionResend(context.workspaceId, { i_event: iEvent, expected_policy_generation: expectedPolicyGeneration });
   return { ...message, e1_instruction: instructionStateFor(iEvent, { mEvent: message.pg_e1.m_event, receipt }) };
 }
 

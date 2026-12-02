@@ -252,6 +252,22 @@ describe('E1 web write boundary', () => {
     await expect(held.getActiveEpoch(WS)).rejects.toMatchObject({ code: 'missing_epoch_key' });
   });
 
+  it('a bot mentioned as a person gets no instruction; the same bot as an agent gets exactly one recipient', async () => {
+    const signer = makeSigner();
+    const bot = makeSigner();
+    const keyring = await makeKeyStore(signer.pubkeyHex);
+    const asPerson = await sealE1Write(baseMessage(signer, keyring, {
+      payload: { body: `hi @[Bot](mention:person:${bot.npub})`, mentions: [{ type: 'person', npub: bot.npub, label: 'Bot' }] },
+    }));
+    expect(asPerson.recipients).toEqual([]);
+    expect(verifyWriteManifestEvent(asPerson.mEvent).notify_pubkeys).toEqual([bot.pubkeyHex]);
+    const asAgent = await sealE1Write(baseMessage(signer, keyring, {
+      payload: { body: `hi @[Bot](mention:agent:${bot.npub})`, mentions: [{ type: 'agent', npub: bot.npub, label: 'Bot' }] },
+    }));
+    expect(asAgent.recipients).toEqual([['agent', bot.pubkeyHex, 'explicit_mention', '']]);
+    expect(verifyWriteManifestEvent(asAgent.mEvent).notify_pubkeys).toEqual([]);
+  });
+
   it('notifies humans label-free via M[10] and instructs agents only through same-author explicit mentions', async () => {
     const signer = makeSigner();
     const human = makeSigner();

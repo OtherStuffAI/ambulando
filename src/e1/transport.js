@@ -24,7 +24,7 @@ import { unsupportedCapability } from './errors.js';
  * @property {(workspaceId: string, anchorEventId: string) => Promise<object>} getInviteAnchor
  * @property {(workspaceId: string, input: { proof_event: object }) => Promise<object>} submitRecipientProof
  * @property {(workspaceId: string, invitationUuid: string) => Promise<object[]>} listRecipientProofs
- * @property {(workspaceId: string, input: { i_event: object }) => Promise<object>} submitInstructionResend
+ * @property {(workspaceId: string, input: { i_event: object, expected_policy_generation: number }) => Promise<object>} submitInstructionResend
  *           Explicit same-author resend over an already-accepted M after a terminal
  *           `instruction_stale` (`POST …/encryption/instructions`). Resolves to the
  *           instruction receipt, including a terminal `instruction_stale` one.
@@ -81,9 +81,9 @@ export function createTowerE1Transport(context, api) {
     async listRecipientProofs(workspaceId, invitationUuid) {
       return (await api.listTowerPgE1RecipientProofs(workspaceId, { ...options, invitationUuid }))?.recipient_proofs || [];
     },
-    async submitInstructionResend(workspaceId, { i_event }) {
+    async submitInstructionResend(workspaceId, { i_event, expected_policy_generation }) {
       try {
-        const result = await api.submitTowerPgE1Instruction(workspaceId, { i_event }, options);
+        const result = await api.submitTowerPgE1Instruction(workspaceId, { i_event, expected_policy_generation }, options);
         return result?.instruction || result?.e1_receipts?.instruction || result;
       } catch (error) {
         // A fresh stale I is persisted as terminal and reported with its receipt.

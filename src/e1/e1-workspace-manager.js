@@ -80,6 +80,7 @@ export const e1WorkspaceManagerMixin = {
   e1PendingAccess: [],
   e1InviteLink: '',
   e1InviteNpub: '',
+  e1InviteKind: 'human',
   e1JoinToken: null,
   e1JoinState: '',
   e1BackupPassphrase: '',
@@ -213,10 +214,15 @@ export const e1WorkspaceManagerMixin = {
       const recipientNpub = String(this.e1InviteNpub || '').trim();
       const recipientPubkey = npubToCanonicalHex(recipientNpub);
       const context = this.e1Context();
-      const known = (this.pgWorkspaceMembers || []).some((member) => member.npub === recipientNpub);
-      if (!known) {
-        // The existing membership route admits them first (no profile text in encrypted workspaces).
-        await createTowerPgWorkspaceMember(this, context.workspaceId, { member_npub: recipientNpub, role: 'member', kind: 'human' }, context);
+      const kind = this.e1InviteKind === 'agent' ? 'agent' : 'human';
+      const existing = (this.pgWorkspaceMembers || []).find((member) => member.npub === recipientNpub);
+      if (!existing) {
+        // The existing membership route admits them first, with the kind the holder chose explicitly
+        // (agents must be members of kind 'agent' so mentions become agent instructions).
+        await createTowerPgWorkspaceMember(this, context.workspaceId, { member_npub: recipientNpub, role: 'member', kind }, context);
+        await this.refreshTowerPgWorkspaceMembers?.({ reason: 'mutation', force: true });
+      } else if ((existing.kind === 'agent' ? 'agent' : 'human') !== kind) {
+        throw new Error(`This npub is already a member as ${existing.kind === 'agent' ? 'an agent' : 'a person'}. Choose that option, or change the member first.`);
       }
       const { token } = await createE1Invite({
         custody: await this.e1Custody(), transport: context.transport, identity: await this.e1Identity(),
@@ -224,6 +230,7 @@ export const e1WorkspaceManagerMixin = {
       });
       this.e1InviteLink = inviteLinkFor(globalThis.location?.href || 'https://flightdeck.invalid/', token);
       this.e1InviteNpub = '';
+      this.e1InviteKind = 'human';
       this.e1PanelNotice = 'Send this link to them privately (not by email through this server). They open it while signed in, then you confirm them here.';
       return this.e1InviteLink;
     });

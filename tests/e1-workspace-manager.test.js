@@ -21,6 +21,16 @@ vi.mock('../src/api.js', async (importOriginal) => ({
   }),
 }));
 
+const invites = vi.hoisted(() => ({ members: [], anchors: [] }));
+vi.mock('../src/tower-command-intents.js', async (importOriginal) => ({
+  ...(await importOriginal()),
+  createTowerPgWorkspaceMember: vi.fn(async (_store, workspaceId, body) => { invites.members.push({ workspaceId, body }); return {}; }),
+}));
+vi.mock('../src/e1/governance.js', async (importOriginal) => ({
+  ...(await importOriginal()),
+  createE1Invite: vi.fn(async (input) => { invites.anchors.push(input); return { invitationUuid: 'i-1', token: { workspace_id: input.workspaceId, inviter_pubkey: 'a'.repeat(64), anchor_event_id: 'b'.repeat(64), epoch_manifest_digest: 'c'.repeat(64), key_commitment: 'R'.repeat(42) + 'Q', invite_secret_b64url: 'V'.repeat(42) + 'U', tower_base_url: '' } }; }),
+}));
+
 vi.mock('../src/backend-mode.js', async (importOriginal) => ({
   ...(await importOriginal()),
   isTowerPgBackendMode: () => true,
@@ -196,6 +206,57 @@ describe('existing-app encrypted workspace UI', () => {
   });
 });
 
+describe('explicit person or agent invitation (existing member kind)', () => {
+  const botNpub = nip19.npubEncode('b'.repeat(64));
+  function inviteStore(members = []) {
+    const store = makeStore({
+      session: { npub: nip19.npubEncode(net.identity.pubkeyHex) },
+      currentWorkspace: { workspaceId: crypto.randomUUID(), directHttpsUrl: 'https://tower.example' },
+      pgWorkspaceMembers: members,
+      refreshTowerPgWorkspaceMembers: vi.fn(async () => {}),
+    });
+    store.e1Custody = async () => ({});
+    store.e1Identity = async () => net.identity;
+    return store;
+  }
+  beforeEach(() => { invites.members.length = 0; invites.anchors.length = 0; });
+
+  it('adds a new bot as kind agent only when Agent is chosen, then refreshes members for mentions', async () => {
+    const store = inviteStore();
+    store.e1InviteNpub = botNpub;
+    store.e1InviteKind = 'agent';
+    await store.e1InviteMember();
+    expect(store.e1PanelError).toBe('');
+    expect(invites.members).toEqual([{ workspaceId: store.currentWorkspace.workspaceId, body: { member_npub: botNpub, role: 'member', kind: 'agent' } }]);
+    expect(store.refreshTowerPgWorkspaceMembers).toHaveBeenCalledWith({ reason: 'mutation', force: true });
+    expect(invites.anchors[0].recipientPubkey).toBe('b'.repeat(64));
+    expect(store.e1InviteKind).toBe('human');
+  });
+
+  it('defaults to a person and never guesses agent from the npub', async () => {
+    const store = inviteStore();
+    store.e1InviteNpub = botNpub;
+    await store.e1InviteMember();
+    expect(invites.members[0].body.kind).toBe('human');
+  });
+
+  it('refuses a kind that contradicts the existing member instead of silently misclassifying', async () => {
+    const store = inviteStore([{ npub: botNpub, kind: 'human' }]);
+    store.e1InviteNpub = botNpub;
+    store.e1InviteKind = 'agent';
+    await store.e1InviteMember();
+    expect(store.e1PanelError).toMatch(/already a member as a person/);
+    expect(invites.members).toHaveLength(0);
+    expect(invites.anchors).toHaveLength(0);
+    const agentMember = inviteStore([{ npub: botNpub, kind: 'agent' }]);
+    agentMember.e1InviteNpub = botNpub;
+    agentMember.e1InviteKind = 'agent';
+    await agentMember.e1InviteMember();
+    expect(invites.members).toHaveLength(0);
+    expect(invites.anchors).toHaveLength(1);
+  });
+});
+
 describe('stable harness hooks (ENC12 selector contract S1-S12)', () => {
   it('index.html exposes every agreed test id on the normal UI', async () => {
     const { readFileSync } = await import('node:fs');
@@ -209,6 +270,7 @@ describe('stable harness hooks (ENC12 selector contract S1-S12)', () => {
       'e1-rotation-preview', 'e1-rotation-recipients', 'e1-rotation-unverified', 'e1-rotate-confirm', 'e1-retry-sharing',
       'e1-reshare', 'e1-reshare-item', 'e1-share-current-key', 'settings-tab-encryption', 'settings-encryption',
       'command-palette-open', 'task-description-edit', 'doc-title-input', 'new-doc-button', 'new-doc-submit',
+      'e1-invite-kind-person', 'e1-invite-kind-agent',
       'manage-workspace-open', 'task-description-input', 'task-save', 'new-doc-title-input', 'doc-edit-toggle', 'doc-body-input', 'e1-notice',
     ]) {
       expect(html, id).toContain(`data-testid="${id}"`);

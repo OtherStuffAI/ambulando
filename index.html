@@ -10032,11 +10032,15 @@
 
                 <form class="access-inline-form" x-show="$store.chat.e1CurrentStatus?.state === 'unlocked'" @submit.prevent="$store.chat.e1InviteMember()" data-testid="e1-invite-form">
                   <label class="access-label" for="e1-invite-npub">Share the workspace key with a member</label>
+                  <div class="access-inline-row" role="radiogroup" aria-label="Member type">
+                    <label><input type="radio" value="human" data-testid="e1-invite-kind-person" x-model="$store.chat.e1InviteKind" :disabled="$store.chat.e1PanelBusy" /> Person</label>
+                    <label><input type="radio" value="agent" data-testid="e1-invite-kind-agent" x-model="$store.chat.e1InviteKind" :disabled="$store.chat.e1PanelBusy" /> Agent</label>
+                  </div>
                   <div class="access-inline-row">
                     <input id="e1-invite-npub" data-testid="e1-invite-npub" class="new-group-input" type="text" autocomplete="off" spellcheck="false" placeholder="npub1…" x-model="$store.chat.e1InviteNpub" :disabled="$store.chat.e1PanelBusy" />
                     <button type="submit" class="btn-primary btn-compact" data-testid="e1-invite-submit" :disabled="$store.chat.e1PanelBusy || !$store.chat.e1InviteNpub">Create invite link</button>
                   </div>
-                  <p class="access-help">People are added as members if needed. Add an agent through Agent Connect first. Send the link privately; nobody can read anything until you confirm them below.</p>
+                  <p class="access-help">New members are added with the type you choose; choose Agent for a bot so mentions reach it. Send the link privately; nobody can read anything until you confirm them below.</p>
                 </form>
                 <div class="access-inline-row" x-show="$store.chat.e1InviteLink">
                   <input class="new-group-input" type="text" readonly :value="$store.chat.e1InviteLink" aria-label="Invite link" data-testid="e1-invite-link" @focus="$el.select()" />

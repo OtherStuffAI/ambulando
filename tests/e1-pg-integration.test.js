@@ -380,7 +380,9 @@ describe('E1 pilot through the existing Tower write adapter', () => {
     const resent = await adapter.resendTowerPgMessageInstructionFromLocal(store(author), accepted);
     const [ws, input] = api.submitTowerPgE1Instruction.mock.calls[0];
     expect(ws).toBe(WS);
-    expect(Object.keys(input)).toEqual(['i_event']);
+    // Wire shape of Tower's POST …/encryption/instructions: the I plus its required policy fence (= I[17]).
+    expect(Object.keys(input).sort()).toEqual(['expected_policy_generation', 'i_event']);
+    expect(input.expected_policy_generation).toBe(Number(JSON.parse(input.i_event.content)[17]));
     const resend = verifyInstructionEvent(input.i_event, { writeEvent: accepted.pg_e1.m_event, currentPolicyGeneration: '4' });
     expect(resend.parent_instruction_uuid).toBe(parseInstructionEvent(sentI).instruction_uuid);
     expect(resend.author_pubkey).toBe(author.pubkeyHex);

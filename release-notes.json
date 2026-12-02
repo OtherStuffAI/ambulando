@@ -6125,6 +6125,12 @@
       "label": "Encrypted workspace pilot key delivery and recovery fixes",
       "notes": [],
       "noUserVisibleChanges": true
+    },
+    {
+      "buildNumber": 2790,
+      "label": "Encrypted workspace pilot agent invitations and instruction resend",
+      "notes": [],
+      "noUserVisibleChanges": true
     }
   ]
 }
