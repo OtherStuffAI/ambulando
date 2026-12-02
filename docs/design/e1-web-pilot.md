@@ -367,6 +367,10 @@ are Tower PG only.
   channel: it must be the exact, selected and writable channel. The Deck board
   behind the composer (for example All) does not affect that destination.
   Ordinary messages on the All board remain a read-only rollup.
+  - Live channel projections that arrive while the composer is open, such as
+    the composer's own context refresh, keep its selected channel while that
+    channel is still listed.
+  - A deleted or no-longer-readable channel is not kept, and nothing is sent.
 - **Unqualified families.** Comments, files, audio notes and reactions cannot
   be authentic in an encrypted workspace. Their mapped rows are hidden
   (`record_state: 'deleted'`, `e1_state: 'unsupported'`) with text cleared

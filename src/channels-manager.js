@@ -3224,7 +3224,12 @@ export const channelsManagerMixin = {
 
     const selectedPgBoard = parsePgTaskBoardId(this.selectedBoardId);
     const pgScopeHome = Boolean((this.currentWorkspace?.pgBackendMode || this.pgBackendMode) && selectedPgBoard.type === 'scope' && selectedPgBoard.scopeId);
-    let nextSelectedChannelId = pgScopeHome ? null : this.selectedChannelId;
+    // An open Deck new-thread composer owns its explicit channel while that channel remains available;
+    // the Deck board behind it (for example All) does not clear that selection.
+    const deckComposerChannelId = this.deckThreadComposerOpen ? String(this.deckThreadComposerChannelId || '').trim() : '';
+    const keepDeckComposerChannel = Boolean(deckComposerChannelId && this.selectedChannelId === deckComposerChannelId
+      && nextChannels.some((channel) => channel.record_id === deckComposerChannelId));
+    let nextSelectedChannelId = pgScopeHome && !keepDeckComposerChannel ? null : this.selectedChannelId;
     if (nextSelectedChannelId && !nextChannels.some((channel) => channel.record_id === nextSelectedChannelId)) {
       nextSelectedChannelId = nextChannels[0]?.record_id || null;
     }

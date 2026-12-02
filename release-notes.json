@@ -6154,6 +6154,13 @@
         "Starting a new thread from the Deck overview now sends to the channel you chose instead of stopping with a read-only message.",
         "Full sync completes for administrators of encrypted pilot workspaces; WApp publishing shows that it is not available there yet."
       ]
+    },
+    {
+      "buildNumber": 2794,
+      "label": "New thread composer stays ready",
+      "notes": [
+        "A new thread started from the Deck overview stays ready to send while its channel refreshes in the background."
+      ]
     }
   ]
 }

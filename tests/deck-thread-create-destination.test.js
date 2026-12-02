@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { closeWorkspaceDb, deleteWorkspaceDb, getWorkspaceDb, openWorkspaceDb } from '../src/db.js';
 import { normalizeWorkspaceEntry } from '../src/workspaces.js';
 import { applyPgRecordChanges } from '../src/pg-record-delta.js';
@@ -127,4 +127,105 @@ it('a thread create needs the Deck composer itself to be open, even with an acti
   expect(store.canComposeInThreadDestination).toBe(true);
   expect(await store.sendMessage({ composerContext: 'thread-create', threadTitle: 't', returnMessage: true })).toBe(false);
   expect(create).not.toHaveBeenCalled();
+});
+
+describe('the routed Deck composer stays bound to its channel across live channel projections', () => {
+  globalThis.requestAnimationFrame ||= (fn) => setTimeout(fn, 0);
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 300));
+  const channelChange = (patch = {}) => {
+    const ch = fixture.canonical_upserts.changes.find((change) => change.family === 'channel');
+    return { ...ch, version: String((Number(ch.version) || 1) + 1), ...patch, row: { ...ch.row, row_version: (Number(ch.row?.row_version) || 1) + 1, ...(patch.row || {}) } };
+  };
+  afterEach(async () => {
+    // Real live queries hold the partition open; stop them before the shared teardown deletes it.
+    const { sectionLiveQueryMixin } = await import('../src/section-live-queries.js');
+    sectionLiveQueryMixin.stopWorkspaceLiveQueries?.call(store);
+    sectionLiveQueryMixin.stopSharedLiveQueries?.call(store);
+  });
+  async function startRealLiveQueries() {
+    store.startWorkspaceLiveQueries = (await import('../src/section-live-queries.js')).sectionLiveQueryMixin.startWorkspaceLiveQueries;
+    store.startWorkspaceLiveQueries();
+    await settle();
+  }
+  async function materializeContext(change) {
+    // The composer's own background refresh: record-sync/context materialized through hydrateTowerPgSyncBundle.
+    const { materializeAuxiliaryChanges } = await import('../src/pg-priority-sync.js');
+    const { resolveTowerPgWorkspaceContext } = await import('../src/pg-read-hydrator.js');
+    await materializeAuxiliaryChanges(store, [change], { context: resolveTowerPgWorkspaceContext(store), materializationPriority: 'foreground' });
+    await settle();
+  }
+
+  it('REGRESSION: a context projection after routing from All keeps the composer ready, and the thread still sends', async () => {
+    await startRealLiveQueries();
+    await routeNewThreadFromAll();
+    await materializeContext(channelChange());
+    expect(store.selectedBoardId).toBe('__all__');
+    expect(store.selectedChannelId).toBe(CHANNEL);
+    expect(store.canComposeInThreadDestination).toBe(true);
+    store.threadInput = 'after projection';
+    create.mockImplementation(async (_store, row) => ({ ...row, pg_thread_id: crypto.randomUUID(), sync_status: 'synced' }));
+    expect(await store.sendDeckThread()).toBe(true);
+    expect(create.mock.calls[0][1]).toMatchObject({ channel_id: CHANNEL });
+  });
+
+  it('a channel that is deleted while composing is not kept', async () => {
+    await startRealLiveQueries();
+    await routeNewThreadFromAll();
+    const ch = fixture.canonical_upserts.changes.find((change) => change.family === 'channel');
+    await materializeContext({ family: 'channel', id: ch.id, operation: 'delete', version: String((Number(ch.version) || 1) + 1),
+      workspace_id: ch.workspace_id, scope_id: ch.scope_id, channel_id: ch.id, row: null });
+    expect(store.canComposeInThreadDestination).toBe(false);
+    store.threadInput = 'gone';
+    expect(await store.sendDeckThread()).toBe(false);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  async function addSecondChannel() {
+    const ch = fixture.canonical_upserts.changes.find((change) => change.family === 'channel');
+    const id = '30000000-0000-4000-8000-000000000099';
+    await applyPgRecordChanges(store, { ...fixture.one_message_delta, changes: [{ ...ch, id, channel_id: id, row: { ...ch.row, id, name: 'second' } }], next_cursor: 'c-second', has_more: false });
+    await settle();
+    return id;
+  }
+
+  it('a closed composer with a stale channel id does not keep the selection', async () => {
+    await startRealLiveQueries();
+    await routeNewThreadFromAll();
+    store.deckThreadComposerOpen = false;
+    await materializeContext(channelChange());
+    expect(store.selectedChannelId).toBeNull();
+  });
+
+  it('only the composer channel itself is kept, not a different selected channel', async () => {
+    await startRealLiveQueries();
+    const second = await addSecondChannel();
+    await routeNewThreadFromAll();
+    store.selectedChannelId = second;
+    await materializeContext(channelChange());
+    expect(store.selectedChannelId).not.toBe(second);
+    expect(store.canComposeInThreadDestination && store.deckThreadCreateDestinationReady).toBeFalsy();
+  });
+
+  it('when the composer channel is deleted the selection clears instead of moving to another channel', async () => {
+    await startRealLiveQueries();
+    const second = await addSecondChannel();
+    await routeNewThreadFromAll();
+    // Record every selection, so even a transient move to the other channel is visible.
+    const selections = [];
+    let selected = store.selectedChannelId;
+    Object.defineProperty(store, 'selectedChannelId', { configurable: true, get: () => selected, set: (value) => { selections.push(value); selected = value; } });
+    const ch = fixture.canonical_upserts.changes.find((change) => change.family === 'channel');
+    await materializeContext({ family: 'channel', id: ch.id, operation: 'delete', version: String((Number(ch.version) || 1) + 1),
+      workspace_id: ch.workspace_id, scope_id: ch.scope_id, channel_id: ch.id, row: null });
+    expect(selections).not.toContain(second);
+    expect(store.selectedChannelId).not.toBe(second);
+    expect(store.deckThreadCreateDestinationReady).toBe(false);
+  });
+
+  it('without an open Deck composer, the All board keeps its existing channel projection behaviour', async () => {
+    await startRealLiveQueries();
+    store.selectedChannelId = CHANNEL;
+    await materializeContext(channelChange());
+    expect(store.selectedChannelId).toBeNull();
+  });
 });

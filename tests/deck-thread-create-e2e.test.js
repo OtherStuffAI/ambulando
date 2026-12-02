@@ -111,7 +111,28 @@ async function routeFromAll() {
   expect(store.selectedBoardId).toBe('__all__');
 }
 
+globalThis.requestAnimationFrame ||= (fn) => setTimeout(fn, 0);
+const settle = () => new Promise((resolve) => setTimeout(resolve, 300));
+
+// The composer's own background refresh after routing: real live queries plus a record-sync/context
+// materialization, which publishes a navigation projection before the user presses Enter.
+async function projectChannelAfterRouting(rowPatch = {}) {
+  const { sectionLiveQueryMixin } = await import('../src/section-live-queries.js');
+  store.startWorkspaceLiveQueries = sectionLiveQueryMixin.startWorkspaceLiveQueries;
+  store.stopWorkspaceLiveQueries = sectionLiveQueryMixin.stopWorkspaceLiveQueries;
+  store.startWorkspaceLiveQueries();
+  await settle();
+  const { materializeAuxiliaryChanges } = await import('../src/pg-priority-sync.js');
+  const { resolveTowerPgWorkspaceContext } = await import('../src/pg-read-hydrator.js');
+  const ch = fixture.canonical_upserts.changes.find((change) => change.family === 'channel');
+  await materializeAuxiliaryChanges(store, [{ ...ch, version: String((Number(ch.version) || 1) + 1),
+    row: { ...ch.row, row_version: (Number(ch.row?.row_version) || 1) + 1, ...rowPatch } }],
+  { context: resolveTowerPgWorkspaceContext(store), materializationPriority: 'foreground' });
+  await settle();
+}
+
 afterEach(async () => {
+  store?.stopWorkspaceLiveQueries?.();
   // Opening the sent thread records its view state asynchronously; let it finish before closing the partition.
   await new Promise((resolve) => setTimeout(resolve, 100));
   vi.unstubAllEnvs(); resetE1RequestGateForTests(); closeWorkspaceDb(); if (entry) await deleteWorkspaceDb(entry.workspaceKey);
@@ -143,6 +164,37 @@ describe('Deck new thread from the All board, end to end', () => {
     expect(posts()).toEqual([]);
     expect(store.error).toBeTruthy();
     expect(JSON.stringify(net.fetch.mock.calls)).not.toContain(CANARY);
+  });
+
+  for (const encrypted of [true, false]) {
+    it(`${encrypted ? 'encrypted' : 'standard'} workspace: a live channel projection after the chooser keeps the composer bound and the thread sends`, async () => {
+      await setup({ encrypted });
+      await routeFromAll();
+      await projectChannelAfterRouting();
+      expect(store.selectedBoardId).toBe('__all__');
+      expect(store.selectedChannelId).toBe(CHANNEL);
+      expect(store.canComposeInThreadDestination).toBe(true);
+      store.threadInput = encrypted ? `Plan ${CANARY}` : 'standard after projection';
+      expect(await store.sendDeckThread()).toBe(true);
+      expect(store.error).toBeNull();
+      const sent = posts();
+      expect(sent.map((call) => call.path)).toEqual([`/api/v4/flightdeck-pg/workspaces/${WS}/channels/${CHANNEL}/messages`]);
+      if (encrypted) {
+        const body = JSON.parse(sent[0].body);
+        expect(verifyWriteManifestEvent(body.e1.m_event).header).toMatchObject({ workspace_uuid: WS, channel_uuid: CHANNEL, scope_uuid: SCOPE, thread_mode: 'root' });
+        expect(sent[0].body).not.toContain(CANARY);
+      }
+    });
+  }
+
+  it('a projection that revokes read access to the channel is not kept and nothing is sent', async () => {
+    await setup({ encrypted: true });
+    await routeFromAll();
+    await projectChannelAfterRouting({ can_read: false });
+    expect(store.deckThreadCreateDestinationReady).toBe(false);
+    store.threadInput = `Plan ${CANARY}`;
+    expect(await store.sendDeckThread()).toBe(false);
+    expect(posts()).toEqual([]);
   });
 
   it('standard workspace: the routed thread is created in the chosen channel', async () => {
