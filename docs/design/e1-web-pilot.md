@@ -439,6 +439,15 @@ alternative UI.
 | Recovery | `e1-backup-passphrase`, `e1-backup-text`, `e1-export-backup`, `e1-restore-text`, `e1-restore-backup` |
 | Rows | messages, replies, thread parents, task cards and rows, task detail and the document editor header carry `data-record-id` |
 
+Row verification markers (`data-record-id`, `data-e1-state`, `data-author-npub`,
+`data-creator-npub`, `data-creator-verified`) are written by
+`x-effect="$store.chat.syncE1RowAttrs($el, row)"`. That helper projects
+`e1RowAttrs` unchanged and sets or removes exactly those five attributes.
+- Alpine evaluates an object `x-bind` only once, so keyed elements that are
+  reused for an optimistic, decrypted, edited, locked or failed row would keep
+  stale markers.
+- The effect writes only DOM attributes, so it cannot re-trigger itself.
+
 E1 rows also carry:
 
 - `data-e1-state` (`verified`, `locked` or `unverifiable`);

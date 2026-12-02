@@ -66,6 +66,9 @@ const E1_UNSUPPORTED_ACTIONS = Object.freeze({
   rename: 'Renaming',
 });
 
+// The verification markers e1RowAttrs may produce; syncE1RowAttrs sets or removes exactly these.
+const E1_ROW_MARKERS = Object.freeze(['data-record-id', 'data-e1-state', 'data-author-npub', 'data-creator-npub', 'data-creator-verified']);
+
 function e1ErrorMessage(error, fallback) {
   return String(error?.message || fallback || 'Something went wrong.');
 }
@@ -337,6 +340,23 @@ export const e1WorkspaceManagerMixin = {
     if (row.pg_created_by_actor_npub) {
       attrs['data-creator-npub'] = verified ? row.pg_created_by_actor_npub : '';
       attrs['data-creator-verified'] = String(verified && row.e1_revision?.operation === 'create');
+    }
+    return attrs;
+  },
+
+  /**
+   * Reactive projection of e1RowAttrs onto a row element, for `x-effect`. Alpine evaluates an object
+   * `x-bind` only once, so markers bound that way go stale when a reused (keyed) element's row later
+   * decrypts, changes author, locks or fails. This only mirrors e1RowAttrs: it writes DOM attributes
+   * (never reactive state), so the effect cannot re-trigger itself.
+   */
+  syncE1RowAttrs(el, row) {
+    const attrs = this.e1RowAttrs(row);
+    if (!el || typeof el.setAttribute !== 'function') return attrs;
+    for (const name of E1_ROW_MARKERS) {
+      const value = attrs[name];
+      if (value === undefined || value === null) el.removeAttribute(name);
+      else if (el.getAttribute(name) !== String(value)) el.setAttribute(name, String(value));
     }
     return attrs;
   },

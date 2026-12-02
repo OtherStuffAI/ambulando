@@ -3490,7 +3490,7 @@
                   >
                     <template x-for="task in col.tasks" :key="task.record_id">
                       <div
-                        x-bind="$store.chat.e1RowAttrs(task)"
+                        x-effect="$store.chat.syncE1RowAttrs($el, task)"
                           class="kanban-card"
                         :class="{ 'summary-card': col.state === 'summary', 'kanban-card-selected': $store.chat.isTaskSelected(task.record_id), 'task-unread': $store.chat.isTaskUnread(task.record_id) }"
                         :draggable="col.state !== 'summary'"
@@ -3586,7 +3586,7 @@
                     <template x-for="task in group.tasks" :key="task.record_id">
                       <div>
                         <div
-                          x-bind="$store.chat.e1RowAttrs(task)"
+                          x-effect="$store.chat.syncE1RowAttrs($el, task)"
                           class="task-list-row"
                           :class="{ 'task-list-row-parent': group.state === 'summary', 'task-unread': $store.chat.isTaskUnread(task.record_id) }"
                           @click="$store.chat.handleTaskCardClick(task.record_id)"
@@ -3644,7 +3644,7 @@
 
           <!-- Task detail panel -->
           <template x-if="$store.chat.showTaskDetail && $store.chat.editingTask">
-            <div class="task-detail-panel" x-bind="$store.chat.e1RowAttrs($store.chat.editingTask)">
+            <div class="task-detail-panel" x-effect="$store.chat.syncE1RowAttrs($el, $store.chat.editingTask)">
                 <div class="internal-reference-feedback" x-show="$store.chat.internalLinkOpening || $store.chat.internalLinkOpenError" x-cloak>
                   <p role="status" x-show="$store.chat.internalLinkOpening">Opening linked record…</p>
                   <p class="error-text" role="alert" x-show="$store.chat.internalLinkOpenError" x-text="$store.chat.internalLinkOpenError"></p>
@@ -4524,7 +4524,7 @@
                 </div>
 
                 <template x-for="(msg, index) in $store.chat.visibleMainFeedMessages" :key="msg.record_id">
-                  <article class="chat-post channel-thread-card" x-bind="$store.chat.e1RowAttrs(msg)" :class="{ 'chat-post-focused': $store.chat.isFocusedMessage(msg.record_id), 'chat-post-unread': $store.chat.isMessageUnread(msg), 'chat-post-thread-unread': $store.chat.isRootThreadUnread(msg) }" :data-message-id="msg.record_id" tabindex="0" role="link" :aria-label="`Open ${$store.chat.getThreadCardTitle(msg)} conversation`" @keydown.enter.prevent="$store.chat.openThread(msg.record_id)" @keydown.space.prevent="$store.chat.openThread(msg.record_id)">
+                  <article class="chat-post channel-thread-card" x-effect="$store.chat.syncE1RowAttrs($el, msg)" :class="{ 'chat-post-focused': $store.chat.isFocusedMessage(msg.record_id), 'chat-post-unread': $store.chat.isMessageUnread(msg), 'chat-post-thread-unread': $store.chat.isRootThreadUnread(msg) }" :data-message-id="msg.record_id" tabindex="0" role="link" :aria-label="`Open ${$store.chat.getThreadCardTitle(msg)} conversation`" @keydown.enter.prevent="$store.chat.openThread(msg.record_id)" @keydown.space.prevent="$store.chat.openThread(msg.record_id)">
                     <div class="chat-msg-actions-menu" @keydown.enter.stop @keydown.space.stop @keydown.escape.stop.prevent="$store.chat.closeMessageActionsMenu(); $el.querySelector('.chat-msg-actions-toggle').focus()" @click.outside="$store.chat.isMessageActionsMenuOpen(msg.record_id) && $store.chat.closeMessageActionsMenu()">
                       <button type="button" class="chat-msg-actions-toggle" title="Message actions" aria-label="Message actions" :aria-expanded="$store.chat.isMessageActionsMenuOpen(msg.record_id).toString()" @click.stop="$store.chat.toggleMessageActionsMenu(msg.record_id)">
                         <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
@@ -4807,7 +4807,7 @@
                   @click="$store.chat.showMoreThreadMessages()"
                 >Load all messages in thread</button>
                 <template x-if="$store.chat.getThreadParentMessage() && $store.chat.getThreadParentMessage().pg_record_type !== 'thread'">
-                  <div class="thread-message" x-bind="$store.chat.e1RowAttrs($store.chat.getThreadParentMessage())" :class="{ 'thread-message-focused': $store.chat.isFocusedMessage($store.chat.getThreadParentMessage()?.record_id) }" :data-thread-message-id="$store.chat.getThreadParentMessage()?.record_id || ''">
+                  <div class="thread-message" x-effect="$store.chat.syncE1RowAttrs($el, $store.chat.getThreadParentMessage())" :class="{ 'thread-message-focused': $store.chat.isFocusedMessage($store.chat.getThreadParentMessage()?.record_id) }" :data-thread-message-id="$store.chat.getThreadParentMessage()?.record_id || ''">
                     <span
                       class="thread-status-dot"
                       :class="$store.chat.getThreadParentMessage()?.sync_status === 'synced' ? 'thread-status-dot-synced' : $store.chat.getThreadParentMessage()?.sync_status === 'failed' ? 'thread-status-dot-failed' : 'thread-status-dot-pending'"
@@ -4921,7 +4921,7 @@
                 </template>
 
                 <template x-for="reply in $store.chat.visibleThreadMessages" :key="reply.record_id">
-                  <div class="thread-message" x-bind="$store.chat.e1RowAttrs(reply)" :class="{ 'thread-message-focused': $store.chat.isFocusedMessage(reply.record_id) }" data-thread-reply :data-thread-message-id="reply.record_id">
+                  <div class="thread-message" x-effect="$store.chat.syncE1RowAttrs($el, reply)" :class="{ 'thread-message-focused': $store.chat.isFocusedMessage(reply.record_id) }" data-thread-reply :data-thread-message-id="reply.record_id">
                     <span
                       class="thread-status-dot"
                       :class="reply.sync_status === 'synced' ? 'thread-status-dot-synced' : reply.sync_status === 'failed' ? 'thread-status-dot-failed' : 'thread-status-dot-pending'"
@@ -5565,7 +5565,7 @@
                   <p role="status" x-show="$store.chat.internalLinkOpening">Opening linked record…</p>
                   <p class="error-text" role="alert" x-show="$store.chat.internalLinkOpenError" x-text="$store.chat.internalLinkOpenError"></p>
                 </div>
-                <div class="doc-editor-header" x-bind="$store.chat.e1RowAttrs($store.chat.selectedDocument)">
+                <div class="doc-editor-header" x-effect="$store.chat.syncE1RowAttrs($el, $store.chat.selectedDocument)">
                   <div class="doc-editor-primary">
                     <button type="button" class="task-back-btn doc-back-btn" @click="$store.chat.returnFromDoc()">
                       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>

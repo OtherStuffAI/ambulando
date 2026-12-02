@@ -6161,6 +6161,12 @@
       "notes": [
         "A new thread started from the Deck overview stays ready to send while its channel refreshes in the background."
       ]
+    },
+    {
+      "buildNumber": 2795,
+      "label": "Encrypted workspace pilot verification markers",
+      "notes": [],
+      "noUserVisibleChanges": true
     }
   ]
 }

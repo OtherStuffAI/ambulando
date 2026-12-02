@@ -278,7 +278,9 @@ describe('stable harness hooks (ENC12 selector contract S1-S12)', () => {
     expect(html).toContain(':data-workspace-id=');
     expect(html).toContain(':data-recipient-npub=');
     expect(html).toContain(':data-member-npub="member.npub"');
-    expect((html.match(/x-bind="\$store\.chat\.e1RowAttrs\(/g) || []).length).toBeGreaterThanOrEqual(6);
+    // Reactive projection (object x-bind is evaluated once by Alpine); see e1-row-markers-alpine.test.js.
+    expect((html.match(/x-effect="\$store\.chat\.syncE1RowAttrs\(\$el, /g) || []).length).toBe(7);
+    expect(html).not.toMatch(/x-bind="\$store\.chat\.e1RowAttrs\(/);
   });
 
   it('row hooks expose only verified authorship and a coarse state', () => {
