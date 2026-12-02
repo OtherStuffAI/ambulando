@@ -381,6 +381,51 @@ export function filterWorkspacesForSession(workspaces = [], sessionNpub = '') {
     });
 }
 
+/**
+ * Workspace to restore when no exact workspace key is selected.
+ * Legacy (non-PG): the remembered owner's workspace, else the first known one.
+ * Tower PG never guesses among several: it returns this signer's only workspace,
+ * or the only one owned by the remembered owner, else null so the workspace
+ * access gate or Connect lets the user decide.
+ */
+export function resolveWorkspaceRestoreTarget(knownWorkspaces = [], { pgMode = false, ownerNpub = '', sessionNpub = '' } = {}) {
+  const list = (Array.isArray(knownWorkspaces) ? knownWorkspaces : []).filter(Boolean);
+  const owner = String(ownerNpub || '').trim();
+  if (!pgMode) {
+    const match = owner ? list.find((workspace) => workspace.workspaceOwnerNpub === owner) : null;
+    return match?.workspaceKey ? match : (list[0] || null);
+  }
+  const session = String(sessionNpub || '').trim();
+  if (!session) return null;
+  const candidates = list.filter((workspace) => workspace.pgBackendMode && workspace.workspaceKey
+    && (!workspace.pgSessionNpub || workspace.pgSessionNpub === session));
+  const owned = owner ? candidates.filter((workspace) => workspace.workspaceOwnerNpub === owner) : [];
+  if (owned.length) return owned.length === 1 ? owned[0] : null;
+  return candidates.length === 1 ? candidates[0] : null;
+}
+
+/**
+ * Applies the restore policy to a store without an exact selection. Returns the
+ * argument for selectWorkspace, or '' when nothing may be selected (PG never
+ * selects by owner alone, since an owner can have several workspaces).
+ */
+export function restoreWorkspaceSelection(store, { pgMode = false } = {}) {
+  // A user who chose Connect / create (or is using Connect) is never moved into a workspace
+  // automatically, even when only one is known. An exact selected key still reopens.
+  if (pgMode && !store.selectedWorkspaceKey && (store.connectEngagedByUser?.()
+    || (store.workspaceAccessGateDismissedFor && store.workspaceAccessGateDismissedFor === store.session?.npub))) return '';
+  if (!store.selectedWorkspaceKey) {
+    const target = resolveWorkspaceRestoreTarget(store.knownWorkspaces, {
+      pgMode, ownerNpub: store.currentWorkspaceOwnerNpub, sessionNpub: store.session?.npub,
+    });
+    if (target) {
+      store.selectedWorkspaceKey = target.workspaceKey || '';
+      store.currentWorkspaceOwnerNpub = target.workspaceOwnerNpub || store.currentWorkspaceOwnerNpub;
+    }
+  }
+  return store.selectedWorkspaceKey || (pgMode ? '' : (store.currentWorkspaceOwnerNpub || ''));
+}
+
 export function findWorkspaceByKey(workspaces, workspaceKey) {
   if (!workspaceKey || !Array.isArray(workspaces)) return null;
   const exact = workspaces.find((w) => w.workspaceKey === workspaceKey);

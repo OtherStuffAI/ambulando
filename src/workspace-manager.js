@@ -2182,7 +2182,12 @@ export const workspaceManagerMixin = {
   prepareWorkspaceAccessGate(workspaces = null) {
     if (!isTowerPgBackendMode()) return false;
     if (!this.session?.npub) return false;
-    if (this.selectedWorkspaceKey || this.currentWorkspaceOwnerNpub) return false;
+    // PG selection is by exact key; a remembered owner alone is not a selection (an owner can have several).
+    if (this.selectedWorkspaceKey) return false;
+    // The user chose Connect / create instead; don't reopen the gate for this signer this load.
+    if (this.workspaceAccessGateDismissedFor === this.session.npub) return false;
+    // Late discovery never replaces a Connect the user opened or is already using.
+    if (this.connectEngagedByUser()) return false;
 
     const source = Array.isArray(workspaces) && workspaces.length > 0 ? workspaces : this.knownWorkspaces;
     const seen = new Set();
@@ -2198,6 +2203,13 @@ export const workspaceManagerMixin = {
     if (candidates.length === 0) return false;
 
     this.workspaceAccessGateWorkspaces = candidates;
+    // Several workspaces need an explicit choice; a single one is the only possible target.
+    // Re-preparing an open gate for the same signer keeps a choice that is still listed.
+    const kept = this.showWorkspaceAccessGate && this.workspaceAccessGateSessionNpub === this.session.npub
+      && candidates.some((workspace) => workspace.workspaceId && workspace.workspaceId === this.workspaceAccessGateSelectedId)
+      ? this.workspaceAccessGateSelectedId : '';
+    this.workspaceAccessGateSessionNpub = this.session.npub;
+    this.workspaceAccessGateSelectedId = kept || (candidates.length === 1 ? String(candidates[0].workspaceId || '') : '');
     this.workspaceAccessGateStep = 'review';
     this.workspaceAccessGateProgress = {
       active: false,
@@ -2233,13 +2245,87 @@ export const workspaceManagerMixin = {
     };
   },
 
+  /** Connect is open and the user asked for it or has started using it (not the pristine automatic prompt). */
+  connectEngagedByUser() {
+    if (!this.showConnectModal) return false;
+    return Boolean(this.connectOpenedExplicitly || this.connectHostUrl || this.connectManualUrl
+      || (this.connectStep && this.connectStep !== 1) || (this.connectPgOnboardingStep && this.connectPgOnboardingStep !== 1)
+      || this.connectHostBusy || this.connectWorkspacesBusy || this.connectCreatingWorkspace);
+  },
+
+  /** Chooses a listed workspace by its exact workspace UUID. */
+  chooseWorkspaceAccessGateWorkspace(workspaceId) {
+    if (this.workspaceAccessGateBusy) return false;
+    const id = String(workspaceId || '').trim();
+    if (!id || !(this.workspaceAccessGateWorkspaces || []).some((workspace) => workspace.workspaceId === id)) return false;
+    this.workspaceAccessGateSelectedId = id;
+    if (this.workspaceAccessGateStep === 'error') this.workspaceAccessGateStep = 'review';
+    return true;
+  },
+
+  /** The chosen workspace, or the only one listed; never an arbitrary pick among several. */
+  workspaceAccessGateTarget() {
+    const candidates = this.workspaceAccessGateWorkspaces || [];
+    const id = String(this.workspaceAccessGateSelectedId || '');
+    if (id) return candidates.find((workspace) => workspace.workspaceId === id) || null;
+    // Success is verified by workspace UUID, so a listed entry without one is never a target.
+    return candidates.length === 1 && candidates[0].workspaceId ? candidates[0] : null;
+  },
+
+  /** Leaves the gate for the normal Connect flow without selecting or loading any workspace. */
+  openConnectFromWorkspaceAccessGate() {
+    if (this.workspaceAccessGateBusy) return;
+    this.workspaceAccessGateDismissedFor = this.session?.npub || '';
+    this.showWorkspaceAccessGate = false;
+    this.workspaceAccessGateSelectedId = '';
+    this.workspaceAccessGateStep = 'review';
+    if (typeof this.openConnectModal === 'function') this.openConnectModal({ explicit: true });
+    else this.showConnectModal = true;
+  },
+
   async continueWorkspaceAccessGate() {
     if (this.workspaceAccessGateBusy) return;
-    const target = (this.workspaceAccessGateWorkspaces || [])[0];
-    if (!target) {
+    const actor = this.session?.npub || '';
+    if (!actor || (this.workspaceAccessGateSessionNpub && this.workspaceAccessGateSessionNpub !== actor)) {
+      // The list was prepared for another signer: never continue into it.
+      this.showWorkspaceAccessGate = false;
+      this.workspaceAccessGateWorkspaces = [];
+      this.workspaceAccessGateSelectedId = '';
+      return;
+    }
+    if (!(this.workspaceAccessGateWorkspaces || []).length) {
       this.showWorkspaceAccessGate = false;
       return;
     }
+    const target = this.workspaceAccessGateTarget();
+    if (!target?.workspaceId) return;
+    const targetKey = target.workspaceKey || '';
+    // After every await: a signer change abandons the run (and clears this signer's gate),
+    // and the store must still hold exactly the chosen workspace (key and UUID).
+    const stale = () => {
+      if (this.session?.npub === actor) return false;
+      // Only this run's own gate is reset; a gate already prepared for the new signer is left untouched.
+      if (this.workspaceAccessGateSessionNpub === actor) {
+        this.workspaceAccessGateBusy = false;
+        this.showWorkspaceAccessGate = false;
+        this.workspaceAccessGateWorkspaces = [];
+        this.workspaceAccessGateSelectedId = '';
+        this.workspaceAccessGateSessionNpub = '';
+        this.workspaceAccessGateStep = 'review';
+      }
+      return true;
+    };
+    // The backend is bound when selection succeeds (selectWorkspace switches to the target's Tower).
+    let backend = '';
+    const requireTarget = () => {
+      const currentBackend = normalizeBackendUrl(this.backendUrl);
+      const targetBackend = target.directHttpsUrl ? normalizeBackendUrl(target.directHttpsUrl) : currentBackend;
+      if (!targetKey || this.selectedWorkspaceKey !== targetKey || this.currentWorkspace?.workspaceId !== target.workspaceId
+        || currentBackend !== targetBackend || (backend && currentBackend !== backend)) {
+        throw new Error(this.workspaceSelectionError || 'Workspace access could not be verified.');
+      }
+      backend ||= currentBackend;
+    };
 
     this.workspaceAccessGateBusy = true;
     this.workspaceAccessGateStep = 'loading';
@@ -2250,16 +2336,24 @@ export const workspaceManagerMixin = {
         refresh: false,
         openWorkspaceHome: true,
       });
+      if (stale()) return;
+      // selectWorkspace reports a failed verification without throwing; never report success for it.
+      requireTarget();
       this.setWorkspaceAccessGateProgress('Saving workspace selection...', 2);
       await this.persistWorkspaceSettings?.();
+      if (stale()) return;
+      requireTarget();
       this.setWorkspaceAccessGateProgress('Loading workspace data...', 3);
       await this.bootstrapSelectedWorkspace?.({ runAccessPrune: true });
+      if (stale()) return;
+      requireTarget();
       this.setWorkspaceAccessGateProgress('Opening Flight Deck...', 4, 'complete');
       this.updateWorkspaceBootstrapPrompt?.();
       this.ensureBackgroundSync?.(true);
       this.showWorkspaceAccessGate = false;
       this.workspaceAccessGateBusy = false;
     } catch (error) {
+      if (stale()) return;
       this.workspaceAccessGateStep = 'error';
       this.workspaceAccessGateBusy = false;
       this.workspaceAccessGateProgress = {
@@ -2278,11 +2372,16 @@ export const workspaceManagerMixin = {
     try {
       if (isTowerPgBackendMode()) {
         const activeBackendUrl = normalizeBackendUrl(this.backendUrl);
-        const hadSelection = Boolean(this.selectedWorkspaceKey || this.currentWorkspaceOwnerNpub);
+        // A response belongs to the signer and backend that requested it; a switch mid-request discards it.
+        const actor = this.session.npub;
+        const sameRequestContext = () => this.session?.npub === actor && normalizeBackendUrl(this.backendUrl) === activeBackendUrl;
+        // PG selection is by exact key; a remembered owner alone does not suppress the access gate.
+        const hadSelection = Boolean(this.selectedWorkspaceKey);
         const existingKeys = new Set((this.knownWorkspaces || [])
           .map((workspace) => workspace.workspaceKey || workspace.workspaceOwnerNpub)
           .filter(Boolean));
         const result = await listTowerPgWorkspacesForSession({ baseUrl: activeBackendUrl, appNpub: FLIGHT_DECK_PG_APP_NPUB, limit: 200 });
+        if (!sameRequestContext()) return;
         const workspaces = (result.workspaces || [])
           .map((entry) => {
             const workspaceInput = {
@@ -2294,7 +2393,7 @@ export const workspaceManagerMixin = {
               workspaceId: entry.identity?.workspace_id || null,
               workspaceOwnerNpub: entry.identity?.workspace_owner_npub || null,
               appNpub: entry.identity?.app_npub || FLIGHT_DECK_PG_APP_NPUB,
-              pgSessionNpub: this.session.npub,
+              pgSessionNpub: actor,
               name: entry.label,
               slug: entry.slug,
               description: entry.description,
@@ -2318,6 +2417,7 @@ export const workspaceManagerMixin = {
         // removal is handled by the verified descriptor-404/forget flow.
         this.knownWorkspaces = mergeWorkspaceEntries(this.knownWorkspaces || [], workspaces);
         await this.persistWorkspaceSettings();
+        if (!sameRequestContext()) return;
         const discovered = workspaces.filter((workspace) => !existingKeys.has(workspace.workspaceKey || workspace.workspaceOwnerNpub));
         if (!hadSelection && !this.showWorkspaceAccessGate) {
           this.prepareWorkspaceAccessGate(discovered.length > 0 ? discovered : workspaces);

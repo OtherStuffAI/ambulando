@@ -241,3 +241,46 @@ it.each(['resolve', 'reject'])('in-flight task %s after logout cannot write into
   closeWorkspaceDb();
   expect((await openWorkspaceDb(partitions[0]).sync_state.get('pg_task_write_queue:v1')).value).toEqual(retained);
 });
+
+it('login with several known workspaces and no exact selection opens the chooser instead of the first workspace', async () => {
+  await store.logout();
+  const first = workspace('npub1alice');
+  const second = normalizeWorkspaceEntry({ ...first, workspaceKey: '', workspaceId: '7c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f', workspaceServiceNpub: 'npub1workspace2' });
+  expect(second.workspaceKey).not.toBe(first.workspaceKey);
+  Object.assign(store, { knownWorkspaces: [first, second], selectedWorkspaceKey: '', currentWorkspaceOwnerNpub: 'npub1owner' });
+  store.prepareWorkspaceAccessGate = vi.fn(() => { store.showWorkspaceAccessGate = true; return true; });
+  store.openConnectModal = vi.fn();
+  await store.login('extension', 'npub1alice');
+  expect(store.loginError).toBeNull();
+  expect(store.verifyPgWorkspaceForSelection).not.toHaveBeenCalled();
+  expect(store.selectedWorkspaceKey).toBe('');
+  expect(store.prepareWorkspaceAccessGate).toHaveBeenCalled();
+  expect(store.openConnectModal).not.toHaveBeenCalled();
+});
+
+it('login keeps restoring the exact remembered workspace among several', async () => {
+  await store.logout();
+  const first = workspace('npub1alice');
+  const second = normalizeWorkspaceEntry({ ...first, workspaceKey: '', workspaceId: '7c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f', workspaceServiceNpub: 'npub1workspace2' });
+  Object.assign(store, { knownWorkspaces: [second, first], selectedWorkspaceKey: first.workspaceKey, currentWorkspaceOwnerNpub: 'npub1owner' });
+  await store.login('extension', 'npub1alice');
+  expect(store.loginError).toBeNull();
+  expect(store.verifyPgWorkspaceForSelection).toHaveBeenCalledWith(expect.objectContaining({ workspaceKey: first.workspaceKey }));
+  expect(store.selectedWorkspaceKey).toBe(first.workspaceKey);
+});
+
+it('re-login after choosing Connect / create never moves into a workspace, even when only one is known', async () => {
+  for (const known of [1, 2]) {
+    await store.logout();
+    const first = workspace('npub1alice');
+    const second = normalizeWorkspaceEntry({ ...first, workspaceKey: '', workspaceId: '7c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f', workspaceServiceNpub: 'npub1workspace2' });
+    Object.assign(store, { knownWorkspaces: known === 1 ? [first] : [first, second], selectedWorkspaceKey: '', currentWorkspaceOwnerNpub: 'npub1owner', workspaceAccessGateDismissedFor: 'npub1alice' });
+    store.verifyPgWorkspaceForSelection.mockClear();
+    store.openConnectModal = vi.fn();
+    await store.login('extension', 'npub1alice');
+    expect(store.loginError).toBeNull();
+    expect(store.verifyPgWorkspaceForSelection).not.toHaveBeenCalled();
+    expect(store.selectedWorkspaceKey).toBe('');
+    expect(store.openConnectModal).toHaveBeenCalled();
+  }
+});

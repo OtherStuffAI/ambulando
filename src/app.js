@@ -676,6 +676,7 @@ export function initApp() {
     // Connect modal (two-step)
     showConnectModal: false,
     connectStep: 1,
+    connectOpenedExplicitly: false,
     connectPgOnboardingStep: 1,
     connectPgSelectedScopeIndex: 0,
     connectPgNewScopeName: '',
@@ -1466,6 +1467,9 @@ export function initApp() {
       error: '',
     },
     workspaceAccessGateBusy: false,
+    workspaceAccessGateSelectedId: '',
+    workspaceAccessGateSessionNpub: '',
+    workspaceAccessGateDismissedFor: '',
     superbasedTokenInput: '',
     superbasedError: null,
     knownWorkspaces: [],

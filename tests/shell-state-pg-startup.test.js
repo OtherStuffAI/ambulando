@@ -285,3 +285,85 @@ it('retains registered legacy delegation bootstrap', async () => {
     expect(registerWorkspaceKey).toHaveBeenCalledWith({ workspace_owner_npub: 'npub1legacy', ws_key_npub: 'npub1delegated' });
   } finally { isTowerPgBackendMode.mockReturnValue(true); }
 });
+
+describe('shell PG restore never picks the first of several workspaces', () => {
+  const entry = (n, { owner = 'npub1owner', session = 'npub1user' } = {}) => ({
+    workspaceKey: `pg:${session}::tower:npub1tower::workspace:npub1ws${n}::app:flightdeck_pg::id:workspace-${n}`,
+    workspaceOwnerNpub: owner,
+    workspaceServiceNpub: `npub1ws${n}`,
+    towerServiceNpub: 'npub1tower',
+    workspaceId: `workspace-${n}`,
+    appNpub: 'flightdeck_pg',
+    pgSessionNpub: session,
+    pgBackendMode: true,
+    directHttpsUrl: 'https://tower.example',
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    isTowerPgBackendMode.mockReturnValue(true);
+    tryAutoLoginFromStorage.mockResolvedValue({ pubkey: 'user-pubkey', method: 'extension' });
+    pubkeyToNpub.mockResolvedValue('npub1user');
+  });
+
+  async function start(settings) {
+    const restoreGlobals = installWindow();
+    try {
+      const { createShellState } = await import('../src/shell-state.js');
+      getSettings.mockResolvedValue({ backendUrl: 'https://tower.example', ...settings });
+      const shell = createShellState();
+      attachStartupStubs(shell);
+      shell.prepareWorkspaceAccessGate = vi.fn(function prepare() {
+        if (this.selectedWorkspaceKey || this.knownWorkspaces.length < 2) return false;
+        this.showWorkspaceAccessGate = true;
+        return true;
+      });
+      shell.selectWorkspace = vi.fn(async function selectWorkspace(key) { this.selectedWorkspaceKey = key; });
+      shell.bootstrapSelectedWorkspace = vi.fn();
+      await shell.init();
+      await flushStartupTail();
+      return shell;
+    } finally {
+      restoreGlobals();
+    }
+  }
+
+  it('several workspaces with only an owner remembered: no selection, the access gate decides, Connect is not forced', async () => {
+    const shell = await start({ currentWorkspaceKey: '', currentWorkspaceOwnerNpub: 'npub1owner', knownWorkspaces: [entry(1), entry(2), entry(3)] });
+    expect(shell.selectWorkspace).not.toHaveBeenCalled();
+    expect(shell.bootstrapSelectedWorkspace).not.toHaveBeenCalled();
+    expect(shell.selectedWorkspaceKey).toBe('');
+    expect(shell.prepareWorkspaceAccessGate).toHaveBeenCalled();
+    expect(shell.showWorkspaceAccessGate).toBe(true);
+    expect(shell.openConnectModal).not.toHaveBeenCalled();
+  });
+
+  it('reload before a choice (or after the escape, which persists no key) shows the gate again, never the first workspace', async () => {
+    const list = [entry(1), entry(2)];
+    const shell = await start({ currentWorkspaceKey: '', currentWorkspaceOwnerNpub: '', knownWorkspaces: list });
+    expect(shell.selectWorkspace).not.toHaveBeenCalled();
+    expect(shell.showWorkspaceAccessGate).toBe(true);
+    expect(shell.selectedWorkspaceKey).toBe('');
+  });
+
+  it('an exact remembered key among several is restored exactly', async () => {
+    const list = [entry(1), entry(2), entry(3)];
+    const shell = await start({ currentWorkspaceKey: list[2].workspaceKey, currentWorkspaceOwnerNpub: 'npub1owner', knownWorkspaces: list });
+    expect(shell.selectWorkspace).toHaveBeenCalled();
+    expect(shell.selectWorkspace.mock.calls.every(([key]) => key === list[2].workspaceKey)).toBe(true);
+    expect(shell.showWorkspaceAccessGate).toBe(false);
+  });
+
+  it('a single known workspace is still restored', async () => {
+    const shell = await start({ currentWorkspaceKey: '', currentWorkspaceOwnerNpub: '', knownWorkspaces: [entry(5)] });
+    expect(shell.selectWorkspace).toHaveBeenCalledWith(entry(5).workspaceKey, { refresh: false });
+    expect(shell.showWorkspaceAccessGate).toBe(false);
+  });
+
+  it('another signer\'s cached workspaces never count: this signer\'s only workspace is restored', async () => {
+    const own = entry(9);
+    const shell = await start({ currentWorkspaceKey: '', currentWorkspaceOwnerNpub: '', knownWorkspaces: [entry(1, { session: 'npub1other' }), entry(2, { session: 'npub1other' }), own] });
+    expect(shell.selectWorkspace).toHaveBeenCalled();
+    expect(shell.selectWorkspace.mock.calls.every(([key]) => key === own.workspaceKey)).toBe(true);
+  });
+});

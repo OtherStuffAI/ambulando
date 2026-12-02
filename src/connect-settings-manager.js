@@ -873,7 +873,11 @@ export const connectSettingsManagerMixin = {
 
   // --- Connect modal (two-step) ---
 
-  openConnectModal() {
+  /** `explicit`: the user asked for Connect (a button), not an automatic startup prompt. */
+  openConnectModal({ explicit = false } = {}) {
+    // An automatic prompt never resets a Connect the user opened or is already using.
+    if (explicit !== true && this.connectEngagedByUser?.()) return;
+    this.connectOpenedExplicitly = explicit === true;
     this.showWorkspaceBootstrapModal = false;
     this.showConnectModal = true;
     this.connectStep = 1;
@@ -916,6 +920,7 @@ export const connectSettingsManagerMixin = {
   closeConnectModal() {
     if (this.connectHostBusy || this.connectWorkspacesBusy || this.connectCreatingWorkspace) return;
     this.showConnectModal = false;
+    this.connectOpenedExplicitly = false;
   },
 
   resetConnectPgBootstrapState() {

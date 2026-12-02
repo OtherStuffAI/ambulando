@@ -6137,6 +6137,15 @@
       "label": "Encrypted workspace pilot record sync and local Tower verification",
       "notes": [],
       "noUserVisibleChanges": true
+    },
+    {
+      "buildNumber": 2792,
+      "label": "Choose which workspace to open",
+      "notes": [
+        "When several workspaces are ready for you, choose the one to open before continuing.",
+        "Connect to or create another workspace from the access screen, including after a loading error.",
+        "Signing in or refreshing no longer opens an arbitrary workspace when several are available; your last workspace reopens, or you choose."
+      ]
     }
   ]
 }

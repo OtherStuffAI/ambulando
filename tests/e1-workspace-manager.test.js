@@ -314,3 +314,56 @@ describe('stable harness hooks (ENC12 selector contract S1-S12)', () => {
     expect(store.e1ComposerLocked).toBe(false);
   });
 });
+
+describe('fresh device: a keyless encrypted workspace chosen from the access gate', () => {
+  it('resolves encrypted and locked, reaches Settings > Encryption, refuses writes and keeps reads; holding the key unlocks it', async () => {
+    const { workspaceManagerMixin } = await import('../src/workspace-manager.js');
+    const { normalizeWorkspaceEntry } = await import('../src/workspaces.js');
+    const { resolveE1WriteMode } = await import('../src/e1/runtime.js');
+    const { assertE1RequestAllowed, wireE1RequestGateToStore } = await import('../src/e1/request-gate.js');
+    const { makeCustodyWithWorkspace } = await import('./helpers/e1-custody.js');
+    const sessionNpub = nip19.npubEncode(net.identity.pubkeyHex);
+    const workspaceId = '6a1f2b3c-4d5e-4f60-8a1b-2c3d4e5f6a7b';
+    // Shaped exactly as loadRemoteWorkspaces maps a Tower list summary (capabilities plus the e1 block).
+    const workspace = normalizeWorkspaceEntry({
+      identity: { tower_service_npub: nip19.npubEncode('51'.repeat(32)), workspace_service_npub: nip19.npubEncode('52'.repeat(32)), workspace_owner_npub: nip19.npubEncode('53'.repeat(32)), workspace_id: workspaceId },
+      e1: { mode: 'encrypted_active', policy_generation: 1 },
+      directHttpsUrl: 'https://tower.example',
+      towerServiceNpub: nip19.npubEncode('51'.repeat(32)),
+      workspaceServiceNpub: nip19.npubEncode('52'.repeat(32)),
+      workspaceOwnerNpub: nip19.npubEncode('53'.repeat(32)),
+      workspaceId,
+      appNpub: nip19.npubEncode('54'.repeat(32)),
+      pgSessionNpub: sessionNpub,
+      name: 'ws-6a1f2b3c4d5e',
+      capabilities: ['pg_workspace_sync', 'workspace_e1_v1'],
+      pgBackendMode: true,
+    });
+    const store = makeStore({ session: { npub: sessionNpub }, currentWorkspace: workspace, knownWorkspaces: [workspace], backendUrl: 'https://tower.example',
+      canAdminWorkspace: false, canAccessScopeSettings: false, workspaceAdvancedOptionsEnabled: false, settingsTab: 'encryption' });
+    Object.defineProperties(store, { normalizeSettingsTab: Object.getOwnPropertyDescriptor(workspaceManagerMixin, 'normalizeSettingsTab') });
+
+    await store.refreshE1WorkspaceStatus();
+    expect(store.e1CurrentState).toBe('encrypted');
+    expect(store.e1CurrentStatus?.state).not.toBe('unlocked');
+    expect(store.e1ComposerLocked).toBe(true);
+    store.normalizeSettingsTab();
+    expect(store.settingsTab).toBe('encryption');
+
+    const context = { workspaceId, sessionNpub, workspace };
+    const { E1Refusal } = await import('../src/e1/errors.js');
+    await expect(resolveE1WriteMode(context)).rejects.toBeInstanceOf(E1Refusal);
+    wireE1RequestGateToStore(store);
+    const base = `https://tower.example/api/v4/flightdeck-pg/workspaces/${workspaceId}`;
+    await expect(assertE1RequestAllowed({ url: `${base}/descriptor`, method: 'GET', sessionNpub })).resolves.toBeUndefined();
+    await expect(assertE1RequestAllowed({ url: `${base}/channels/${crypto.randomUUID()}/messages`, method: 'POST', body: JSON.stringify({ body: 'plaintext' }), sessionNpub }))
+      .rejects.toThrow(/encrypt/i);
+
+    // Restoring or receiving the key on this device (simulated by the shared keyring genesis) unlocks the same workspace.
+    Object.assign(getE1KeyStore(), await makeCustodyWithWorkspace(net.identity.pubkeyHex, workspaceId));
+    await store.refreshE1WorkspaceStatus();
+    expect(store.e1CurrentStatus?.state).toBe('unlocked');
+    expect(store.e1ComposerLocked).toBe(false);
+    await expect(resolveE1WriteMode(context)).resolves.toMatchObject({ encrypted: true });
+  });
+});

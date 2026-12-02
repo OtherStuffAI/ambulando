@@ -151,7 +151,7 @@ export const newUserOnboardingMixin = {
   closeNewUserOnboarding({ connectExisting = true } = {}) {
     clearTimeout(runtime.get(this)); runtime.delete(this); this.newUserOnboardingOpen = false;
     if (connectExisting && this.session?.npub) { try { localStorage.setItem(`ambulando.onboarding:${this.session.npub}`, 'dismissed'); } catch {} }
-    if (connectExisting && !this.knownWorkspaces.length && this.session?.npub) this.openConnectModal();
+    if (connectExisting && !this.knownWorkspaces.length && this.session?.npub) this.openConnectModal({ explicit: true });
   },
 };
 

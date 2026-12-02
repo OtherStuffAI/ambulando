@@ -370,6 +370,38 @@ are Tower PG only.
     items" on by default;
   - create or restore a recovery backup.
 - A banner handles invite links (accept, then check access).
+- **Workspace access gate** (a signed-in device with listed workspaces and no
+  selection). Several workspaces need an explicit choice, matched by exact
+  workspace UUID. Continue stays disabled until a workspace is chosen, and a
+  single listed workspace is the only possible target.
+  - "Connect or create another workspace" opens Connect without selecting or
+    loading anything. The gate does not reopen for that signer during this load.
+  - Late discovery never replaces a Connect the user opened or has started
+    using.
+  - A failed verification shows the error with the same escape.
+  - Login, restore and workspace discovery share one restore policy
+    (`resolveWorkspaceRestoreTarget` in `workspaces.js`).
+    - They keep an exact remembered workspace key, or a signer's only
+      workspace.
+    - With several Tower PG workspaces they never pick the first; the access
+      gate decides. A remembered owner alone is not a selection, because an
+      owner can have several workspaces.
+    - Another signer's cached workspaces never count.
+    - An automatic Connect prompt does not reset a Connect the user is already
+      using, and a user who chose Connect or create is never moved into a
+      workspace automatically, even when only one is known.
+  - Continue re-checks the signer, the exact chosen workspace (key and UUID)
+    and its Tower backend after every await.
+    - A signer change resets only the old signer's own gate and leaves a gate
+      already prepared for the new signer untouched.
+    - A workspace without a UUID is never a target.
+  - Discovery discards a response when the signer or backend changed during the
+    request, and stamps rows with the signer that requested them.
+    - Legacy (non-PG) restore is unchanged.
+  - A keyless encrypted workspace opens through the normal selection. It
+    resolves as encrypted and locked, with composers disabled, writes refused
+    and reads allowed, and Settings › Encryption offers restore and invite
+    acceptance.
 - Reactions, voice notes, comments and composer attachments are disabled in
   encrypted workspaces. The request gate still refuses every unsupported route.
 - **Locked composer.** The main composer is disabled, with a notice, until this

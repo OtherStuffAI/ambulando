@@ -373,4 +373,23 @@ describe('onboarding announcements manager', () => {
     expect(store.pgOnboardingAnnouncementError).toContain('Found 1 onboarding event');
     expect(store.rememberVerifiedPgWorkspace).not.toHaveBeenCalled();
   });
+
+  it('Nostr workspace discovery opens the chooser for several workspaces and keeps exact or single selections', async () => {
+    const pg = (n) => ({ workspaceKey: `pg:key:${n}`, workspaceId: `ws-${n}`, workspaceOwnerNpub: 'npub1owner', pgSessionNpub: 'npub1user', pgBackendMode: true });
+    const discovery = { discoverPgOnboardingAnnouncements: vi.fn(async () => null), discoverPgWorkspaceSelfIndex: vi.fn(async () => null), loadRemoteWorkspaces: vi.fn(async () => []) };
+    const many = await bindStore({ ...discovery, knownWorkspaces: [pg(1), pg(2)], currentWorkspaceOwnerNpub: 'npub1owner', prepareWorkspaceAccessGate: vi.fn(() => true) });
+    await many.refreshPgNostrWorkspaceDiscovery();
+    expect(many.selectWorkspace).not.toHaveBeenCalled();
+    expect(many.selectedWorkspaceKey).toBe('');
+    expect(many.prepareWorkspaceAccessGate).toHaveBeenCalled();
+
+    const exact = await bindStore({ ...discovery, knownWorkspaces: [pg(1), pg(2)], selectedWorkspaceKey: 'pg:key:2', prepareWorkspaceAccessGate: vi.fn() });
+    await exact.refreshPgNostrWorkspaceDiscovery();
+    expect(exact.selectWorkspace).toHaveBeenCalledWith('pg:key:2', { refresh: false });
+    expect(exact.prepareWorkspaceAccessGate).not.toHaveBeenCalled();
+
+    const single = await bindStore({ ...discovery, knownWorkspaces: [pg(3)], prepareWorkspaceAccessGate: vi.fn() });
+    await single.refreshPgNostrWorkspaceDiscovery();
+    expect(single.selectWorkspace).toHaveBeenCalledWith('pg:key:3', { refresh: false });
+  });
 });

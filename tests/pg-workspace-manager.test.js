@@ -377,12 +377,14 @@ describe('PG workspace manager mode', () => {
       pgBackendMode: true,
       name: 'Wingmen',
     };
-    const selectWorkspace = vi.fn().mockResolvedValue(undefined);
+    let store;
+    // Like the real selectWorkspace, a successful selection activates the workspace.
+    const selectWorkspace = vi.fn(async (key) => { store.selectedWorkspaceKey = key; });
     const bootstrapSelectedWorkspace = vi.fn().mockResolvedValue(undefined);
     const persistWorkspaceSettings = vi.fn().mockResolvedValue(undefined);
     const ensureBackgroundSync = vi.fn();
     const updateWorkspaceBootstrapPrompt = vi.fn();
-    const store = await buildStore({
+    store = await buildStore({
       knownWorkspaces: [workspace],
       workspaceAccessGateWorkspaces: [workspace],
       showWorkspaceAccessGate: true,
@@ -1389,5 +1391,345 @@ describe('new-thread journal workspace boundary', () => {
       expect(persist).not.toHaveBeenCalled(); expect(store.selectedWorkspaceKey).toBe(next.workspaceKey);
       expect(db.openWorkspaceDb).toHaveBeenCalledWith(next.workspaceKey);
     }
+  });
+});
+
+describe('workspace access gate: explicit choice and Connect escape', () => {
+  const ids = ['3f0c1a52-7d1e-4b6a-9c2f-1e2d3c4b5a61', '3f0c1a52-7d1e-4b6a-9c2f-1e2d3c4b5a62', '3f0c1a52-7d1e-4b6a-9c2f-1e2d3c4b5a63'];
+  const entry = (workspaceId, index) => ({
+    workspaceKey: `pg:npub1user::tower:npub1tower::workspace:npub1ws${index}::app:flightdeck_pg::id:${workspaceId}`,
+    workspaceOwnerNpub: 'npub1owner',
+    workspaceServiceNpub: `npub1ws${index}`,
+    workspaceId,
+    towerServiceNpub: 'npub1tower',
+    appNpub: 'flightdeck_pg',
+    directHttpsUrl: 'https://tower.example',
+    pgSessionNpub: 'npub1user',
+    pgBackendMode: true,
+    name: `ws-${index}`,
+  });
+
+  async function gateStore(workspaces, overrides = {}) {
+    let store;
+    const selectWorkspace = vi.fn(async (key) => { store.selectedWorkspaceKey = key; });
+    store = await buildStore({
+      knownWorkspaces: workspaces,
+      selectWorkspace,
+      bootstrapSelectedWorkspace: vi.fn().mockResolvedValue(undefined),
+      ensureBackgroundSync: vi.fn(),
+      updateWorkspaceBootstrapPrompt: vi.fn(),
+      openConnectModal: vi.fn(function openConnectModal() { this.showConnectModal = true; }),
+      ...overrides,
+    });
+    return store;
+  }
+
+  beforeEach(() => { vi.clearAllMocks(); });
+
+  it('several workspaces need an explicit choice: Continue never picks the first', async () => {
+    const workspaces = ids.map(entry);
+    const store = await gateStore(workspaces);
+    expect(store.prepareWorkspaceAccessGate()).toBe(true);
+    expect(store.workspaceAccessGateSelectedId).toBe('');
+    expect(store.workspaceAccessGateTarget()).toBeNull();
+    await store.continueWorkspaceAccessGate();
+    expect(store.selectWorkspace).not.toHaveBeenCalled();
+    expect(store.showWorkspaceAccessGate).toBe(true);
+    expect(store.workspaceAccessGateStep).toBe('review');
+  });
+
+  it('opens exactly the workspace chosen by its UUID', async () => {
+    const workspaces = ids.map(entry);
+    const store = await gateStore(workspaces);
+    store.prepareWorkspaceAccessGate();
+    expect(store.chooseWorkspaceAccessGateWorkspace(ids[2].slice(0, 8))).toBe(false);
+    expect(store.chooseWorkspaceAccessGateWorkspace(ids[2].toUpperCase())).toBe(false);
+    expect(store.chooseWorkspaceAccessGateWorkspace('not-listed')).toBe(false);
+    expect(store.workspaceAccessGateSelectedId).toBe('');
+    expect(store.chooseWorkspaceAccessGateWorkspace(ids[2])).toBe(true);
+    await store.continueWorkspaceAccessGate();
+    expect(store.selectWorkspace).toHaveBeenCalledTimes(1);
+    expect(store.selectWorkspace).toHaveBeenCalledWith(workspaces[2].workspaceKey, { refresh: false, openWorkspaceHome: true });
+    expect(store.currentWorkspace.workspaceId).toBe(ids[2]);
+    expect(store.showWorkspaceAccessGate).toBe(false);
+    expect(store.workspaceAccessGateProgress).toMatchObject({ phase: 'complete', completed: 4 });
+  });
+
+  it('a single workspace (standard access) is preselected and continues as before', async () => {
+    const store = await gateStore([entry(ids[0], 0)]);
+    store.prepareWorkspaceAccessGate();
+    expect(store.workspaceAccessGateSelectedId).toBe(ids[0]);
+    await store.continueWorkspaceAccessGate();
+    expect(store.bootstrapSelectedWorkspace).toHaveBeenCalledWith({ runAccessPrune: true });
+    expect(store.ensureBackgroundSync).toHaveBeenCalledWith(true);
+    expect(store.showWorkspaceAccessGate).toBe(false);
+  });
+
+  it('Connect or create leaves the gate without selecting anything and does not reopen it for this signer', async () => {
+    const store = await gateStore(ids.map(entry));
+    store.prepareWorkspaceAccessGate();
+    store.chooseWorkspaceAccessGateWorkspace(ids[1]);
+    store.openConnectFromWorkspaceAccessGate();
+    expect(store.showWorkspaceAccessGate).toBe(false);
+    expect(store.openConnectModal).toHaveBeenCalledTimes(1);
+    expect(store.showConnectModal).toBe(true);
+    expect(store.selectWorkspace).not.toHaveBeenCalled();
+    expect(store.selectedWorkspaceKey).toBe('');
+    expect(store.workspaceAccessGateSelectedId).toBe('');
+    expect(store.prepareWorkspaceAccessGate()).toBe(false);
+    // Another signer still gets its own gate.
+    store.session = { npub: 'npub1other' };
+    expect(store.prepareWorkspaceAccessGate()).toBe(true);
+  });
+
+  it('the escape is unavailable while a workspace is loading', async () => {
+    const store = await gateStore(ids.map(entry));
+    store.prepareWorkspaceAccessGate();
+    store.workspaceAccessGateBusy = true;
+    store.openConnectFromWorkspaceAccessGate();
+    expect(store.chooseWorkspaceAccessGateWorkspace(ids[0])).toBe(false);
+    expect(store.openConnectModal).not.toHaveBeenCalled();
+    expect(store.showWorkspaceAccessGate).toBe(true);
+  });
+
+  it('a list prepared for another signer is never continued', async () => {
+    const store = await gateStore([entry(ids[0], 0)]);
+    store.prepareWorkspaceAccessGate();
+    store.session = { npub: 'npub1other' };
+    await store.continueWorkspaceAccessGate();
+    expect(store.selectWorkspace).not.toHaveBeenCalled();
+    expect(store.showWorkspaceAccessGate).toBe(false);
+    expect(store.workspaceAccessGateWorkspaces).toEqual([]);
+  });
+
+  it('a signer change during loading discards the result without an error or completion', async () => {
+    let store;
+    store = await gateStore([entry(ids[0], 0)], {
+      selectWorkspace: vi.fn(async (key) => { store.selectedWorkspaceKey = key; store.session = { npub: 'npub1other' }; }),
+    });
+    store.prepareWorkspaceAccessGate();
+    await store.continueWorkspaceAccessGate();
+    expect(store.bootstrapSelectedWorkspace).not.toHaveBeenCalled();
+    expect(store.workspaceAccessGateBusy).toBe(false);
+    expect(store.workspaceAccessGateProgress.phase).not.toBe('complete');
+    // The old signer's gate is cleared, not left loading for the new signer.
+    expect(store.showWorkspaceAccessGate).toBe(false);
+    expect(store.workspaceAccessGateStep).toBe('review');
+    expect(store.workspaceAccessGateWorkspaces).toEqual([]);
+    expect(store.workspaceAccessGateSessionNpub).toBe('');
+  });
+
+  it('a signer change while saving the selection never bootstraps under the new signer (S2a)', async () => {
+    let store;
+    store = await gateStore([entry(ids[0], 0)], {
+      persistWorkspaceSettings: vi.fn(async () => { store.session = { npub: 'npub1bob' }; }),
+    });
+    store.prepareWorkspaceAccessGate();
+    await store.continueWorkspaceAccessGate();
+    expect(store.bootstrapSelectedWorkspace).not.toHaveBeenCalled();
+    expect(store.ensureBackgroundSync).not.toHaveBeenCalled();
+    expect(store.showWorkspaceAccessGate).toBe(false);
+    expect(store.workspaceAccessGateBusy).toBe(false);
+  });
+
+  it('a workspace switch during loading fails visibly instead of completing for another workspace', async () => {
+    let store;
+    const other = entry(ids[2], 2);
+    store = await gateStore([entry(ids[0], 0), other], {
+      bootstrapSelectedWorkspace: vi.fn(async () => { store.selectedWorkspaceKey = other.workspaceKey; }),
+    });
+    store.prepareWorkspaceAccessGate();
+    store.chooseWorkspaceAccessGateWorkspace(ids[0]);
+    await store.continueWorkspaceAccessGate();
+    expect(store.ensureBackgroundSync).not.toHaveBeenCalled();
+    expect(store.workspaceAccessGateStep).toBe('error');
+    expect(store.showWorkspaceAccessGate).toBe(true);
+  });
+
+  it('a backend switch after selection fails visibly and never bootstraps or syncs against another Tower', async () => {
+    for (const when of ['persist', 'select']) {
+      let store;
+      store = await gateStore([entry(ids[0], 0)], {
+        ...(when === 'persist'
+          ? { persistWorkspaceSettings: vi.fn(async () => { store.backendUrl = 'https://other.example/'; }) }
+          : { selectWorkspace: vi.fn(async (key) => { store.selectedWorkspaceKey = key; store.backendUrl = 'https://other.example/'; }) }),
+      });
+      store.prepareWorkspaceAccessGate();
+      await store.continueWorkspaceAccessGate();
+      expect(store.bootstrapSelectedWorkspace, when).not.toHaveBeenCalled();
+      expect(store.ensureBackgroundSync).not.toHaveBeenCalled();
+      expect(store.workspaceAccessGateStep).toBe('error');
+    }
+    // A target without its own Tower URL is bound to the backend in effect when selection succeeded.
+    let store;
+    store = await gateStore([{ ...entry(ids[1], 1), directHttpsUrl: undefined }], {
+      persistWorkspaceSettings: vi.fn(async () => { store.backendUrl = 'https://other.example/'; }),
+    });
+    store.prepareWorkspaceAccessGate();
+    await store.continueWorkspaceAccessGate();
+    expect(store.bootstrapSelectedWorkspace).not.toHaveBeenCalled();
+    expect(store.workspaceAccessGateStep).toBe('error');
+  });
+
+  it('an old signer\'s run finishing late leaves a gate already prepared for the new signer untouched', async () => {
+    let store;
+    const bob = { ...entry(ids[2], 2), pgSessionNpub: 'npub1bob' };
+    store = await gateStore([entry(ids[0], 0)], {
+      selectWorkspace: vi.fn(async () => {
+        Object.assign(store, {
+          session: { npub: 'npub1bob' }, showWorkspaceAccessGate: true, workspaceAccessGateSessionNpub: 'npub1bob',
+          workspaceAccessGateWorkspaces: [bob], workspaceAccessGateSelectedId: bob.workspaceId, workspaceAccessGateStep: 'loading', workspaceAccessGateBusy: true,
+        });
+      }),
+    });
+    store.prepareWorkspaceAccessGate();
+    await store.continueWorkspaceAccessGate();
+    expect(store).toMatchObject({
+      showWorkspaceAccessGate: true, workspaceAccessGateSessionNpub: 'npub1bob', workspaceAccessGateWorkspaces: [bob],
+      workspaceAccessGateSelectedId: bob.workspaceId, workspaceAccessGateStep: 'loading', workspaceAccessGateBusy: true,
+    });
+    expect(store.bootstrapSelectedWorkspace).not.toHaveBeenCalled();
+  });
+
+  it('a listed workspace without a UUID is never a target, so a silent selection failure cannot pass (S2b)', async () => {
+    const legacy = { ...entry(ids[0], 0), workspaceId: undefined };
+    let store;
+    store = await gateStore([legacy], { selectWorkspace: vi.fn(async () => {}) });
+    store.prepareWorkspaceAccessGate();
+    expect(store.workspaceAccessGateTarget()).toBeNull();
+    await store.continueWorkspaceAccessGate();
+    expect(store.selectWorkspace).not.toHaveBeenCalled();
+    expect(store.bootstrapSelectedWorkspace).not.toHaveBeenCalled();
+    expect(store.workspaceAccessGateProgress.phase).not.toBe('complete');
+    expect(store.showWorkspaceAccessGate).toBe(true);
+  });
+
+  it('discovery requested by one signer is discarded if the signer or backend changes mid-request (S3)', async () => {
+    const api = await import('../src/api.js');
+    for (const change of [(store) => { store.session = { npub: 'npub1bob' }; }, (store) => { store.backendUrl = 'https://other.example/'; }]) {
+      let store;
+      api.listTowerPgWorkspaces.mockImplementation(async () => { change(store); return discovered(2); });
+      store = await gateStore([]);
+      await store.loadRemoteWorkspaces();
+      expect(store.knownWorkspaces).toEqual([]);
+      expect(store.persistWorkspaceSettings).not.toHaveBeenCalled();
+      expect(store.showWorkspaceAccessGate).toBe(false);
+    }
+    // A signer change while persisting still prevents the gate, and rows carry the requesting signer.
+    let store;
+    api.listTowerPgWorkspaces.mockResolvedValue(discovered(2));
+    store = await gateStore([], { persistWorkspaceSettings: vi.fn(async () => { store.session = { npub: 'npub1bob' }; }) });
+    await store.loadRemoteWorkspaces();
+    expect(store.knownWorkspaces.every((workspace) => workspace.pgSessionNpub === 'npub1user')).toBe(true);
+    expect(store.showWorkspaceAccessGate).toBe(false);
+  });
+
+  it('closing Connect clears explicit intent (S4)', async () => {
+    const { connectSettingsManagerMixin } = await import('../src/connect-settings-manager.js');
+    const store = await gateStore([], { showConnectModal: true, connectOpenedExplicitly: true });
+    Object.defineProperty(store, 'closeConnectModal', Object.getOwnPropertyDescriptor(connectSettingsManagerMixin, 'closeConnectModal'));
+    store.closeConnectModal();
+    expect(store.showConnectModal).toBe(false);
+    expect(store.connectOpenedExplicitly).toBe(false);
+  });
+
+  const discovered = (count) => ({
+    workspaces: ids.slice(0, count).map((workspaceId, index) => ({
+      identity: { tower_service_npub: 'npub1tower', workspace_service_npub: `npub1ws${index}`, workspace_owner_npub: 'npub1owner', workspace_id: workspaceId, app_npub: 'flightdeck_pg' },
+      label: `ws-${index}`,
+      capabilities: ['pg_workspace_sync', 'workspace_e1_v1'],
+    })),
+  });
+
+  it('late discovery does not replace a Connect the user is already using', async () => {
+    const api = await import('../src/api.js');
+    for (const engaged of [{ connectHostUrl: 'https://tower.example' }, { connectManualUrl: 'tower.exa' }, { connectPgOnboardingStep: 2 },
+      { connectCreatingWorkspace: true }, { connectOpenedExplicitly: true }]) {
+      api.listTowerPgWorkspaces.mockResolvedValue(discovered(3));
+      const store = await gateStore([], { showConnectModal: true, connectStep: 1, connectPgOnboardingStep: 1, ...engaged });
+      await store.loadRemoteWorkspaces();
+      expect(store.knownWorkspaces).toHaveLength(3);
+      expect(store.showWorkspaceAccessGate, JSON.stringify(engaged)).toBe(false);
+      expect(store.showConnectModal).toBe(true);
+      expect(store.selectWorkspace).not.toHaveBeenCalled();
+      expect(store.selectedWorkspaceKey).toBe('');
+    }
+  });
+
+  it('the automatic startup Connect prompt still hands over to the gate', async () => {
+    const api = await import('../src/api.js');
+    api.listTowerPgWorkspaces.mockResolvedValue(discovered(3));
+    const store = await gateStore([], { showConnectModal: true, connectStep: 1, connectPgOnboardingStep: 1, connectOpenedExplicitly: false });
+    await store.loadRemoteWorkspaces();
+    expect(store.showWorkspaceAccessGate).toBe(true);
+    expect(store.showConnectModal).toBe(false);
+    expect(store.workspaceAccessGateSelectedId).toBe('');
+  });
+
+  it('after the escape, later discovery keeps the user in Connect', async () => {
+    const api = await import('../src/api.js');
+    api.listTowerPgWorkspaces.mockResolvedValue(discovered(3));
+    const store = await gateStore(ids.map(entry));
+    store.prepareWorkspaceAccessGate();
+    store.openConnectFromWorkspaceAccessGate();
+    await store.loadRemoteWorkspaces();
+    expect(store.showWorkspaceAccessGate).toBe(false);
+    expect(store.showConnectModal).toBe(true);
+    expect(store.selectWorkspace).not.toHaveBeenCalled();
+  });
+
+  it('a remembered owner alone is not a selection: the gate opens for several workspaces of that owner', async () => {
+    const store = await gateStore(ids.map(entry), { currentWorkspaceOwnerNpub: 'npub1owner' });
+    expect(store.prepareWorkspaceAccessGate()).toBe(true);
+    expect(store.workspaceAccessGateSelectedId).toBe('');
+    const api = await import('../src/api.js');
+    api.listTowerPgWorkspaces.mockResolvedValue(discovered(3));
+    const late = await gateStore([], { currentWorkspaceOwnerNpub: 'npub1owner' });
+    await late.loadRemoteWorkspaces();
+    expect(late.showWorkspaceAccessGate).toBe(true);
+    expect(late.selectWorkspace).not.toHaveBeenCalled();
+  });
+
+  it('re-preparing an open gate keeps a still-listed choice for the same signer', async () => {
+    const store = await gateStore(ids.map(entry));
+    store.prepareWorkspaceAccessGate();
+    store.chooseWorkspaceAccessGateWorkspace(ids[1]);
+    expect(store.prepareWorkspaceAccessGate()).toBe(true);
+    expect(store.workspaceAccessGateSelectedId).toBe(ids[1]);
+    store.knownWorkspaces = [entry(ids[0], 0), entry(ids[2], 2)];
+    store.prepareWorkspaceAccessGate();
+    expect(store.workspaceAccessGateSelectedId).toBe('');
+  });
+
+  it('an automatic Connect prompt never resets a Connect the user is using; an explicit open still does', async () => {
+    const { connectSettingsManagerMixin } = await import('../src/connect-settings-manager.js');
+    const store = await gateStore([], { showConnectModal: true, connectStep: 1, connectPgOnboardingStep: 2, connectHostUrl: 'https://tower.example', connectCreateEncrypted: true });
+    for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(connectSettingsManagerMixin))) {
+      if (key === 'openConnectModal' || !Object.prototype.hasOwnProperty.call(store, key)) Object.defineProperty(store, key, { ...descriptor, configurable: true });
+    }
+    store.openConnectModal();
+    expect(store.connectHostUrl).toBe('https://tower.example');
+    expect(store.connectPgOnboardingStep).toBe(2);
+    store.openConnectModal({ explicit: true });
+    expect(store.connectHostUrl).toBe('');
+    expect(store.connectPgOnboardingStep).toBe(1);
+    expect(store.connectOpenedExplicitly).toBe(true);
+  });
+
+  it('a verification failure reported without throwing becomes a visible error with the escape, not a silent close', async () => {
+    let store;
+    store = await gateStore(ids.map(entry), {
+      selectWorkspace: vi.fn(async () => { store.workspaceSelectionError = 'Could not verify workspace access: offline.'; }),
+    });
+    store.prepareWorkspaceAccessGate();
+    store.chooseWorkspaceAccessGateWorkspace(ids[1]);
+    await store.continueWorkspaceAccessGate();
+    expect(store.workspaceAccessGateStep).toBe('error');
+    expect(store.workspaceAccessGateProgress.error).toBe('Could not verify workspace access: offline.');
+    expect(store.showWorkspaceAccessGate).toBe(true);
+    expect(store.bootstrapSelectedWorkspace).not.toHaveBeenCalled();
+    store.openConnectFromWorkspaceAccessGate();
+    expect(store.openConnectModal).toHaveBeenCalled();
+    expect(store.showWorkspaceAccessGate).toBe(false);
   });
 });

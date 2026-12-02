@@ -6,6 +6,8 @@ import {
   filterWorkspacesForSession,
   mergeWorkspaceEntries,
   normalizeWorkspaceEntry,
+  resolveWorkspaceRestoreTarget,
+  restoreWorkspaceSelection,
   workspaceFromToken,
 } from '../src/workspaces.js';
 
@@ -390,5 +392,59 @@ describe('workspace entry normalization', () => {
       towerDescription: 'Private family workspace host',
       connectionToken: token,
     });
+  });
+});
+
+describe('workspace restore policy without an exact selection', () => {
+  const pg = (n, { owner = 'npub1owner', session = 'npub1user', key = `pg:key:${n}` } = {}) => ({ workspaceKey: key, workspaceId: `ws-${n}`, workspaceOwnerNpub: owner, pgSessionNpub: session, pgBackendMode: true });
+  const legacy = (n, owner) => ({ workspaceKey: `legacy:${n}`, workspaceOwnerNpub: owner });
+
+  it('legacy (non-PG) keeps the owner match, then the first known workspace', () => {
+    const list = [legacy(1, 'npub1a'), legacy(2, 'npub1b')];
+    expect(resolveWorkspaceRestoreTarget(list, { ownerNpub: 'npub1b' })).toBe(list[1]);
+    expect(resolveWorkspaceRestoreTarget(list, { ownerNpub: 'npub1zzz' })).toBe(list[0]);
+    expect(resolveWorkspaceRestoreTarget(list, {})).toBe(list[0]);
+    expect(resolveWorkspaceRestoreTarget([], {})).toBeNull();
+  });
+
+  it('PG returns only an unambiguous workspace for this signer', () => {
+    const many = [pg(1), pg(2), pg(3)];
+    expect(resolveWorkspaceRestoreTarget(many, { pgMode: true, sessionNpub: 'npub1user' })).toBeNull();
+    expect(resolveWorkspaceRestoreTarget([pg(1)], { pgMode: true, sessionNpub: 'npub1user' })).toEqual(pg(1));
+    expect(resolveWorkspaceRestoreTarget([pg(1)], { pgMode: true, sessionNpub: '' })).toBeNull();
+    // Owner-only memory: unique owner match wins, several of the same owner never pick the first.
+    const mixed = [pg(1, { owner: 'npub1a' }), pg(2, { owner: 'npub1b' }), pg(3, { owner: 'npub1b' })];
+    expect(resolveWorkspaceRestoreTarget(mixed, { pgMode: true, sessionNpub: 'npub1user', ownerNpub: 'npub1a' })).toEqual(mixed[0]);
+    expect(resolveWorkspaceRestoreTarget(mixed, { pgMode: true, sessionNpub: 'npub1user', ownerNpub: 'npub1b' })).toBeNull();
+  });
+
+  it('PG ignores another signer\'s workspaces and keyless entries', () => {
+    const list = [pg(1, { session: 'npub1other' }), pg(2), pg(3, { key: '' }), legacy(4, 'npub1owner')];
+    expect(resolveWorkspaceRestoreTarget(list, { pgMode: true, sessionNpub: 'npub1user' })).toEqual(pg(2));
+    expect(resolveWorkspaceRestoreTarget(list, { pgMode: true, sessionNpub: 'npub1other' })).toEqual(pg(1, { session: 'npub1other' }));
+  });
+
+  it('applies to a store: an exact remembered key is kept, PG never selects by owner alone', () => {
+    const many = [pg(1), pg(2)];
+    const exact = { selectedWorkspaceKey: 'pg:key:2', currentWorkspaceOwnerNpub: 'npub1owner', knownWorkspaces: many, session: { npub: 'npub1user' } };
+    expect(restoreWorkspaceSelection(exact, { pgMode: true })).toBe('pg:key:2');
+    const ownerOnly = { selectedWorkspaceKey: '', currentWorkspaceOwnerNpub: 'npub1owner', knownWorkspaces: many, session: { npub: 'npub1user' } };
+    expect(restoreWorkspaceSelection(ownerOnly, { pgMode: true })).toBe('');
+    expect(ownerOnly.selectedWorkspaceKey).toBe('');
+    const single = { selectedWorkspaceKey: '', currentWorkspaceOwnerNpub: '', knownWorkspaces: [pg(7)], session: { npub: 'npub1user' } };
+    expect(restoreWorkspaceSelection(single, { pgMode: true })).toBe('pg:key:7');
+    expect(single.currentWorkspaceOwnerNpub).toBe('npub1owner');
+    // Connect intent wins over the single-workspace restore; an exact selected key still reopens.
+    const engaged = { selectedWorkspaceKey: '', currentWorkspaceOwnerNpub: '', knownWorkspaces: [pg(7)], session: { npub: 'npub1user' }, connectEngagedByUser: () => true };
+    expect(restoreWorkspaceSelection(engaged, { pgMode: true })).toBe('');
+    expect(engaged.selectedWorkspaceKey).toBe('');
+    const dismissed = { selectedWorkspaceKey: '', currentWorkspaceOwnerNpub: '', knownWorkspaces: [pg(7)], session: { npub: 'npub1user' }, workspaceAccessGateDismissedFor: 'npub1user' };
+    expect(restoreWorkspaceSelection(dismissed, { pgMode: true })).toBe('');
+    const dismissedByOther = { selectedWorkspaceKey: '', currentWorkspaceOwnerNpub: '', knownWorkspaces: [pg(7)], session: { npub: 'npub1user' }, workspaceAccessGateDismissedFor: 'npub1other' };
+    expect(restoreWorkspaceSelection(dismissedByOther, { pgMode: true })).toBe('pg:key:7');
+    const exactEngaged = { selectedWorkspaceKey: 'pg:key:7', knownWorkspaces: [pg(7)], session: { npub: 'npub1user' }, connectEngagedByUser: () => true };
+    expect(restoreWorkspaceSelection(exactEngaged, { pgMode: true })).toBe('pg:key:7');
+    const legacyStore = { selectedWorkspaceKey: '', currentWorkspaceOwnerNpub: 'npub1b', knownWorkspaces: [legacy(1, 'npub1a'), legacy(2, 'npub1b')] };
+    expect(restoreWorkspaceSelection(legacyStore, { pgMode: false })).toBe('legacy:2');
   });
 });

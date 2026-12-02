@@ -1,6 +1,7 @@
 import { APP_NPUB } from './app-identity.js';
 import { buildAgentConnectPackage } from './agent-connect.js';
 import { isTowerPgBackendMode } from './backend-mode.js';
+import { restoreWorkspaceSelection } from './workspaces.js';
 import {
   ONBOARDING_ACTION_DELETED,
   flightDeckOnboardingAppPubkeyHex,
@@ -84,12 +85,13 @@ export const onboardingAnnouncementsManagerMixin = {
     const onboarding = await this.discoverPgOnboardingAnnouncements?.();
     const selfIndex = await this.discoverPgWorkspaceSelfIndex?.();
     await this.loadRemoteWorkspaces?.();
-    if (!this.selectedWorkspaceKey && this.knownWorkspaces?.length > 0) {
-      this.selectedWorkspaceKey = this.knownWorkspaces[0].workspaceKey || '';
-      this.currentWorkspaceOwnerNpub = this.knownWorkspaces[0].workspaceOwnerNpub || this.currentWorkspaceOwnerNpub;
-    }
-    if (this.selectedWorkspaceKey || this.currentWorkspaceOwnerNpub) {
-      await this.selectWorkspace?.(this.selectedWorkspaceKey || this.currentWorkspaceOwnerNpub, { refresh: false });
+    // Never the first of several: an exact or single workspace is opened, otherwise the access gate decides.
+    const pgMode = isTowerPgBackendMode();
+    const restoreTarget = restoreWorkspaceSelection(this, { pgMode });
+    if (restoreTarget) {
+      await this.selectWorkspace?.(restoreTarget, { refresh: false });
+    } else if (pgMode && !this.showWorkspaceAccessGate) {
+      this.prepareWorkspaceAccessGate?.();
     }
     await this.persistWorkspaceSettings?.();
     return { onboarding, selfIndex };

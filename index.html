@@ -775,22 +775,34 @@
           <div class="workspace-access-top">
             <p class="connect-modal-eyebrow">Ambulando access</p>
             <h2 id="workspace-access-title">You've been added to Ambulando</h2>
-            <p x-text="$store.chat.workspaceAccessGateWorkspaces.length > 1 ? 'These workspaces are ready for you. Continue to load the workspace data before entering Ambulando.' : 'This workspace is ready for you. Continue to load the workspace data before entering Ambulando.'"></p>
+            <p x-text="$store.chat.workspaceAccessGateWorkspaces.length > 1 ? 'These workspaces are ready for you. Choose the one to open, then continue to load its data.' : 'This workspace is ready for you. Continue to load the workspace data before entering Ambulando.'"></p>
           </div>
           <div class="workspace-access-list">
             <template x-for="workspace in $store.chat.workspaceAccessGateWorkspaces" :key="workspace.workspaceKey || workspace.workspaceOwnerNpub">
-              <article class="workspace-access-row">
+              <button
+                type="button"
+                class="workspace-access-row"
+                data-testid="workspace-access-choice"
+                :data-workspace-id="workspace.workspaceId || ''"
+                :class="{ 'workspace-access-row-selected': $store.chat.workspaceAccessGateSelectedId && $store.chat.workspaceAccessGateSelectedId === workspace.workspaceId }"
+                :aria-pressed="($store.chat.workspaceAccessGateSelectedId === workspace.workspaceId).toString()"
+                :disabled="$store.chat.workspaceAccessGateBusy || !workspace.workspaceId"
+                @click="$store.chat.chooseWorkspaceAccessGateWorkspace(workspace.workspaceId)"
+              >
                 <span class="workspace-access-avatar" x-text="$store.chat.getInitials(workspace.name || workspace.workspaceOwnerNpub || 'FD')"></span>
                 <span>
                   <strong x-text="workspace.name || 'Untitled workspace'"></strong>
                   <small x-text="workspace.description || workspace.towerName || $store.chat.getShortNpub(workspace.workspaceOwnerNpub || '')"></small>
                 </span>
-              </article>
+              </button>
             </template>
           </div>
           <div class="workspace-access-actions">
-            <button class="auth-option connect-primary-action" type="button" @click="$store.chat.continueWorkspaceAccessGate()" :disabled="$store.chat.workspaceAccessGateBusy">
+            <button class="auth-option connect-primary-action" type="button" data-testid="workspace-access-continue" @click="$store.chat.continueWorkspaceAccessGate()" :disabled="$store.chat.workspaceAccessGateBusy || !$store.chat.workspaceAccessGateTarget()">
               Continue
+            </button>
+            <button class="workspace-access-connect" type="button" data-testid="workspace-access-connect" @click="$store.chat.openConnectFromWorkspaceAccessGate()" :disabled="$store.chat.workspaceAccessGateBusy">
+              Connect or create another workspace
             </button>
           </div>
         </section>
@@ -818,6 +830,9 @@
           <div class="workspace-access-actions">
             <button class="auth-option connect-primary-action" type="button" @click="$store.chat.continueWorkspaceAccessGate()" :disabled="$store.chat.workspaceAccessGateBusy">
               Try again
+            </button>
+            <button class="workspace-access-connect" type="button" data-testid="workspace-access-error-connect" @click="$store.chat.openConnectFromWorkspaceAccessGate()" :disabled="$store.chat.workspaceAccessGateBusy">
+              Connect or create another workspace
             </button>
           </div>
         </section>
@@ -1736,7 +1751,7 @@
                   :disabled="$store.chat.pgOnboardingAnnouncementDiscovering || $store.chat.pgWorkspaceSelfIndexDiscovering"
                 >Check Nostr events</button>
               </div>
-              <button type="button" class="sidebar-workspace-create" @click="$store.chat.openConnectModal()">
+              <button type="button" class="sidebar-workspace-create" @click="$store.chat.openConnectModal({ explicit: true })">
                 Add workspace...
               </button>
             </div>

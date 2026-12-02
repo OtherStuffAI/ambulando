@@ -54,7 +54,7 @@ import {
   clearCryptoContext,
 } from './crypto/group-keys.js';
 import { buildFlightDeckDocumentTitle } from './page-title.js';
-import { mergeWorkspaceEntries, workspaceFromToken, findWorkspaceById, findWorkspaceByKey, findWorkspaceBySlug } from './workspaces.js';
+import { mergeWorkspaceEntries, workspaceFromToken, findWorkspaceById, findWorkspaceByKey, findWorkspaceBySlug, restoreWorkspaceSelection } from './workspaces.js';
 import { guessDefaultBackendUrl } from './workspace-manager.js';
 import { parseSuperBasedToken } from './superbased-token.js';
 import { extractInviteToken } from './invite-link.js';
@@ -145,6 +145,7 @@ export const SHELL_STATE_KEYS = Object.freeze([
   // Connect modal (two-step)
   'showConnectModal',
   'connectStep',
+  'connectOpenedExplicitly',
   'connectPgOnboardingStep',
   'connectPgSelectedScopeIndex',
   'connectPgNewScopeName',
@@ -178,6 +179,9 @@ export const SHELL_STATE_KEYS = Object.freeze([
   'workspaceAccessGateWorkspaces',
   'workspaceAccessGateProgress',
   'workspaceAccessGateBusy',
+  'workspaceAccessGateSelectedId',
+  'workspaceAccessGateSessionNpub',
+  'workspaceAccessGateDismissedFor',
 
   // Workspace bootstrap
   'showWorkspaceBootstrapModal',
@@ -468,6 +472,7 @@ export function createShellState(options = {}) {
     // ── Connect modal (two-step) ──────────────────────────────
     showConnectModal: false,
     connectStep: 1,
+    connectOpenedExplicitly: false,
     connectPgOnboardingStep: 1,
     connectPgSelectedScopeIndex: 0,
     connectPgNewScopeName: '',
@@ -515,6 +520,9 @@ export function createShellState(options = {}) {
       error: '',
     },
     workspaceAccessGateBusy: false,
+    workspaceAccessGateSelectedId: '',
+    workspaceAccessGateSessionNpub: '',
+    workspaceAccessGateDismissedFor: '',
 
     // ── Workspace bootstrap ───────────────────────────────────
     showWorkspaceBootstrapModal: false,
@@ -667,23 +675,19 @@ export function createShellState(options = {}) {
       }
       await this.maybeAutoLogin();
       if (towerPgMode && this.session?.npub) {
-        if (!this.selectedWorkspaceKey && this.currentWorkspaceOwnerNpub) {
-          const legacyMatch = this.knownWorkspaces.find((workspace) => workspace.workspaceOwnerNpub === this.currentWorkspaceOwnerNpub) || null;
-          if (legacyMatch) this.selectedWorkspaceKey = legacyMatch.workspaceKey || '';
-        }
-        if (!this.selectedWorkspaceKey && this.knownWorkspaces.length > 0) {
-          this.selectedWorkspaceKey = this.knownWorkspaces[0].workspaceKey || '';
-          this.currentWorkspaceOwnerNpub = this.knownWorkspaces[0].workspaceOwnerNpub;
-        }
-        if (this.selectedWorkspaceKey || this.currentWorkspaceOwnerNpub) {
-          await this.selectWorkspace(this.selectedWorkspaceKey || this.currentWorkspaceOwnerNpub, { refresh: false });
+        // Exact remembered key or a single unambiguous workspace; otherwise the access gate decides.
+        const restoreTarget = restoreWorkspaceSelection(this, { pgMode: true });
+        if (restoreTarget) {
+          await this.selectWorkspace(restoreTarget, { refresh: false });
+        } else {
+          this.prepareWorkspaceAccessGate?.();
         }
         if (this.selectedWorkspaceKey) {
           await this.bootstrapSelectedWorkspace({ runAccessPrune: false });
         }
       }
       this.updateWorkspaceBootstrapPrompt();
-      if (this.session?.npub && !this.newUserOnboardingOpen && (!this.backendUrl || (!this.selectedWorkspaceKey && !this.showWorkspaceBootstrapModal))) {
+      if (this.session?.npub && !this.newUserOnboardingOpen && !this.showWorkspaceAccessGate && (!this.backendUrl || (!this.selectedWorkspaceKey && !this.showWorkspaceBootstrapModal))) {
         this.openConnectModal();
       }
       this.pendingInviteToken = null;
@@ -700,23 +704,10 @@ export function createShellState(options = {}) {
         if (this.knownWorkspaces.length === 0 && this.superbasedConnectionConfig?.workspaceOwnerNpub && this.session?.npub) {
           await this.tryRecoverWorkspace();
         }
-        if (!this.selectedWorkspaceKey && this.currentWorkspaceOwnerNpub) {
-          const legacyMatch = this.knownWorkspaces.find((workspace) => workspace.workspaceOwnerNpub === this.currentWorkspaceOwnerNpub) || null;
-          if (legacyMatch) this.selectedWorkspaceKey = legacyMatch.workspaceKey || '';
-        }
-        if (
-          (!isTowerPgBackendMode() || this.session?.npub)
-          && !this.selectedWorkspaceKey
-          && this.knownWorkspaces.length > 0
-        ) {
-          this.selectedWorkspaceKey = this.knownWorkspaces[0].workspaceKey || '';
-          this.currentWorkspaceOwnerNpub = this.knownWorkspaces[0].workspaceOwnerNpub;
-        }
-        if (
-          (!isTowerPgBackendMode() || this.session?.npub)
-          && (this.selectedWorkspaceKey || this.currentWorkspaceOwnerNpub)
-        ) {
-          await this.selectWorkspace(this.selectedWorkspaceKey || this.currentWorkspaceOwnerNpub, { refresh: false });
+        const pgMode = isTowerPgBackendMode();
+        const restoreTarget = !pgMode || this.session?.npub ? restoreWorkspaceSelection(this, { pgMode }) : '';
+        if (restoreTarget) {
+          await this.selectWorkspace(restoreTarget, { refresh: false });
         }
         this.updateWorkspaceBootstrapPrompt();
         if (this.session?.npub && !this.newUserOnboardingOpen && (!this.backendUrl || (!this.selectedWorkspaceKey && !this.showWorkspaceBootstrapModal))) {
@@ -1366,16 +1357,10 @@ export function createShellState(options = {}) {
         this.filterKnownWorkspacesForActiveSession?.();
         this.discoverPgOnboardingAnnouncements?.().catch?.(() => {});
         this.discoverPgWorkspaceSelfIndex?.().catch?.(() => {});
-        if (!this.selectedWorkspaceKey && this.currentWorkspaceOwnerNpub) {
-          const legacyMatch = this.knownWorkspaces.find((workspace) => workspace.workspaceOwnerNpub === this.currentWorkspaceOwnerNpub) || null;
-          if (legacyMatch) this.selectedWorkspaceKey = legacyMatch.workspaceKey || '';
-        }
-        if (!this.selectedWorkspaceKey && this.knownWorkspaces.length > 0) {
-          this.selectedWorkspaceKey = this.knownWorkspaces[0].workspaceKey || '';
-          this.currentWorkspaceOwnerNpub = this.knownWorkspaces[0].workspaceOwnerNpub;
-        }
+        const pgMode = isTowerPgBackendMode();
+        if (!restoreWorkspaceSelection(this, { pgMode }) && pgMode) this.prepareWorkspaceAccessGate?.();
         this.updateWorkspaceBootstrapPrompt();
-        if (!await this.resumeNewUserOnboarding?.() && (!this.backendUrl || (!this.selectedWorkspaceKey && !this.showWorkspaceBootstrapModal))) {
+        if (!await this.resumeNewUserOnboarding?.() && !this.showWorkspaceAccessGate && (!this.backendUrl || (!this.selectedWorkspaceKey && !this.showWorkspaceBootstrapModal))) {
           this.openConnectModal();
         }
       } catch (error) {
@@ -1410,16 +1395,12 @@ export function createShellState(options = {}) {
           this.updateWorkspaceBootstrapPrompt();
           return;
         }
-        if (!this.selectedWorkspaceKey && this.currentWorkspaceOwnerNpub) {
-          const legacyMatch = this.knownWorkspaces.find((workspace) => workspace.workspaceOwnerNpub === this.currentWorkspaceOwnerNpub) || null;
-          if (legacyMatch) this.selectedWorkspaceKey = legacyMatch.workspaceKey || '';
-        }
-        if (!this.selectedWorkspaceKey && this.knownWorkspaces.length > 0) {
-          this.selectedWorkspaceKey = this.knownWorkspaces[0].workspaceKey || '';
-          this.currentWorkspaceOwnerNpub = this.knownWorkspaces[0].workspaceOwnerNpub;
-        }
-        if (this.selectedWorkspaceKey || this.currentWorkspaceOwnerNpub) {
-          await this.selectWorkspace(this.selectedWorkspaceKey || this.currentWorkspaceOwnerNpub, { refresh: false, useCachedImmediately: false });
+        const pgMode = isTowerPgBackendMode();
+        const restoreTarget = restoreWorkspaceSelection(this, { pgMode });
+        if (restoreTarget) {
+          await this.selectWorkspace(restoreTarget, { refresh: false, useCachedImmediately: false });
+        } else if (pgMode) {
+          this.prepareWorkspaceAccessGate?.();
         }
 
         // A denied/failed selection must not mount or replay retained state.
@@ -1431,7 +1412,7 @@ export function createShellState(options = {}) {
           await this.bootstrapSelectedWorkspace({ runAccessPrune: true });
         }
         this.updateWorkspaceBootstrapPrompt();
-        if (!await this.resumeNewUserOnboarding?.() && (!this.backendUrl || (!this.selectedWorkspaceKey && !this.showWorkspaceBootstrapModal))) {
+        if (!await this.resumeNewUserOnboarding?.() && !this.showWorkspaceAccessGate && (!this.backendUrl || (!this.selectedWorkspaceKey && !this.showWorkspaceBootstrapModal))) {
           this.openConnectModal();
         }
         this.ensureBackgroundSync(true);
