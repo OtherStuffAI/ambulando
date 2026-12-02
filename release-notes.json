@@ -6100,6 +6100,13 @@
       "notes": [
         "Keeps existing inbox controls and saved actions available when a workspace upgrades. File inbox controls remain gated."
       ]
+    },
+    {
+      "buildNumber": 2784,
+      "label": "Deck file dismiss and unread",
+      "notes": [
+        "Deck files can now be dismissed, restored and marked unread or read like other updates. Editing a file or adding a new revision brings it back; comments alone do not."
+      ]
     }
   ]
 }

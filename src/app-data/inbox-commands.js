@@ -17,6 +17,14 @@ const token = value => {
   if (BigInt(result) > 2147483647n) fail('inbox_version_overflow');
   return result;
 };
+// The one ordinary file token shared by every client: the CURRENT File
+// row_version as a positive decimal. Edits and new revisions advance it; comment
+// activity does not. Compared, read and commanded exactly like other resources.
+export function fileInboxToken(rowVersion) {
+  const result = inboxCounter(rowVersion);
+  if (result === '0') fail('bad_counter');
+  return result;
+}
 export const inboxTable = type => {
   if (!['thread', 'task', 'document', 'file'].includes(type)) fail('bad_view_type');
   return type === 'file' ? 'file_resource_view_states' : 'resource_view_states';

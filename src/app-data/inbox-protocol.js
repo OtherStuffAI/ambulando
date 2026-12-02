@@ -70,7 +70,7 @@ export function inboxPlanRequest(ctx, plan) {
 // retries this exact path/body/id. Only an explicit CAS rejection may replan.
 export function prepareInboxAttempt(ctx, command, existing) {
   const plan = planInboxCommand({ ...command, existing });
-  return { command, plan, profile: ctx.readProfile ?? INBOX_COMPATIBILITY[0], sourceSelection: command.resourceType === 'file' ? ctx.sourceSelection ?? null : null, request: ['noop', 'conflict'].includes(plan.op) ? null : inboxPlanRequest(ctx, plan) };
+  return { command, plan, profile: ctx.readProfile ?? INBOX_COMPATIBILITY[0], request: ['noop', 'conflict'].includes(plan.op) ? null : inboxPlanRequest(ctx, plan) };
 }
 export function rebaseInboxAttempt(ctx, previous, canonical, newMutationId) {
   if (!newMutationId || newMutationId === previous.command.mutationId) fail('rebase_requires_new_mutation_id');

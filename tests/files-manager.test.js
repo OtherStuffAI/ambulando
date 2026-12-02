@@ -42,11 +42,11 @@ describe('files manager', () => {
   it('projects canonical Tower images and PDFs once with metadata instead of internal document bodies', () => {
     const rows = buildFileBrowserRows({ documents: [
       { record_id: 'image', pg_record_type: 'file', pg_storage_object_id: 'image-object', title: 'bird.png', content: '[bird.png](storage://image-object)', content_storage_content_type: 'image/png', pg_workspace_id: 'workspace-a', content_size_bytes: 20 },
-      { record_id: 'pdf', pg_record_type: 'file', pg_storage_object_id: 'pdf-object', title: 'report.pdf', content_storage_content_type: 'application/pdf' },
+      { record_id: 'pdf', pg_record_type: 'file', pg_storage_object_id: 'pdf-object', title: 'report.pdf', content_storage_content_type: 'application/pdf', version: 7 },
     ] });
     expect(rows).toHaveLength(2);
     expect(rows[0]).toMatchObject({ object_id: 'image-object', kind: 'image', pg_record_type: 'file', content_type: 'image/png', workspace_id: 'workspace-a', size_bytes: 20 });
-    expect(rows[1]).toMatchObject({ object_id: 'pdf-object', pg_record_type: 'file', name: 'report.pdf' });
+    expect(rows[1]).toMatchObject({ object_id: 'pdf-object', pg_record_type: 'file', name: 'report.pdf', file_record_id: 'pdf', file_row_version: 7 });
   });
 
   it('projects metadata-only chat images/files with their real message source and owning workspace', () => {

@@ -85,78 +85,57 @@ function harness(db, transport) {
 const caps = { contract: 'app-data-v5', app_slug: 'ambulando', ready: true, manifest_version: '2', manifest_sha256: INBOX_PROFILE.checksum, storage_manifest_version: '2', storage_manifest_sha256: INBOX_PROFILE.checksum, read_profile: { version: '2', verified: true }, tables: ['resource_view_states', 'file_resource_view_states'].map(name => ({ name, key_scope: 'actor', policy_mode: 'owner_only', binding: { state: 'active', verified: true } })) };
 const preflight = request => request.path.endsWith('/capabilities') ? { status: 200, body: request.headers['x-nstack-app-data-manifest-version'] === '1' ? { ...caps, manifest_version: '1', manifest_sha256: legacyManifest.checksum, read_profile: { version: '1', verified: true } } : caps } : request.path.endsWith('/sync') ? { status: 200, body: { rows: [], cursor: 'server-cursor', has_more: false } } : null;
 
-describe('source-only fixture installation integration', () => {
-  const selection = { alias: 'fixture_only', profileVersion: '2', profileChecksum: INBOX_PROFILE.checksum };
+describe('ordinary file inbox commands', () => {
   const fileCommand = vectors.vectors.find(v => v.name === 'file-partition').input;
-  const parent = revision => ({ source_role: 'parent', source_id: fileCommand.resourceId, parent_id: fileCommand.resourceId, revision, deleted: false });
-  const snapshot = rows => ({ status: 200, body: { head: 'fixture-head', rows, after: null, complete: true, completeness: 'complete_retained', recovery: 'full_recapture' } });
-  const config = () => ({ sourceCards: [{ record_id: fileCommand.resourceId, activityAt: new Date().toISOString() }], approvedSourceInstallations: [selection],
-    readSource: async () => ({ id: fileCommand.resourceId, scope_id: fileCommand.scopeId, channel_id: fileCommand.channelId }) });
-  it('atomically persists a complete exact file witness through the existing worker owner', async () => {
-    const db = database();
-    const transport = vi.fn(async request => preflight(request) ?? snapshot([parent(fileCommand.activityVersion)]));
-    const h = harness(db, transport);
-    await synchronizeGenericInbox(h.store, { ...h.options, ...config() });
-    const state = await db.generic_inbox_state.get(context.key);
-    expect(state.fileSourcesFresh).toBe(true);
-    expect(state.fileSources[fileCommand.resourceId]).toMatchObject({ activity_version: fileCommand.activityVersion, rows: [parent(fileCommand.activityVersion)] });
-    expect(transport.mock.calls.some(([r]) => r.path.endsWith('/sources/fixture_only/snapshot'))).toBe(true);
-  });
-  it.each(['retention_incomplete', 'reset_required', 'access_changed', 'schema_changed', 'expired', 'quota'])('holds freshness on %s without losing witness or serialized command', async code => {
-    const db = database();
-    let broken = false;
-    const transport = async request => preflight(request) ?? (broken ? { status: 409, body: { code } } : snapshot([parent(fileCommand.activityVersion)]));
-    const h = harness(db, transport);
-    await synchronizeGenericInbox(h.store, { ...h.options, ...config() });
-    await apply(db, 'queue', { command: fileCommand });
-    const attempt = prepareInboxAttempt(context, fileCommand, null);
-    await apply(db, 'attempt', { id: fileCommand.mutationId, attempt });
-    broken = true;
-    await synchronizeGenericInbox(h.store, { ...h.options, ...config() });
-    const state = await db.generic_inbox_state.get(context.key);
-    expect(state.fileSources[fileCommand.resourceId].held).toBe(true);
-    expect(state.fileSourceError).toBe(code);
-    expect(state.fileSources[fileCommand.resourceId].activity_version).toBe(fileCommand.activityVersion);
-    expect(state.pending[0].attempt.request).toEqual(attempt.request);
-  });
-  it('never calls source endpoint for the installed old profile without fixture approval', async () => {
-    const db = database();
-    const transport = vi.fn(async request => preflight(request));
-    const h = harness(db, transport);
-    await synchronizeGenericInbox(h.store, { ...h.options, sourceCards: config().sourceCards });
-    expect(transport.mock.calls.every(([r]) => !r.path.includes('/sources/'))).toBe(true);
-    expect((await db.generic_inbox_state.get(context.key)).fileSourcesFresh).toBe(false);
-  });
-  it.each(['missing-selection', 'capture-failure'])('holds just file commands during %s and restores them without changing retry bytes', async reason => {
-    const db = database();
-    let failing = reason === 'capture-failure';
-    const writes = [];
-    const transport = async request => {
+  const reader = (version = fileCommand.activityVersion) => async (_ctx, command) => ({ id: command.resourceId, scope_id: command.scopeId ?? fileCommand.scopeId, channel_id: command.channelId ?? fileCommand.channelId, activity_version: version });
+  it('sends a file command through the generic CAS table with no source endpoint or snapshot state', async () => {
+    const db = database(), writes = [];
+    const transport = vi.fn(async request => {
       const ready = preflight(request); if (ready) return ready;
-      if (request.path.includes('/sources/')) return failing ? { status: 409, body: { code: 'access_changed' } } : snapshot([parent(fileCommand.activityVersion)]);
       if (request.path.endsWith('/query')) return { status: 200, body: { rows: [], has_more: false } };
       writes.push(request);
       return { status: 200, body: { status: 'committed' } };
-    };
+    });
     const h = harness(db, transport);
     await apply(db, 'sync', { rows: [], cursor: 'start' });
     await apply(db, 'queue', { command: fileCommand });
-    const attempt = prepareInboxAttempt(context, fileCommand, null);
-    await apply(db, 'attempt', { id: fileCommand.mutationId, attempt });
-    const task = { ...fileCommand, resourceType: 'task', mutationId: 'independent-task' };
-    await apply(db, 'queue', { command: task });
-    const settings = { ...h.options, ...config(), readSource: async (_ctx, command) => ({ id: command.resourceId, scope_id: command.scopeId ?? fileCommand.scopeId, channel_id: command.channelId ?? fileCommand.channelId, activity_version: fileCommand.activityVersion }) };
-    await synchronizeGenericInbox(h.store, { ...settings, ...(reason === 'missing-selection' ? { approvedSourceInstallations: [] } : {}) });
-    let state = await db.generic_inbox_state.get(context.key);
-    expect(state.pending).toHaveLength(1);
-    expect(state.pending[0].attempt.request).toEqual(attempt.request);
+    await synchronizeGenericInbox(h.store, { ...h.options, readSource: reader() });
+    expect(writes).toHaveLength(1);
+    expect(writes[0].path).toContain('/tables/file_resource_view_states/rows/');
+    expect(JSON.parse(writes[0].body).client_mutation_id).toBe(fileCommand.mutationId);
+    expect(transport.mock.calls.every(([r]) => !r.path.includes('/sources/'))).toBe(true);
+    const state = await db.generic_inbox_state.get(context.key);
+    expect(state.pending).toHaveLength(0);
+    expect(state).not.toHaveProperty('fileSources');
+  });
+  it('records the observed revision when the file has since been edited so the new revision resurfaces', async () => {
+    const db = database(), writes = [];
+    const h = harness(db, async request => preflight(request) ?? (request.path.endsWith('/query') ? { status: 200, body: { rows: [] } } : (writes.push(request), { status: 200, body: { status: 'committed' } })));
+    await apply(db, 'sync', { rows: [], cursor: 'start' });
+    await apply(db, 'queue', { command: fileCommand });
+    await synchronizeGenericInbox(h.store, { ...h.options, readSource: reader(String(BigInt(fileCommand.activityVersion) + 1n)) });
+    expect(JSON.parse(writes[0].body).data.inbox_dismissed_activity_version).toBe(fileCommand.activityVersion);
+  });
+  it('holds an observed token that is ahead of the current file revision', async () => {
+    const db = database(), writes = [];
+    const h = harness(db, async request => preflight(request) ?? (request.path.endsWith('/query') ? { status: 200, body: { rows: [] } } : (writes.push(request), { status: 200, body: { status: 'committed' } })));
+    await apply(db, 'sync', { rows: [], cursor: 'start' });
+    await apply(db, 'queue', { command: fileCommand });
+    await expect(synchronizeGenericInbox(h.store, { ...h.options, readSource: reader('1') })).rejects.toThrow('ahead of source');
+    expect(writes).toHaveLength(0);
+    expect((await db.generic_inbox_state.get(context.key)).pending).toHaveLength(1);
+  });
+  it('holds only an unavailable file command and still sends an independent task', async () => {
+    const db = database(), writes = [];
+    const missing = Object.assign(new Error('Tower PG API 404'), { status: 404 });
+    const h = harness(db, async request => preflight(request) ?? (request.path.endsWith('/query') ? { status: 200, body: { rows: [] } } : (writes.push(request), { status: 200, body: { status: 'committed' } })));
+    await apply(db, 'sync', { rows: [], cursor: 'start' });
+    await apply(db, 'queue', { command: fileCommand });
+    await apply(db, 'queue', { command: { ...fileCommand, resourceType: 'task', mutationId: 'independent-task' } });
+    await synchronizeGenericInbox(h.store, { ...h.options, readSource: async (ctx, command) => { if (command.resourceType === 'file') throw missing; return reader()(ctx, command); } });
     expect(writes).toHaveLength(1);
     expect(writes[0].path).toContain('/tables/resource_view_states/');
-    failing = false;
-    await synchronizeGenericInbox(h.store, settings);
-    state = await db.generic_inbox_state.get(context.key);
-    expect(state.pending).toHaveLength(0);
-    expect(writes[1]).toEqual(attempt.request);
+    expect((await db.generic_inbox_state.get(context.key)).pending.map(op => op.id)).toEqual([fileCommand.mutationId]);
   });
 });
 
@@ -227,10 +206,9 @@ it('uses source location rather than a stale card location when scope changes', 
   expect(genericInboxManagerMixin.projectGenericInboxCards.call(store, [{ inboxKind: 'task', recordId: vector.input.resourceId, inboxActivityAt: new Date().toISOString() }])).toEqual([]);
 });
 
-// Exact current backend draft identities, injected only; production pins stay empty.
+// Exact current backend draft identities, injected only.
 const draftDigest = '835d0fa72e64f168213251594d6dfe12c0a6b0e94b7f4a9290cda34617adadbc';
 const draftPair = { readVersion: '3', readChecksum: draftDigest, storageVersion: '3', storageChecksum: draftDigest };
-const draftSelection = { alias: 'file_revisions', profileVersion: '3', profileChecksum: draftDigest, providerId: 'ambulando-file-revisions', providerVersion: 1, providerChecksum: '04e5accc75afd9e7fcf88a8277ef3a3f97e0a2f5f0fc482d8f4e857c2d663b19' };
 function draftTransport(writes, { lose = false } = {}) {
   return async request => {
     const header = request.headers['x-nstack-app-data-manifest-version'];
@@ -251,7 +229,7 @@ it('constructor-selected draft3 discovers through legacy1, routes every request 
   await apply(db, 'queue', { command: vector.input });
   const transport = vi.fn(draftTransport(writes, { lose: true }));
   const h = harness(db, transport);
-  h.service.inboxConfiguration = { compatibility: [draftPair], approvedSourceInstallations: [draftSelection] };
+  h.service.inboxConfiguration = { compatibility: [draftPair] };
   await expect(synchronizeGenericInbox(h.store, h.options)).rejects.toThrow('uncertain draft response');
   const saved = (await db.generic_inbox_state.get(context.key)).pending[0].attempt;
   expect(saved.profile).toEqual(draftPair);
@@ -302,19 +280,13 @@ it('generation change while persisting an attempt prevents final transmission', 
   expect(writes).toHaveLength(0);
   expect((await db.generic_inbox_state.get(context.key)).pending[0].attempt.request.headers['x-nstack-app-data-manifest-version']).toBe('3');
 });
-it('draft3 isolates a failed file, sends another file through header3, and holds a changed provider retry', async () => {
+it('draft3 sends a file through header3 and retries its exact persisted bytes', async () => {
   const db = database(), writes = [];
   const file = vectors.vectors.find(v => v.name === 'file-partition').input;
-  const badId = '33333333-3333-4333-8333-333333333333';
   let lose = true;
   const baseline = draftTransport(writes);
   const h = harness(db, async request => {
-    if (request.path.includes('/sources/')) {
-      expect(request.headers['x-nstack-app-data-manifest-version']).toBe('3');
-      const parentId = JSON.parse(request.body).parent_id;
-      if (parentId === badId) return { status: 409, body: { code: 'retention_incomplete' } };
-      return { status: 200, body: { head: 'draft-head', complete: true, after: null, completeness: 'complete_retained', recovery: 'full_recapture', rows: [{ source_role: 'parent', source_id: parentId, parent_id: parentId, revision: file.activityVersion, deleted: false }] } };
-    }
+    expect(request.path).not.toContain('/sources/');
     if (request.path.endsWith('/query')) return { status: 200, body: { rows: [] } };
     if (request.path.includes('/rows/')) {
       writes.push(structuredClone(request));
@@ -323,26 +295,16 @@ it('draft3 isolates a failed file, sends another file through header3, and holds
     }
     return baseline(request);
   });
-  const config = { ...h.options, compatibility: [draftPair], approvedSourceInstallations: [draftSelection],
-    sourceCards: [badId, file.resourceId].map(record_id => ({ record_id, activityAt: new Date().toISOString() })),
-    readSource: async (_context, command) => ({ id: command.resourceId, scope_id: file.scopeId, channel_id: file.channelId }) };
+  const config = { ...h.options, compatibility: [draftPair], readSource: async (_context, command) => ({ id: command.resourceId, scope_id: file.scopeId, channel_id: file.channelId, activity_version: file.activityVersion }) };
   await apply(db, 'sync', { rows: [], cursor: 'c' });
-  await apply(db, 'queue', { command: { ...file, resourceId: badId, mutationId: 'bad-file', sourceSelection: draftSelection } });
-  await apply(db, 'queue', { command: { ...file, sourceSelection: draftSelection } });
+  await apply(db, 'queue', { command: file });
   await expect(synchronizeGenericInbox(h.store, config)).rejects.toThrow('file response lost');
-  let state = await db.generic_inbox_state.get(context.key);
-  expect(state.fileSources[badId].held).toBe(true);
-  expect(state.fileSources[file.resourceId].activity_version).toBe(file.activityVersion);
-  const attempt = state.pending.find(op => op.id === file.mutationId).attempt;
-  expect(attempt.sourceSelection).toEqual(draftSelection);
+  const attempt = (await db.generic_inbox_state.get(context.key)).pending[0].attempt;
   expect(attempt.request.headers['x-nstack-app-data-manifest-version']).toBe('3');
-  await synchronizeGenericInbox(h.store, { ...config, approvedSourceInstallations: [{ ...draftSelection, providerChecksum: 'changed' }] });
-  expect(writes).toHaveLength(1);
   await synchronizeGenericInbox(h.store, config);
   expect(writes).toHaveLength(2);
   expect(writes[1]).toEqual(writes[0]);
-  state = await db.generic_inbox_state.get(context.key);
-  expect(state.pending.map(op => op.id)).toEqual(['bad-file']);
+  expect((await db.generic_inbox_state.get(context.key)).pending).toHaveLength(0);
 });
 it('supports exact read2/storage3 compatibility and never sends header3 to storage2', async () => {
   const db = database(), requests = [];
@@ -363,81 +325,14 @@ it('supports exact read2/storage3 compatibility and never sends header3 to stora
   await synchronizeGenericInbox(h.store, { ...h.options, compatibility: [pair, { readVersion: '2', readChecksum: INBOX_PROFILE.checksum, storageVersion: '2', storageChecksum: INBOX_PROFILE.checksum }, draftPair] });
   expect(requests.map(request => request.headers['x-nstack-app-data-manifest-version'])).toEqual(['1', '2', '2']);
 });
-it('a source hint during draft file capture fences only files and lets an unrelated task send', async () => {
-  const db = database(), writes = [];
-  // Independent operations need distinct IDs; frozen vectors reuse golden.1.
-  const file = { ...vectors.vectors.find(v => v.name === 'file-partition').input, mutationId: 'hint-file.1' };
-  const baseline = draftTransport(writes);
-  const h = harness(db, async request => {
-    if (request.path.includes('/sources/')) {
-      h.store.genericInboxSourceEpoch = 1;
-      return { status: 409, body: { code: 'reset_required' } };
-    }
-    return baseline(request);
-  });
-  await apply(db, 'sync', { rows: [], cursor: 'c' });
-  await apply(db, 'queue', { command: { ...file, sourceSelection: draftSelection } });
-  await apply(db, 'queue', { command: vector.input });
-  await synchronizeGenericInbox(h.store, { ...h.options, compatibility: [draftPair], approvedSourceInstallations: [draftSelection],
-    sourceCards: [{ record_id: file.resourceId, activityAt: new Date().toISOString() }] });
-  expect(writes).toHaveLength(1);
-  expect(writes[0].path).toContain('/tables/resource_view_states/');
-  expect((await db.generic_inbox_state.get(context.key)).pending.map(op => op.id)).toEqual([file.mutationId]);
-});
-it.each([401, 403, 409])('does not swallow authority/profile boundary %s as a single-file failure', async status => {
-  const db = database(), writes = [];
-  const file = vectors.vectors.find(v => v.name === 'file-partition').input;
-  const baseline = draftTransport(writes);
-  const h = harness(db, async request => request.path.includes('/sources/') ? { status, body: { code: status === 409 ? 'unsupported_read_profile' : 'denied' } } : baseline(request));
-  await apply(db, 'sync', { rows: [], cursor: 'c' });
-  await apply(db, 'queue', { command: vector.input });
-  await expect(synchronizeGenericInbox(h.store, { ...h.options, compatibility: [draftPair], approvedSourceInstallations: [draftSelection],
-    sourceCards: [{ record_id: file.resourceId, activityAt: new Date().toISOString() }] })).rejects.toThrow();
-  expect(writes).toHaveLength(0);
-  const state = await db.generic_inbox_state.get(context.key);
-  expect(state.ready).toBe(false);
-  expect(state.pending).toHaveLength(1);
-});
-it('a source hint during signing holds the exact file attempt and still sends an unrelated task', async () => {
-  const db = database(), writes = [];
-  // Independent operations need distinct IDs; frozen vectors reuse golden.1.
-  const file = { ...vectors.vectors.find(v => v.name === 'file-partition').input, mutationId: 'hint-file.1' };
-  const baseline = draftTransport(writes);
-  const h = harness(db, async (request, transportContext) => {
-    if (request.path.includes('/sources/')) return { status: 200, body: { head: 'lease-head', after: null, complete: true, completeness: 'complete_retained', recovery: 'full_recapture',
-      rows: [{ source_role: 'parent', source_id: file.resourceId, parent_id: file.resourceId, revision: file.activityVersion, deleted: false }] } };
-    if (request.path.includes('/tables/file_resource_view_states/rows/')) {
-      h.store.genericInboxSourceEpoch = 1; // models a hint while signing awaited
-      transportContext.beforeRequest();
-      throw new Error('stale file request escaped final fence');
-    }
-    if (request.path.includes('/tables/file_resource_view_states/query')) return { status: 200, body: { rows: [] } };
-    transportContext.beforeRequest();
-    return baseline(request);
-  });
-  await apply(db, 'sync', { rows: [], cursor: 'c' });
-  await apply(db, 'queue', { command: { ...file, sourceSelection: draftSelection } });
-  await apply(db, 'queue', { command: vector.input });
-  await synchronizeGenericInbox(h.store, { ...h.options, compatibility: [draftPair], approvedSourceInstallations: [draftSelection],
-    readSource: async (_ctx, command) => ({ id: command.resourceId, scope_id: command.scopeId, channel_id: command.channelId, activity_version: command.activityVersion }) });
-  expect(writes).toHaveLength(1);
-  expect(writes[0].path).toContain('/tables/resource_view_states/rows/');
-  const state = await db.generic_inbox_state.get(context.key);
-  expect(state.pending.map(op => op.id)).toEqual([file.mutationId]);
-  expect(state.pending[0].attempt.request.headers['x-nstack-app-data-manifest-version']).toBe('3');
-  expect(state.fileSources[file.resourceId].held).toBe(true);
-  expect(state.ready).toBe(true);
-});
 it.each([401, 403])('propagates typed source reader HTTP%s as a family hold without losing queued bytes', async status => {
   const db = database(), writes = [];
-  const file = vectors.vectors.find(v => v.name === 'file-partition').input;
   const h = harness(db, draftTransport(writes));
   await apply(db, 'sync', { rows: [], cursor: 'c' });
   await apply(db, 'queue', { command: vector.input });
   // api.js buildApiError shape used by getTowerPgFile/json; no inboxBoundary tag.
   const failure = Object.assign(new Error(`Tower PG API ${status}`), { status, method: 'GET', requestUrl: '/api/v4/flightdeck-pg/workspaces/w/files/f', code: 'denied', payload: { code: 'denied' } });
-  await expect(synchronizeGenericInbox(h.store, { ...h.options, compatibility: [draftPair], approvedSourceInstallations: [draftSelection],
-    sourceCards: [{ record_id: file.resourceId, activityAt: new Date().toISOString() }], readSource: async () => { throw failure; } })).rejects.toBe(failure);
+  await expect(synchronizeGenericInbox(h.store, { ...h.options, compatibility: [draftPair], readSource: async () => { throw failure; } })).rejects.toBe(failure);
   expect(writes).toHaveLength(0);
   expect((await db.generic_inbox_state.get(context.key)).ready).toBe(false);
   expect((await db.generic_inbox_state.get(context.key)).pending[0].command).toEqual(vector.input);

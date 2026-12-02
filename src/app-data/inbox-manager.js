@@ -1,20 +1,19 @@
 import { liveQuery } from 'dexie';
 import { getWorkspaceDb } from '../db.js';
 import { genericInboxContext } from './inbox-store.js';
-import { inboxCounter, joinInboxSource } from './inbox-commands.js';
-import { freshFileSource, sameSourceSelection } from './source-snapshot.js';
+import { inboxCounter, joinInboxSource, fileInboxToken } from './inbox-commands.js';
 const subscriptions = new WeakMap();
-const contextOrNull = store => { try { return { ...genericInboxContext(store), sourceEpoch: store.genericInboxSourceEpoch ?? 0 }; } catch { return null; } };
+const contextOrNull = store => { try { return genericInboxContext(store); } catch { return null; } };
+// A file card joins as a generic source through its current File row_version.
+const fileSource = card => {
+  try { return card.file_record_id ? { resource_type: 'file', resource_id: card.file_record_id, scope_id: card.scope_id, channel_id: card.channel_id, activity_version: fileInboxToken(card.file_row_version) } : null; } catch { return null; }
+};
 export const genericInboxManagerMixin = {
   genericInboxRows: [],
   genericInboxSources: [],
   genericInboxState: null,
   genericInboxShowDismissed: false,
   genericInboxNotice: '',
-  holdGenericInboxFileSources() {
-    this.genericInboxSourceEpoch = (this.genericInboxSourceEpoch ?? 0) + 1;
-    if (this.genericInboxState) this.genericInboxState = { ...this.genericInboxState, fileSourcesFresh: false };
-  },
   disposeGenericInbox() {
     subscriptions.get(this)?.subscription?.unsubscribe();
     subscriptions.delete(this);
@@ -52,23 +51,21 @@ export const genericInboxManagerMixin = {
     const sources = new Map(this.genericInboxSources.filter(row => row.attention_eligible).map(row => [row.record_id, row]));
     return cards.flatMap(card => {
       const resourceType = card.inboxKind === 'chat' ? 'thread' : card.inboxKind;
-      const resourceId = resourceType === 'thread' ? card.id : resourceType === 'file' ? card.record_id : card.recordId;
-      let source;
-      if (resourceType === 'file') {
+      const resourceId = resourceType === 'thread' ? card.id : resourceType === 'file' ? card.file_record_id : card.recordId;
+      const source = resourceType === 'file' ? fileSource(card) : sources.get(`${resourceType}:${resourceId}`);
+      if (!source) {
+        // No current File token: keep the existing uncontrolled recent-file card.
+        if (resourceType !== 'file') return [];
         const now = this.getAgentActivityNowMs?.() ?? Date.now();
-        source = freshFileSource(this.genericInboxState, resourceId, contextOrNull(this), Date.now(), this.getTowerSyncService?.()?.inboxConfiguration?.approvedSourceInstallations);
-        if (!source) {
-          const time = Date.parse(card.inboxActivityAt);
-          return !this.genericInboxShowDismissed && Number.isFinite(time) && time >= now - 5 * 86400000 && time <= now ? [{ ...card, genericInbox: undefined }] : [];
-        }
+        const time = Date.parse(card.inboxActivityAt);
+        return !this.genericInboxShowDismissed && Number.isFinite(time) && time >= now - 5 * 86400000 && time <= now ? [{ ...card, genericInbox: undefined }] : [];
       }
-      source ??= sources.get(`${resourceType}:${resourceId}`);
-      if (!source || this.genericInboxSourceMatchesContext?.(source) === false) return [];
+      if (this.genericInboxSourceMatchesContext?.(source) === false) return [];
       const state = states.get(`${resourceType}:${resourceId}`);
       let joined;
       try { joined = joinInboxSource({ ...source, authorized: true, activity_at: card.inboxActivityAt }, state, { now: this.getAgentActivityNowMs?.() ?? Date.now() }); } catch { return []; }
       if (!joined || joined.inbox_dismissed !== this.genericInboxShowDismissed) return [];
-      return [{ ...card, isUnread: joined.inbox_unread, genericInbox: { resourceType, resourceId, scopeId: source.scope_id, channelId: source.channel_id, activityVersion: inboxCounter(source.activity_version), observedInboxVersion: String(joined.inbox_version), ...(resourceType === 'file' ? { sourceSelection: source.selection } : {}) } }];
+      return [{ ...card, isUnread: joined.inbox_unread, genericInbox: { resourceType, resourceId, scopeId: source.scope_id, channelId: source.channel_id, activityVersion: inboxCounter(source.activity_version), observedInboxVersion: String(joined.inbox_version) } }];
     });
   },
   openGenericInboxCard(card, trigger = null) {
@@ -81,7 +78,7 @@ export const genericInboxManagerMixin = {
       const requestId = this.filePreviewRequestId;
       if (card.genericInbox) void Promise.resolve(preview).then(() => {
         const activeContext = contextOrNull(this);
-        if (openedContext && activeContext?.key === openedContext.key && activeContext.generation === openedContext.generation && activeContext.sourceEpoch === openedContext.sourceEpoch && this.filePreviewRequestId === requestId && this.chatImagePreviewModal?.open && !this.chatImagePreviewModal.loading && !this.chatImagePreviewModal.error) return this.runGenericInboxCommand(card, 'view');
+        if (openedContext && activeContext?.key === openedContext.key && activeContext.generation === openedContext.generation && this.filePreviewRequestId === requestId && this.chatImagePreviewModal?.open && !this.chatImagePreviewModal.loading && !this.chatImagePreviewModal.error) return this.runGenericInboxCommand(card, 'view');
       }).catch(() => {});
       return preview;
     }
@@ -93,16 +90,14 @@ export const genericInboxManagerMixin = {
     if (!context) return false;
     if (observed.resourceType === 'file') {
       const now = this.getAgentActivityNowMs?.() ?? Date.now();
-      const witness = freshFileSource(this.genericInboxState, observed.resourceId, context, Date.now(), this.getTowerSyncService?.()?.inboxConfiguration?.approvedSourceInstallations);
-      const visible = this.autopilotOverviewFiles?.find(row => row.record_id === observed.resourceId);
+      const visible = this.autopilotOverviewFiles?.find(row => row.file_record_id === observed.resourceId);
       const time = Date.parse(visible?.activityAt || visible?.updated_at || visible?.created_at || visible?.uploaded_at || '');
-      if (!witness || !sameSourceSelection(witness.selection, observed.sourceSelection) || !visible || this.genericInboxSourceMatchesContext?.(visible) === false || !Number.isFinite(time) || time < now - 5 * 86400000 || time > now) return false;
+      if (!visible || this.genericInboxSourceMatchesContext?.(visible) === false || !Number.isFinite(time) || time < now - 5 * 86400000 || time > now) return false;
     }
-    const sourceSelection = observed.resourceType === 'file' ? observed.sourceSelection : undefined;
     const service = this.getTowerSyncService();
     const mutationId = crypto.randomUUID();
     try {
-      await service.materialize('workspace-bundle', { generic_inbox_operation: { action: 'queue', context, command: { ...observed, ...(sourceSelection ? { sourceSelection } : {}), intent, mutationId } } }, { workspaceDbKey: this.workspaceDbKey, store: this.buildTowerPgMaterializationStoreSnapshot() });
+      await service.materialize('workspace-bundle', { generic_inbox_operation: { action: 'queue', context, command: { ...observed, intent, mutationId } } }, { workspaceDbKey: this.workspaceDbKey, store: this.buildTowerPgMaterializationStoreSnapshot() });
       await this.requestTowerSyncFamily('generic-inbox');
       if (contextOrNull(this)?.key !== context.key) return false;
       const state = await getWorkspaceDb().generic_inbox_state.get(context.key);
@@ -119,7 +114,7 @@ export const genericInboxManagerMixin = {
     if (!this.genericInboxState?.everGeneric) return null;
     if (!this.genericInboxState.ready) return false;
     const source = resourceType === 'file'
-      ? freshFileSource(this.genericInboxState, resourceId, contextOrNull(this), Date.now(), this.getTowerSyncService?.()?.inboxConfiguration?.approvedSourceInstallations)
+      ? fileSource(this.autopilotOverviewFiles?.find(row => row.file_record_id === resourceId) ?? {})
       : this.genericInboxSources.find(row => row.record_id === `${resourceType}:${resourceId}` && row.attention_eligible);
     if (!source) return false;
     const state = this.genericInboxRows.find(entry => entry.row.resource_type === resourceType && entry.row.resource_id === resourceId)?.row;

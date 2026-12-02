@@ -2,24 +2,15 @@ import { expect, it, vi } from 'vitest';
 import commands from './fixtures/app-data/inbox-commands.v1.json';
 import joins from './fixtures/app-data/inbox-joins.v1.json';
 import { planInboxCommand, joinInboxSource } from '../src/app-data/inbox-commands.js';
-const fixture = vi.hoisted(() => ({ selection: { alias: 'fixture', profileVersion: '99', profileChecksum: 'fixture' } }));
-vi.mock('../src/app-data/source-snapshot.js', async original => {
-  const actual = await original();
-  return { ...actual, freshFileSource: (state, id, context, now) => actual.freshFileSource(state, id, context, now, [fixture.selection]) };
-});
 vi.mock('../src/app-data/inbox-store.js', async original => ({ ...await original(), genericInboxContext: store => store.testContext }));
 import { genericInboxManagerMixin } from '../src/app-data/inbox-manager.js';
-import { SOURCE_CAPTURE_SESSION } from '../src/app-data/source-snapshot.js';
 const vector = commands.vectors.find(v => v.name === 'file-partition');
 const id = vector.input.resourceId;
 function harness() {
-  const card = { record_id: id, object_id: 'storage-object-is-not-file-identity', inboxKind: 'file', inboxActivityAt: new Date(joins.now).toISOString(), activityAt: new Date(joins.now).toISOString(), scope_id: vector.input.scopeId, channel_id: vector.input.channelId };
+  const card = { file_record_id: id, file_row_version: vector.input.activityVersion, object_id: 'storage-object-is-not-file-identity', inboxKind: 'file', inboxActivityAt: new Date(joins.now).toISOString(), activityAt: new Date(joins.now).toISOString(), scope_id: vector.input.scopeId, channel_id: vector.input.channelId };
   const store = { ...genericInboxManagerMixin, testContext: { key: 'fixture-actor-workspace', generation: 1 }, genericInboxRows: [], genericInboxSources: [],
     genericInboxShowDismissed: false, getAgentActivityNowMs: () => joins.now, autopilotOverviewFiles: [card], genericInboxSourceMatchesContext: () => true };
-  store.genericInboxState = { ready: true, everGeneric: true, fileSourcesFresh: true, sourceSelection: fixture.selection, fileSources: {
-    [id]: { resource_type: 'file', resource_id: id, contextKey: store.testContext.key, generation: 1, selection: fixture.selection, monotonicExpiresAt: performance.now() + 30000, captureSession: SOURCE_CAPTURE_SESSION, expiresAt: Date.now() + 30000,
-      scope_id: card.scope_id, channel_id: card.channel_id, activity_version: vector.input.activityVersion },
-  } };
+  store.genericInboxState = { ready: true, everGeneric: true };
   const project = () => store.projectGenericInboxCards([card]);
   const command = intent => {
     const observed = project()[0].genericInbox;
@@ -31,7 +22,7 @@ function harness() {
   return { store, card, project, command };
 }
 it('joins real file record identity through Home/Deck projection and frozen dismissal/Undo/unread/read commands', () => {
-  const { store, project, command } = harness();
+  const { store, card, project, command } = harness();
   expect(project()[0].genericInbox.resourceId).toBe(id);
   command('dismiss'); expect(project()).toEqual([]);
   store.genericInboxShowDismissed = true;
@@ -41,7 +32,7 @@ it('joins real file record identity through Home/Deck projection and frozen dism
   command('unread'); expect(project()[0].isUnread).toBe(true);
   command('view'); expect(project()[0].isUnread).toBe(false);
   command('dismiss'); expect(project()).toEqual([]);
-  store.genericInboxState.fileSources[id].activity_version = '9007199254740994';
+  card.file_row_version = String(BigInt(card.file_row_version) + 1n); // a new file revision resurfaces
   expect(project()).toHaveLength(1);
   expect(store.genericInboxSources).toEqual([]); // no file channel/global badge rows
 });
@@ -64,15 +55,26 @@ it.each([false, true])('marks only a successfully opened preview read, preview f
   if (failed) expect(store.runGenericInboxCommand).not.toHaveBeenCalled();
   else expect(store.runGenericInboxCommand).toHaveBeenCalledWith(card, 'view');
 });
-it.each(['expiry', 'revocation', 'actor', 'workspace', 'profile', 'generation', 'scope'])('holds file controls after %s and rejects stale enqueue', async reason => {
+it('keeps a comment-only change from resetting a dismissal because the File row_version is unchanged', () => {
+  const { store, card, project, command } = harness();
+  command('dismiss');
+  card.activityAt = card.inboxActivityAt = new Date(joins.now).toISOString();
+  expect(project()).toEqual([]);
+  expect(store.genericInboxRows[0].row.inbox_dismissed_activity_version).toBe(String(card.file_row_version));
+});
+it('shows a card with no current File token without controls', () => {
+  const { project, card } = harness();
+  card.file_row_version = 0;
+  expect(project()[0].genericInbox).toBeUndefined();
+});
+it.each(['actor', 'workspace', 'generation', 'scope', 'revocation'])('rejects a stale file command after %s', async reason => {
   const { store, project } = harness();
   const card = project()[0];
-  if (reason === 'expiry') store.genericInboxState.fileSources[id].expiresAt = Date.now();
   if (reason === 'revocation') store.autopilotOverviewFiles = [];
-  if (reason === 'actor' || reason === 'workspace') store.testContext.key += reason;
-  if (reason === 'profile') store.genericInboxState.sourceSelection = null;
-  if (reason === 'generation') store.testContext.generation++;
+  if (reason === 'actor' || reason === 'workspace') store.testContext = { ...store.testContext, key: store.testContext.key + reason };
+  if (reason === 'generation') store.testContext = { ...store.testContext, generation: 2 };
   if (reason === 'scope') store.genericInboxSourceMatchesContext = () => false;
+  store.getTowerSyncService = () => ({ materialize: vi.fn(async () => { throw new Error('stale command was queued'); }) });
   expect(await store.runGenericInboxCommand(card, 'dismiss')).toBe(false);
 });
 

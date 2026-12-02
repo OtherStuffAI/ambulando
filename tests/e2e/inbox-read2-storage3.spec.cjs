@@ -19,8 +19,7 @@ test.beforeAll(async () => {
       import {synchronizeGenericInbox} from './src/app-data/inbox-sync.js';
       import {applyGenericInboxOperation,genericInboxContext} from './src/app-data/inbox-store.js';
       import {INBOX_COMPATIBILITY,prepareInboxAttempt} from './src/app-data/inbox-protocol.js';
-      import {APPROVED_SOURCE_INSTALLATIONS} from './src/app-data/source-snapshot.js';
-      window.__compatModules={legacyManifest,Dexie,synchronizeGenericInbox,applyGenericInboxOperation,genericInboxContext,INBOX_COMPATIBILITY,prepareInboxAttempt,APPROVED_SOURCE_INSTALLATIONS};` } });
+      window.__compatModules={legacyManifest,Dexie,synchronizeGenericInbox,applyGenericInboxOperation,genericInboxContext,INBOX_COMPATIBILITY,prepareInboxAttempt};` } });
 });
 async function load(page) {
   await page.route('**/*', route => serveBuiltFlightDeck(route));
@@ -82,10 +81,10 @@ for (const profile of [0, 1]) test(`immutable read2 commands work on storage${pr
   const result = await page.evaluate(async profile => {
     const f = window.__compatFixture; f.profile = profile;
     await f.seed(); await f.run();
-    return { writes: f.writes.length, headers: f.requests.map(request => request.headers['x-nstack-app-data-manifest-version']), pending: (await f.state()).pending.length, pins: window.__compatModules.APPROVED_SOURCE_INSTALLATIONS };
+    return { writes: f.writes.length, headers: f.requests.map(request => request.headers['x-nstack-app-data-manifest-version']), pending: (await f.state()).pending.length };
   }, profile);
   expect(result.writes).toBe(1); expect(result.pending).toBe(0);
-  expect(result.headers.every(version => version === '1' || version === '2')).toBe(true); expect(result.headers.filter(version => version === '2').length).toBeGreaterThan(0); expect(result.pins).toEqual([]);
+  expect(result.headers.every(version => version === '1' || version === '2')).toBe(true); expect(result.headers.filter(version => version === '2').length).toBeGreaterThan(0);
 });
 
 test('legacy and frozen uncertain read2 requests survive real reload and storage3 unchanged', async ({ page }) => {
@@ -135,12 +134,12 @@ test('unknown storage, read3 and frozen header3 retain pending bytes and never w
   }
 });
 
-test('empty source pins hold files while an unrelated read2 command proceeds', async ({ page }) => {
+test('an ordinary file command and an unrelated read2 command both send on storage3', async ({ page }) => {
   await load(page); await fixture(page, 'compat-native-files');
   const result = await page.evaluate(async () => {
     const f = window.__compatFixture; f.profile = 1;
     await f.seed(); await f.apply('queue', { command: f.file }); await f.run();
     return { writes: f.writes.length, sourceCalls: f.requests.filter(request => request.path.includes('/sources/')).length, pending: (await f.state()).pending.map(op => op.id) };
   });
-  expect(result).toEqual({ writes: 1, sourceCalls: 0, pending: [file.mutationId] });
+  expect(result).toEqual({ writes: 2, sourceCalls: 0, pending: [] });
 });

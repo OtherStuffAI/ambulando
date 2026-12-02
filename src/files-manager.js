@@ -250,6 +250,8 @@ function baseRow({
   workspace_id = '',
   backend_url = '',
   pg_record_type = '',
+  file_record_id = null,
+  file_row_version = null,
 }) {
   const objectId = normalizeString(object_id);
   return {
@@ -258,6 +260,9 @@ function baseRow({
     workspace_id,
     backend_url,
     pg_record_type,
+    // Current File identity/revision for generic private inbox controls.
+    file_record_id,
+    file_row_version,
     kind,
     name: normalizeString(name) || objectId || 'File',
     source_type,
@@ -392,6 +397,8 @@ export function buildFileBrowserRows(store = {}) {
         name: document.title,
         source_type: 'document',
         pg_record_type: 'file',
+        file_record_id: document.record_id,
+        file_row_version: document.version,
         source_label: document.title,
         source_record_id: document.record_id,
         scope_id: scopeId,

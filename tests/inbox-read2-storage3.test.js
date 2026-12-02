@@ -4,7 +4,6 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { applyGenericInboxOperation } from '../src/app-data/inbox-store.js';
 import { synchronizeGenericInbox } from '../src/app-data/inbox-sync.js';
 import { INBOX_COMPATIBILITY, INBOX_PROFILE, prepareInboxAttempt } from '../src/app-data/inbox-protocol.js';
-import { APPROVED_SOURCE_INSTALLATIONS } from '../src/app-data/source-snapshot.js';
 import vectors from './fixtures/app-data/inbox-commands.v1.json';
 import legacyManifest from '../src/app-data/generated/ambulando-app-data.release.v5.2.json';
 
@@ -77,7 +76,6 @@ it.each(['legacy', 'frozen'])('replays exact %s read2 request after storage2 to 
   expect(JSON.parse(writes[1].body).client_mutation_id).toBe(command.mutationId);
   expect(requests.every(request => (request.headers['x-nstack-app-data-manifest-version'] === '2' || request.headers['x-nstack-app-data-manifest-version'] === '1' && request.method === 'GET' && request.path.endsWith('/capabilities')))).toBe(true);
   expect((await db.generic_inbox_state.get(context.key)).pending).toEqual([]);
-  expect(APPROVED_SOURCE_INSTALLATIONS).toEqual([]);
 });
 
 it('freezes a new storage3 attempt under immutable read2 and holds it on storage rollback', async () => {
@@ -128,17 +126,22 @@ it.each(['read-digest', 'storage-digest', 'header3'])('visibly holds incompatibl
   expect(writes).toEqual([]);
 });
 
-it('keeps file source controls held while an unrelated read2 command uses storage3', async () => {
+it('sends an ordinary file command and an unrelated command under read2 on storage3', async () => {
   const db = await database(), requests = [], writes = [];
   const file = { ...vectors.vectors.find(vector => vector.name === 'file-partition').input, mutationId: 'compat-file.1' };
   await apply(db, 'queue', { command: file });
-  const h = harness(db, transport({ profile: INBOX_COMPATIBILITY[1] }, requests, writes));
+  const base = transport({ profile: INBOX_COMPATIBILITY[1] }, requests, writes);
+  const h = harness(db, async request => {
+    if (!request.path.includes('/tables/file_resource_view_states/')) return base(request);
+    if (request.path.endsWith('/query')) return { status: 200, body: { rows: [], has_more: false } };
+    writes.push(structuredClone(request));
+    return { status: 200, body: { status: 'committed' } };
+  });
   await synchronizeGenericInbox(h.store, h.options);
-  expect(writes).toHaveLength(1);
+  expect(writes).toHaveLength(2);
+  expect(writes.map(request => request.path).some(path => path.includes('/tables/file_resource_view_states/'))).toBe(true);
   expect(requests.every(request => !request.path.includes('/sources/'))).toBe(true);
-  const held = await db.generic_inbox_state.get(context.key);
-  expect(held.pending.map(op => op.id)).toEqual([file.mutationId]);
-  expect(held.fileSourcesFresh).toBe(false);
+  expect((await db.generic_inbox_state.get(context.key)).pending).toEqual([]);
   expect(INBOX_PROFILE.version).toBe('2');
 });
 

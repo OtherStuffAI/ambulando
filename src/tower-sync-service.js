@@ -11,10 +11,9 @@ export class TowerSyncService {
     if (!key) throw new Error('TowerSyncService requires a workspace key');
     this.workspaceKey = key;
     this.ports = ports;
-    // App-owned reviewed configuration; no discovery payload can enroll pins.
+    // App-owned reviewed configuration; no discovery payload can enroll a profile.
     this.inboxConfiguration = Object.freeze({ ...inboxConfiguration,
-      ...(inboxConfiguration.compatibility ? { compatibility: Object.freeze(inboxConfiguration.compatibility.map(pair => Object.freeze({ ...pair }))) } : {}),
-      ...(inboxConfiguration.approvedSourceInstallations ? { approvedSourceInstallations: Object.freeze(inboxConfiguration.approvedSourceInstallations.map(pin => Object.freeze({ ...pin }))) } : {}) });
+      ...(inboxConfiguration.compatibility ? { compatibility: Object.freeze(inboxConfiguration.compatibility.map(pair => Object.freeze({ ...pair }))) } : {}) });
     this.families = new Map(Object.entries(families || {}));
     this.familyFreshAt = new Map();
     this.onStateChange = typeof onStateChange === 'function' ? onStateChange : null;
