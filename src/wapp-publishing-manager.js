@@ -19,6 +19,7 @@ import {
   upsertWappPublishingGrant,
 } from './db.js';
 import { isTowerPgBackendMode } from './backend-mode.js';
+import { E1_WORKSPACE_STATES, resolveWorkspaceE1State } from './e1/workspace-mode.js';
 import { buildChannelAccessGrantPayloads } from './channels-manager.js';
 import { isDmScope } from './dm-scope.js';
 
@@ -103,6 +104,8 @@ export function normalizeHttpsOrigins(value) {
   return uniqueStrings(origins);
 }
 
+const contextKey = (context) => JSON.stringify([context.baseUrl, context.workspaceId, context.sessionNpub, context.generation]);
+
 function unwrapGrant(result) {
   return result?.grant || result?.publishing_grant || result;
 }
@@ -110,6 +113,9 @@ function unwrapGrant(result) {
 export const wappPublishingManagerMixin = {
   wappPublishingGrants: [],
   wappPublishingLoading: false,
+  // '' (available), 'encrypted' or 'unknown': publishing grants load only in a positively standard workspace.
+  wappPublishingUnavailable: '',
+  wappPublishingAwaitingContext: '',
   wappPublishingEditorOpen: false,
   wappPublishingEditorSaving: false,
   wappPublishingEditorError: '',
@@ -211,12 +217,41 @@ export const wappPublishingManagerMixin = {
 
   async refreshWappPublishingGrants() {
     if (!isTowerPgBackendMode() || !this.canAdminWorkspace) return [];
+    const context = resolveTowerPgWorkspaceContext(this);
+    const key = contextKey(context);
+    const current = () => contextKey(resolveTowerPgWorkspaceContext(this)) === key;
+    const resolved = context.workspaceId
+      ? await resolveWorkspaceE1State(context).catch(() => ({ state: E1_WORKSPACE_STATES.UNKNOWN }))
+      : { state: E1_WORKSPACE_STATES.STANDARD };
+    if (!current()) return [];
+    if (resolved.state !== E1_WORKSPACE_STATES.STANDARD) {
+      // Publishing grants are not an encrypted-workspace surface: send nothing and show nothing stale.
+      // Unknown waits; resumeWappPublishingAfterWorkspaceUpdate retries once this context resolves.
+      this.wappPublishingUnavailable = resolved.state === E1_WORKSPACE_STATES.ENCRYPTED ? 'encrypted' : 'unknown';
+      this.wappPublishingAwaitingContext = resolved.state === E1_WORKSPACE_STATES.UNKNOWN ? key : '';
+      this.applyWappPublishingGrants([]);
+      this.wappPublishingSelectedInstallationId = '';
+      this.wappPublishingDraftInstallation = null;
+      this.wappPublishingEditorOpen = false;
+      return [];
+    }
+    this.wappPublishingUnavailable = '';
+    this.wappPublishingAwaitingContext = '';
     this.wappPublishingLoading = true;
     try {
-      return await this.requestTowerSyncFamily?.('wapp-publishing-grants', '', { force: true }) ?? [];
+      const grants = await this.requestTowerSyncFamily?.('wapp-publishing-grants', '', { force: true }) ?? [];
+      return current() ? grants : [];
     } finally {
       this.wappPublishingLoading = false;
     }
+  },
+
+  /** Called when workspace metadata changes: retries a grants refresh that was waiting on unknown state. */
+  resumeWappPublishingAfterWorkspaceUpdate() {
+    const waiting = this.wappPublishingAwaitingContext;
+    if (!waiting) return;
+    this.wappPublishingAwaitingContext = '';
+    if (contextKey(resolveTowerPgWorkspaceContext(this)) === waiting) void this.refreshWappPublishingGrants().catch(() => {});
   },
 
   async openWappPublishingEditor(installation) {

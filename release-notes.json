@@ -6146,6 +6146,14 @@
         "Connect to or create another workspace from the access screen, including after a loading error.",
         "Signing in or refreshing no longer opens an arbitrary workspace when several are available; your last workspace reopens, or you choose."
       ]
+    },
+    {
+      "buildNumber": 2793,
+      "label": "Start threads from the Deck overview",
+      "notes": [
+        "Starting a new thread from the Deck overview now sends to the channel you chose instead of stopping with a read-only message.",
+        "Full sync completes for administrators of encrypted pilot workspaces; WApp publishing shows that it is not available there yet."
+      ]
     }
   ]
 }

@@ -519,6 +519,21 @@ export const chatMessageManagerMixin = {
     return Boolean(this.activeThreadId && this.activeThreadChannelId && this.activeThreadChannel);
   },
 
+  /**
+   * A Deck new-thread send writes to exactly the composer's chosen channel: the composer is
+   * open, that channel is selected and prepared, and it is one of the writable Deck channels.
+   * The Deck board behind the composer (for example All) does not change this destination.
+   */
+  get deckThreadCreateDestinationReady() {
+    const channelId = String(this.deckThreadComposerChannelId || '').trim();
+    const channel = this.selectedChannel;
+    // Same writability rule as the Deck composer's channel options.
+    const writable = Boolean(channel?.record_id === channelId && channel.record_state !== 'deleted'
+      && channel.can_write !== false && channel.writable !== false);
+    return Boolean(this.deckThreadComposerOpen && channelId && this.selectedChannelId === channelId
+      && this.canComposeInThreadDestination && writable);
+  },
+
   get threadComposerDisabledReason() {
     if (this.canComposeInThreadDestination) return '';
     if (this.deckThreadChannelState === 'error') {
@@ -2639,8 +2654,12 @@ export const chatMessageManagerMixin = {
       return;
     }
     if (!input.trim() && !hasBodyOverride && drafts.length === 0 && fileDrafts.length === 0) return false;
-    if (pgMode && !this.canComposeInChatDestination) {
-      this.error = this.chatComposerDisabledReason;
+    // A Deck new thread is bound to its composer channel; other sends need a writable chat destination.
+    const destinationWritable = isThreadCreate ? this.deckThreadCreateDestinationReady : this.canComposeInChatDestination;
+    if (pgMode && !destinationWritable) {
+      this.error = isThreadCreate
+        ? (this.threadComposerDisabledReason || 'Choose a writable channel before starting the thread.')
+        : this.chatComposerDisabledReason;
       return false;
     }
     if (!this.selectedChannelId) {

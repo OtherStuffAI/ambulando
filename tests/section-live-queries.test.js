@@ -505,6 +505,32 @@ describe('section live query plan', () => {
     expect(store.refreshAudioNotes).not.toHaveBeenCalled();
   });
 
+  it('admin warm-up loads publishing grants only through the publishing choke point', async () => {
+    const store = {
+      currentWorkspace: { pgBackendMode: true, workspaceKey: 'pg:admin-warmup', workspaceId: 'workspace-1' },
+      currentWorkspaceKey: 'pg:admin-warmup',
+      workspaceOwnerNpub: 'npub1owner',
+      session: { npub: 'npub1user' },
+      backendUrl: 'https://tower.example',
+      navSection: 'tasks',
+      canAdminWorkspace: true,
+      startSharedLiveQueries: vi.fn(),
+      createLiveSubscription: vi.fn(() => ({ unsubscribe() {} })),
+      stopLiveSubscription: vi.fn(),
+      initUnreadTracking: vi.fn(),
+      loadLocalWorkspaceCoreData: vi.fn(async () => ({ scopes: [], channels: [] })),
+      refreshGroups: vi.fn(async () => []),
+      ensureTowerPgControlPlaneHydrated: vi.fn(async () => ({})),
+      requestTowerSyncFamily: vi.fn(async () => []),
+      refreshWappPublishingGrants: vi.fn(async () => []),
+      refreshTasks: vi.fn(async () => []),
+    };
+    openWorkspaceDb(store.currentWorkspaceKey);
+    sectionLiveQueryMixin.startWorkspaceLiveQueries.call(store);
+    await vi.waitFor(() => expect(store.refreshWappPublishingGrants).toHaveBeenCalledTimes(1));
+    expect(store.requestTowerSyncFamily).not.toHaveBeenCalledWith('wapp-publishing-grants', '', { force: true });
+  });
+
   it('uses the canonical Tower PG control-plane loader on restored workspaces', async () => {
     const store = {
       currentWorkspace: {

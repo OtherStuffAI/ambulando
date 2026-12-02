@@ -8861,9 +8861,10 @@
                     <h3>Ambulando publishing</h3>
                     <p>Grant registered WApp installations write-only access to selected channels. A launcher is optional.</p>
                   </div>
-                  <div class="wapp-publishing-admin-actions"><button type="button" class="btn-primary btn-compact" @click="$store.chat.openNewWappPublishingEditor()">Add installation</button><button type="button" class="btn-secondary btn-compact" @click="$store.chat.refreshWappPublishingGrants()" :disabled="$store.chat.wappPublishingLoading" x-text="$store.chat.wappPublishingLoading ? 'Refreshing…' : 'Refresh'"></button></div>
+                  <div class="wapp-publishing-admin-actions"><button type="button" class="btn-primary btn-compact" @click="$store.chat.openNewWappPublishingEditor()" :disabled="$store.chat.wappPublishingUnavailable === 'encrypted'">Add installation</button><button type="button" class="btn-secondary btn-compact" @click="$store.chat.refreshWappPublishingGrants()" :disabled="$store.chat.wappPublishingLoading || $store.chat.wappPublishingUnavailable === 'encrypted'" x-text="$store.chat.wappPublishingLoading ? 'Refreshing…' : 'Refresh'"></button></div>
                 </div>
-                <div class="wapp-publishing-installation-list" x-show="$store.chat.wappPublishingInstallations.length > 0">
+                <p class="settings-empty-note" data-testid="wapp-publishing-unavailable" x-show="$store.chat.wappPublishingUnavailable === 'encrypted'" x-cloak>WApp publishing is not available in encrypted workspaces yet.</p>
+                <div class="wapp-publishing-installation-list" x-show="!$store.chat.wappPublishingUnavailable && $store.chat.wappPublishingInstallations.length > 0">
                   <template x-for="installation in $store.chat.wappPublishingInstallations" :key="installation.wapp_installation_id">
                     <article class="wapp-publishing-installation-row">
                       <div>
@@ -8877,7 +8878,7 @@
                     </article>
                   </template>
                 </div>
-                <p class="settings-empty-note" x-show="!$store.chat.wappPublishingLoading && $store.chat.wappPublishingInstallations.length === 0">No registered WApp installations have published identity metadata yet.</p>
+                <p class="settings-empty-note" x-show="!$store.chat.wappPublishingUnavailable && !$store.chat.wappPublishingLoading && $store.chat.wappPublishingInstallations.length === 0">No registered WApp installations have published identity metadata yet.</p>
               </div>
             </section>
           </div>

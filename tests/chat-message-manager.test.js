@@ -2378,6 +2378,8 @@ describe('sendMessage', () => {
         workspaceOwnerNpub: 'npub1owner',
         selectedChannelId: 'channel-1',
         pgContextSelectedChannelId: 'channel-1',
+        // A thread create always comes from the open Deck composer for this channel.
+        deckThreadComposerOpen: true, deckThreadComposerChannelId: 'channel-1',
         channels: [{ record_id: 'channel-1', scope_id: 'scope-1', owner_npub: 'npub1owner' }],
         messageInput: 'unrelated channel draft',
         threadInput: 'First message from the shared composer',
@@ -2428,6 +2430,7 @@ describe('sendMessage', () => {
       const { fn, store } = bindMethod('sendMessage', {
         session: { npub: 'npub1viewer' }, currentWorkspace: { workspaceId: 'workspace-1', pgBackendMode: true },
         selectedChannelId: 'channel-1', pgContextSelectedChannelId: 'channel-1',
+        deckThreadComposerOpen: true, deckThreadComposerChannelId: 'channel-1',
         channels: [{ record_id: 'channel-1', scope_id: 'scope-1', owner_npub: 'npub1owner' }],
         threadInput: 'Keep my pending first message', threadFileDrafts: [],
       });
@@ -2461,6 +2464,7 @@ describe('sendMessage', () => {
         currentWorkspace: { workspaceId: 'workspace-1', pgBackendMode: true },
         selectedChannelId: 'channel-1',
         pgContextSelectedChannelId: 'channel-1',
+        deckThreadComposerOpen: true, deckThreadComposerChannelId: 'channel-1',
         channels: [{ record_id: 'channel-1', scope_id: 'scope-1', owner_npub: 'npub1owner' }],
         threadInput: 'Please keep this draft',
         threadFileDrafts: [],
@@ -5692,7 +5696,8 @@ it.each([false, true, 'create', 'create-explicit'])('retains the real signed com
   const root = { record_id: 'root', channel_id: 'channel-1', pg_thread_id: 'original-thread', parent_message_id: null, body: 'Root', sync_status: 'synced' };
   const seed = { session: { npub: 'npub1viewer' }, currentWorkspace: { workspaceId: 'workspace-1', directHttpsUrl: 'http://127.0.0.1:3100', appNpub: 'test-app' }, channels: [{ record_id: 'channel-1' }], selectedChannelId: 'channel-1', currentWorkspaceKey: key };
   try {
-    const initial = createStore({ ...seed, messages: isReply ? [root] : [], activeThreadId: isReply ? 'root' : null, messageInput: 'Human text', threadInput: 'Human text' });
+    const initial = createStore({ ...seed, messages: isReply ? [root] : [], activeThreadId: isReply ? 'root' : null, messageInput: 'Human text', threadInput: 'Human text',
+      ...(create ? { deckThreadComposerOpen: true, deckThreadComposerChannelId: 'channel-1' } : {}) });
     const createOptions = { composerContext: 'thread-create', clientRequestId: 'create-request', threadTitle: 'Original title', returnMessage: true };
     expect(await (create ? initial.sendMessage(createOptions) : isReply ? initial.sendThreadReply() : initial.sendMessage())).toBe(false);
     const failed = (await getMessagesByChannel('channel-1')).find(r => r.sync_status === 'failed');
@@ -5703,7 +5708,8 @@ it.each([false, true, 'create', 'create-explicit'])('retains the real signed com
     await upsertMessage(otherRoot);
     messageDb.getWorkspaceDb().close();
     await openWorkspaceDb(key).open();
-    const reloaded = createStore({ ...seed, messages: [stale, otherRoot], activeThreadId: 'other-root', threadInput: 'Another draft', messageInput: 'Another draft' });
+    const reloaded = createStore({ ...seed, messages: [stale, otherRoot], activeThreadId: 'other-root', threadInput: 'Another draft', messageInput: 'Another draft',
+      ...(create ? { deckThreadComposerOpen: true, deckThreadComposerChannelId: 'channel-1' } : {}) });
     if (create) {
       expect(reloaded.canResendMessage(failed)).toBe(true);
       expect(await reloaded.retryUnsyncedOutgoingMessages({ refresh: false })).toEqual({ attempted: 0, sent: 0, failed: 0 });
@@ -5803,7 +5809,8 @@ it('atomically retains one new-thread draft when independent composers submit th
   await openWorkspaceDb(key).open(); await clearRuntimeData(); isTowerPgBackendMode.mockReturnValue(true);
   createTowerPgMessageFromLocal.mockImplementation(async (_store, row) => ({ ...row, record_id: 'accepted', pg_thread_id: 'thread', sync_status: 'synced' }));
   const seed = { session: { npub: 'viewer' }, currentWorkspaceKey: key, currentWorkspace: { workspaceId: 'workspace' },
-    selectedChannelId: 'channel', channels: [{ record_id: 'channel' }], threadTitleDraft: 'Title' };
+    selectedChannelId: 'channel', channels: [{ record_id: 'channel' }], threadTitleDraft: 'Title',
+    deckThreadComposerOpen: true, deckThreadComposerChannelId: 'channel' };
   const left = createStore({ ...seed, threadInput: 'First draft' });
   const right = createStore({ ...seed, threadInput: 'Different draft' });
   try {
@@ -5825,7 +5832,8 @@ it('does not overwrite an existing unmarked request or recreate a reconciled can
   const original = { record_id: 'request', pg_client_request_id: 'request', channel_id: 'channel',
     sender_npub: 'viewer', pg_workspace_id: 'workspace', body: 'Original', pg_backend: true, sync_status: 'failed' };
   const s = createStore({ session: { npub: 'viewer' }, currentWorkspaceKey: key, currentWorkspace: { workspaceId: 'workspace' },
-    selectedChannelId: 'channel', channels: [{ record_id: 'channel' }], threadInput: 'Changed draft', threadFileDrafts: [] });
+    selectedChannelId: 'channel', channels: [{ record_id: 'channel' }], threadInput: 'Changed draft', threadFileDrafts: [],
+    deckThreadComposerOpen: true, deckThreadComposerChannelId: 'channel' });
   const options = { composerContext: 'thread-create', clientRequestId: 'request', returnMessage: true };
   try {
     await upsertMessage(original);
@@ -5854,7 +5862,8 @@ it('keeps an explicitly retryable first message when navigation wins the durable
     return result;
   });
   const s = createStore({ session: { npub: 'viewer' }, currentWorkspaceKey: key, currentWorkspace: { workspaceId: 'workspace' },
-    selectedChannelId: 'channel', channels: [{ record_id: 'channel' }], threadInput: 'Original text' });
+    selectedChannelId: 'channel', channels: [{ record_id: 'channel' }], threadInput: 'Original text',
+    deckThreadComposerOpen: true, deckThreadComposerChannelId: 'channel' });
   try {
     const sending = s.sendMessage({ composerContext: 'thread-create', clientRequestId: 'request' });
     await observed;

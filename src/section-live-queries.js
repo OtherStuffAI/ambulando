@@ -257,7 +257,10 @@ function scheduleTowerPgWorkspaceHydration(store, state) {
       state.pgHydratedWorkspaceKeys.add(workspaceKey);
       const optionalRefreshes = [
         ['personal-wapps', () => store.requestTowerSyncFamily?.('personal-wapps', '', { force: true })],
-        ...(store.canAdminWorkspace ? [['wapp-publishing', () => store.requestTowerSyncFamily?.('wapp-publishing-grants', '', { force: true })]] : []),
+        // Through the publishing manager's choke point: grants load only in a positively standard workspace.
+        ...(store.canAdminWorkspace ? [['wapp-publishing', () => (typeof store.refreshWappPublishingGrants === 'function'
+          ? store.refreshWappPublishingGrants()
+          : store.requestTowerSyncFamily?.('wapp-publishing-grants', '', { force: true }))]] : []),
       ];
       await Promise.all(optionalRefreshes.map(async ([label, refresh]) => {
         try {

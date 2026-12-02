@@ -660,6 +660,7 @@ export const workspaceManagerMixin = {
     this.syncWorkspaceProfileDraft();
     // Feeds wait on an unknown encryption state; descriptor or summary metadata may resolve it.
     this.resumeFeedsAfterWorkspaceUpdate?.();
+    this.resumeWappPublishingAfterWorkspaceUpdate?.();
   },
 
   filterKnownWorkspacesForActiveSession() {

@@ -353,6 +353,20 @@ are Tower PG only.
   fragment) so a local disposable stack can be verified. The caller opts in
   explicitly. Production builds, non-loopback `http://`, nStack discovery and
   Agent Space keep the HTTPS-only rule.
+- **WApp publishing grants.** Grants load only in a positively standard
+  workspace, through the single `refreshWappPublishingGrants` choke point. That
+  covers manual full sync, the Settings bootstrap and the admin warm-up.
+  - Encrypted or unresolved workspaces send no request, and stale grants and
+    editor state are cleared.
+  - Settings says "WApp publishing is not available in encrypted workspaces
+    yet."
+  - An unresolved state retries automatically once workspace metadata resolves
+    the same context as standard.
+  - The grants read stays unqualified: no new typed read word.
+- **Deck new thread.** A thread create is bound to the open Deck composer's
+  channel: it must be the exact, selected and writable channel. The Deck board
+  behind the composer (for example All) does not affect that destination.
+  Ordinary messages on the All board remain a read-only rollup.
 - **Unqualified families.** Comments, files, audio notes and reactions cannot
   be authentic in an encrypted workspace. Their mapped rows are hidden
   (`record_state: 'deleted'`, `e1_state: 'unsupported'`) with text cleared
