@@ -131,3 +131,5 @@ export function planFeedSubscriptionRemoval({ subscription, states = [], mutatio
   });
   return [...children, { op: 'delete', family: 'feed_subscription', key: subscription.id, expectedRowVersion: subscription.row_version, mutationId, onConflict: 'recover' }];
 }
+
+export { planInboxCommand, inboxCounter, inboxTable, joinInboxSource } from './inbox-commands.js';

@@ -6068,6 +6068,13 @@
       "notes": [
         "New-thread drafts recover completed voice uploads after reload, keeping the same recording reference and media details. Incomplete recordings remain visible as failed attachments until removed and reattached."
       ]
+    },
+    {
+      "buildNumber": 2779,
+      "label": "App-owned Deck inbox controls",
+      "notes": [
+        "Dismiss, restore and mark updates unread on Deck when the workspace supports the verified inbox contract. File inbox controls remain unavailable pending activity recovery."
+      ]
     }
   ]
 }

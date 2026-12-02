@@ -1,3 +1,4 @@
+import { synchronizeGenericInbox } from './app-data/inbox-sync.js';
 import { readRuntimeTarget, readRuntimeBundleTarget } from './napplets/runtime-sync.js';
 import { readNappletTarget } from './napplets/generic-reads.js';
 import { queryWorkspaceReport } from './napplets/workspace-report-query.js';
@@ -395,6 +396,7 @@ export const syncManagerMixin = {
         'hosting-billing': { freshMs: 60000, load: (_id, options) => hydrateHostingBilling(this, options), materialize: result => result },
         'private-preferences': { trackFreshness: false, load: () => synchronizePrivatePreferences(this) },
         'thread-pins': { trackFreshness: false, load: () => synchronizeThreadPins(this) },
+        'generic-inbox': { trackFreshness: false, load: () => synchronizeGenericInbox(this) },
         'notification-inbox': { trackFreshness: false, load: () => synchronizeNotificationInbox(this) },
         'scope-order': { freshMs: 30000, load: (_id, options) => hydrateScopeOrder(this, options) },
         'org-data-permissions': { trackFreshness: false, load: (_key, options) => readOrgDataPermissions(this, options) },
@@ -676,6 +678,7 @@ export const syncManagerMixin = {
   },
 
   disposeTowerSyncService(reason = 'dispose') {
+    this.disposeGenericInbox?.();
     disposeContextTreeView(this);
     const service = this._towerSyncService;
     this._towerSyncService = null;
@@ -1039,6 +1042,7 @@ export const syncManagerMixin = {
         await this.activateNostrViewer?.();
         this.activateAttentionTypes?.();
         this.activateNotificationInbox?.();
+        this.activateGenericInbox?.();
         await synchronizePrivatePreferences(this).catch(() => {});
         void synchronizeNotificationInbox(this).catch(() => {}); // cold start must not delay startup
         this.finishStartupSyncProgress(null, { waitingForTab: result?.waitingForTab === true });
@@ -3412,6 +3416,7 @@ export const syncManagerMixin = {
         if (fallbackRefreshRequested) await this.recoverVisibleAgentActivities();
         if (events.some(event => event?.entity_type === 'private_preference')) await this.requestTowerSyncFamily('private-preferences');
         // A notification hint carries no content: it only means "pull changes now".
+        if (events.some(event => ['resource_view_state', 'task', 'doc', 'thread', 'file'].includes(event?.entity_type))) void this.requestTowerSyncFamily('generic-inbox').catch(() => {});
         if (events.some(event => event?.entity_type === 'notification_item')) await this.requestTowerSyncFamily('notification-inbox');
         const refreshPersonalAgents = events.some((event) => (
           String(event?.entity_type || '').trim() === 'personal_agent_settings'
@@ -3613,6 +3618,8 @@ export const syncManagerMixin = {
   async backgroundSyncTick() {
     // Safety net while the stream is not delivering hints.
     if (this.sseStatus !== 'connected') void synchronizeNotificationInbox(this).catch(() => {});
+    // Generic rows have one journal and use the existing owner cadence even with SSE.
+    void synchronizeGenericInbox(this).catch(() => {});
     if(this.navSection==='files'){try{await this.requestTowerSyncFamily('drive-shares','',{force:true});}catch(_){}}
     const cadence = this.getSyncCadenceMs();
     if (!cadence) {

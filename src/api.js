@@ -337,6 +337,7 @@ async function signedTowerPgFetch(pathOrUrl, {
   timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
   useWorkspaceKey = true,
   rawBody = false,
+  readProfile,
   signal,
   diagnosticOperation,
   beforeRequest,
@@ -379,6 +380,7 @@ async function signedTowerPgFetch(pathOrUrl, {
     const cleanAppNpub = String(appNpub || '').trim();
     if (cleanAppNpub) headers['x-flightdeck-pg-app-npub'] = cleanAppNpub;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
+    if (readProfile) headers['x-nstack-app-data-manifest-version'] = String(readProfile);
     assertCurrent();
     beforeRequest?.();
     const timeoutSignal = createFetchTimeoutSignal(timeoutMs);
@@ -3098,4 +3100,11 @@ export async function ensureTowerPgGeneral(workspaceId, { baseUrl = _baseUrl, ap
   const requestUrl = resolveTowerPgUrl(requestPath, baseUrl);
   const resp = await signedTowerPgFetch(requestPath, { method: 'POST', body: {}, baseUrl, appNpub });
   return json(resp, { requestUrl, method: 'POST', prefix: 'Tower PG API' });
+}
+
+// Generic app-owned inbox requests retain their serialized bytes across retries.
+export async function executeInboxRequest(request, { baseUrl = _baseUrl, appNpub = FLIGHT_DECK_PG_APP_NPUB, signal } = {}) {
+  if (!request.path.startsWith('/api/v5/workspaces/') || request.headers?.['x-nstack-app-data-manifest-version'] !== '2') throw new Error('Invalid inbox request');
+  const response = await signedTowerPgFetch(request.path, { method: request.method, ...(request.body !== null ? { body: request.body } : {}), rawBody: true, readProfile: '2', baseUrl, appNpub, signal });
+  return { status: response.status, body: await response.json() };
 }

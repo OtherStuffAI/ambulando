@@ -1840,16 +1840,21 @@ export const autopilotOverviewManagerMixin = {
     }));
   },
 
+  genericInboxSourceMatchesContext(source) {
+    return rowMatchesContext(source, this.autopilotOverviewContext, this.scopesMap).matches;
+  },
+
   get autopilotOverviewInbox() {
     const threads = this.autopilotOverviewThreads;
     const files = this.autopilotOverviewFiles;
     const documents = this.autopilotOverviewDocuments;
     const tasks = this.autopilotOverviewTasks;
     const workingResourceKeys = this.deckInboxWorkingResourceKeys;
-    return memoizedProjection(this, 'inbox', [threads, files, documents, tasks, workingResourceKeys, this.channelNotificationPreferences], () => (
+    const cards = memoizedProjection(this, 'inbox', [threads, files, documents, tasks, workingResourceKeys, this.channelNotificationPreferences], () => (
       buildAutopilotOverviewInbox({ threads, files, documents, tasks, workingResourceKeys }).map(row =>
         this.isChannelMentionsOnly?.(row.channelId || row.channel_id) && !row.isUnread ? { ...row, isWorking: false } : row)
     ));
+    return this.projectGenericInboxCards?.(cards) ?? cards;
   },
 
   get deckInboxWorkingResourceKeys() {

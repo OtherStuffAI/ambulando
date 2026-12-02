@@ -31,7 +31,7 @@ describe('local new-thread recovery', () => {
     await old.open(); await old.documents.put({ record_id: 'doc', content: 'keep' });
     await old.chat_messages.put({ record_id: 'message', body: 'keep' }); old.close();
     const upgraded = openWorkspaceDb(key); await upgraded.open();
-    expect(upgraded.verno).toBe(49);
+    expect(upgraded.verno).toBe(50);
     expect((await upgraded.documents.get('doc')).content).toBe('keep');
     expect((await upgraded.chat_messages.get('message')).body).toBe('keep');
     expect(await persistNewThreadDraft(store())).toBe(true);

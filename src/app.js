@@ -1,3 +1,4 @@
+import { genericInboxManagerMixin } from './app-data/inbox-manager.js';
 import { workspaceReportMixin } from './napplets/workspace-report-app.js';
 import { artefactsMixin } from './artefacts.js';
 import { artefactType } from './artefact-registry.js';
@@ -10809,6 +10810,7 @@ export function initApp() {
     writeContextManagerMixin,
     sectionLiveQueryMixin,
     unreadStoreMixin,
+    genericInboxManagerMixin,
     reportsManagerMixin,
     commandPaletteMixin,
     workroomCreationMixin,

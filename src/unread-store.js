@@ -854,6 +854,8 @@ export const unreadStoreMixin = {
   },
 
   async markTowerPgResourceViewed(resourceType, resourceId, activityVersion = null) {
+    const generic = await this.markGenericInboxViewed?.(resourceType, resourceId, activityVersion);
+    if (generic !== null && generic !== undefined) return generic;
     const context = resolveTowerPgWorkspaceContext(this);
     if (!context.workspaceId || !resourceId) return false;
     const current = await getResourceViewState(resourceType, resourceId);

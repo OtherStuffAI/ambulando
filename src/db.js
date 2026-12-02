@@ -403,6 +403,9 @@ function* workspaceDbRegistration(workspaceDbKey, db = new Dexie(`wingman-fd-ws-
   // Local composer journal survives sync cursor resets; never sent to Tower.
   db.version(49).stores({ chat_composer_drafts: '&key' });
   yield;
+  // Raw actor-private App Data rows and immutable pending requests, never a source ACL.
+  db.version(50).stores({ generic_inbox_rows: '&key, context', generic_inbox_state: '&key' });
+  yield;
   db.version(47).stores({ notification_items: '&key, context, [context+occurred_ms]', notification_inbox: '&key, context' });
   yield;
   db.version(37).stores({ hosting_billing: '&key' });
