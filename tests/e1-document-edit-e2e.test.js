@@ -1216,6 +1216,112 @@ describe('an open encrypted document follows another member\'s newer revision', 
     expect(JSON.stringify(store.selectedDocument)).toContain(`${B_TEXT} again`);
     net.fetch.mockImplementation(base);
   });
+
+  // M1-26: the stored row and header reach B's verified revision, but the open editor must also show it. The pending copy
+  // first clears the editor to the notice at the new row version; the decrypted copy of that same row version must then
+  // fill the editor state and the rendered title and body (index.html markup, mounted by the real Alpine on this store).
+  it('the editor title and body show the newer revision once it is decrypted (editor state and rendered DOM)', { timeout: 40000 }, async () => {
+    await openWhileRemoteEditLands();
+    await redeliver();
+    await vi.waitFor(async () => {
+      store.applyDocuments(await getWorkspaceDb().documents.toArray());
+      expect(shown()).toEqual({ state: 'decrypted', author: other.npub, revision: tower.doc.metadata.e1.revision_write_uuid, remoteText: true });
+    }, { timeout: 5000 });
+    store.applyDocuments(await getWorkspaceDb().documents.toArray());
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    const editor = { title: store.docEditorTitle === `Doc ${CANARY}`, bodyLoaded: store.docEditorBodyLoaded === true,
+      content: String(store.docEditorContent || '').includes(B_TEXT), blocks: JSON.stringify(store.docEditorBlocks || []).includes(B_TEXT) };
+
+    const { readFileSync } = await import('node:fs');
+    const html = readFileSync(`${process.cwd()}/index.html`, 'utf8');
+    const markup = (anchor, tag) => {
+      const start = html.lastIndexOf(`<${tag}`, html.indexOf(anchor));
+      const pattern = new RegExp(`<${tag}[\\s>]|</${tag}>`, 'g');
+      pattern.lastIndex = start;
+      let depth = 0;
+      for (let match = pattern.exec(html); match; match = pattern.exec(html)) {
+        depth += match[0].startsWith('</') ? -1 : 1;
+        if (depth === 0) return html.slice(start, match.index + match[0].length);
+      }
+      throw new Error(`no markup for ${anchor}`);
+    };
+    // This file runs in node: a jsdom window (the browser globals Alpine needs) for this render only.
+    const { JSDOM } = await import('jsdom');
+    const dom = new JSDOM('<!doctype html><body></body>');
+    const saved = {};
+    for (const key of ['window', 'document', 'MutationObserver', 'Element', 'HTMLElement', 'Node', 'CustomEvent', 'ShadowRoot', 'HTMLTemplateElement', 'Event', 'requestAnimationFrame']) {
+      saved[key] = Object.getOwnPropertyDescriptor(globalThis, key);
+      Object.defineProperty(globalThis, key, { configurable: true, writable: true,
+        value: key === 'window' ? dom.window : key === 'requestAnimationFrame' ? ((callback) => setTimeout(callback, 0)) : dom.window[key] });
+    }
+    const RealAlpine = (await vi.importActual('alpinejs')).default;
+    const container = document.createElement('div');
+    container.innerHTML = `${markup('class="doc-title-display"', 'h1')}${markup('<div class="doc-block-editor-surface">', 'div')}`;
+    document.body.appendChild(container);
+    // The real store, read through (Alpine's store registration would otherwise walk the whole cyclic app state).
+    RealAlpine.store('chat', new Proxy(store, { ownKeys: () => [], getOwnPropertyDescriptor: () => undefined }));
+    RealAlpine.initTree(container);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const rendered = { title: container.querySelector('.doc-title-display')?.textContent === `Doc ${CANARY}`,
+      body: (container.querySelector('.doc-block-editor-surface')?.textContent || '').includes(B_TEXT),
+      placeholder: Boolean(container.querySelector('.doc-placeholder')) };
+    RealAlpine.destroyTree?.(container);
+    container.remove();
+    for (const [key, descriptor] of Object.entries(saved)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+    expect({ editor, rendered }).toEqual({ editor: { title: true, bodyLoaded: true, content: true, blocks: true },
+      rendered: { title: true, body: true, placeholder: false } });
+  });
+
+  // The editor is cleared to the pending notice at B's row version; the decrypted copy then reaches the database only
+  // (the WEB39 read writes Dexie, never the editor). Each guard is arranged before that copy reaches the open editor.
+  async function clearedThenDecryptedInDb() {
+    const id = await openWhileRemoteEditLands();
+    await redeliver();
+    store.applyDocuments(await getWorkspaceDb().documents.toArray());
+    expect({ pending: store.selectedDocument?.e1_state, bodyLoaded: store.docEditorBodyLoaded, remote: String(store.docEditorContent || '').includes(B_TEXT) })
+      .toEqual({ pending: 'pending', bodyLoaded: false, remote: false });
+    await vi.waitFor(async () => {
+      const row = await getWorkspaceDb().documents.get(id);
+      expect({ state: row?.e1_state, author: row?.e1_author_npub }).toEqual({ state: 'decrypted', author: other.npub });
+    }, { timeout: 5000 });
+    return id;
+  }
+  const filled = () => ({ title: store.docEditorTitle === `Doc ${CANARY}`, bodyLoaded: store.docEditorBodyLoaded === true,
+    remote: String(store.docEditorContent || '').includes(B_TEXT) });
+
+  const completionGuards = {
+    'unsaved edits in the open editor': { arrange: () => { store.docEditDraftDirty = true; store.docEditorContent = 'My unsaved words'; }, buffer: 'My unsaved words' },
+    'a local draft': { arrange: () => { store.docLocalDraft = { record_id: store.selectedDocId, content: 'Draft words' }; } },
+    'an open restore choice': { arrange: () => { store.docDraftChoice = { record_id: store.selectedDocId }; } },
+    'the user\'s own edit lease (editing)': { arrange: () => { store.docEditAccessState = 'editing'; } },
+    'acquiring the edit lease': { arrange: () => { store.docEditAccessState = 'acquiring'; } },
+    'locked custody': { arrange: async () => { await getE1KeyStore().lock(); } },
+    'another signed-in identity': { arrange: () => { store.session = { npub: nip19.npubEncode(getPublicKey(generateSecretKey())), method: 'extension' }; } },
+    'a purged copy': { row: (row) => ({ ...row, e1_purged: true }) },
+    'a copy decrypted for another reader': { row: (row) => ({ ...row, e1_reader: getPublicKey(generateSecretKey()) }) },
+    'an older row version': { row: (row) => ({ ...row, version: Number(row.version) - 1 }) },
+  };
+  it('control: with no guard the decrypted copy fills the cleared editor', { timeout: 40000 }, async () => {
+    await clearedThenDecryptedInDb();
+    store.applyDocuments(await getWorkspaceDb().documents.toArray());
+    expect(filled()).toEqual({ title: true, bodyLoaded: true, remote: true });
+  });
+  for (const [name, guard] of Object.entries(completionGuards)) {
+    it(`${name}: the decrypted copy does not fill the cleared editor`, { timeout: 40000 }, async () => {
+      const id = await clearedThenDecryptedInDb();
+      await guard.arrange?.();
+      const rows = await getWorkspaceDb().documents.toArray();
+      store.applyDocuments(guard.row ? rows.map((row) => (row.record_id === id ? guard.row(row) : row)) : rows);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(filled().remote).toBe(false);
+      expect(store.docEditorBodyLoaded).toBe(false);
+      if (guard.buffer) expect(store.docEditorContent).toBe(guard.buffer);
+    });
+  }
 });
 
 // M1-25: a record-sync page (the worker's applyPgRecordChanges path) re-delivers the SAME exact signed revision of an

@@ -208,6 +208,11 @@ are Tower PG only.
      envelope, the claimed author, and the record, workspace, channel and scope must be identical, custody unlocked for
      the signed-in reader, and the copy not purged. Anything else goes pending. Without this, a live session lost an
      open document to a re-delivery of the same revision (M1-25).
+   - When the pending copy of a newer revision clears the open editor to its notice, the decrypted copy of that same row
+     version fills the editor (`isSelectedE1DocCleanViewCompletion`) before the same-version metadata completion, which
+     would otherwise mark the base verified and keep the notice. Only for a clean view: no body loaded and no verified
+     base, no edits, draft, restore choice, recovery, conflict or own lease, not purged, and decrypted for the signed-in
+     reader's unlocked custody. Standard documents are unchanged (M1-26).
    - Encrypted documents decrypt only when opened. If another member's newer signed revision of the open
      document arrives as a pending copy, the body is read and decrypted again once. This uses the existing typed
      body read, for that document, revision and context (workspace, session and unlocked reader).

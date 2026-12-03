@@ -2659,6 +2659,20 @@ export const docsManagerMixin = {
     return true;
   },
 
+  /**
+   * An open encrypted document cleared to its pending notice (no body loaded, no verified base) whose same row version
+   * now arrives decrypted for the signed-in identity's unlocked custody, with no edits, draft, choice, recovery or lease
+   * of the user's: the editor shows that verified body. Standard documents and every other editor state are unchanged.
+   */
+  isSelectedE1DocCleanViewCompletion(item = this.selectedDocument) {
+    if (!item?.pg_e1 || item.e1_state !== 'decrypted' || item.e1_purged === true || !isDocumentContentReadyForEditor(item)) return false;
+    if (this.selectedDocType !== 'document' || this.selectedDocId !== item.record_id || item.record_id !== this.docEditBaseRecordId) return false;
+    if (this.docEditorBodyLoaded || this.docEditBaseAvailable || this.docEditConflict || this.hasSelectedDocUserEdits()) return false;
+    const keys = getE1KeyStore();
+    const reader = keys.isUnlocked?.() ? String(keys.currentIdentity?.() || '') : '';
+    return Boolean(reader) && reader === sessionIdentityHex(this.session?.npub) && item.e1_reader === reader;
+  },
+
   observeSelectedDocAuthoritativeVersion() {
     const item = this.selectedDocument;
     if (!item || item.record_id !== this.docEditBaseRecordId) return false;
@@ -2667,6 +2681,10 @@ export const docsManagerMixin = {
     const currentVersion = Number(item.version || 0);
     const baseVersion = Number(this.docEditBaseRowVersion || 0);
     if (currentVersion < baseVersion) return false;
+    // The verified body of the same row version completes a clean encrypted view still showing the pending notice.
+    if (currentVersion === baseVersion && this.isSelectedE1DocCleanViewCompletion(item)) {
+      return this.applySelectedDocAuthoritativeContent(item, { preserveSelection: true });
+    }
     // A same-version metadata completion does not replace the user's buffer.
     this.repairSelectedDocBaseIdentity(item);
     if (currentVersion === baseVersion && (this.docEditorBodyLoaded || this.docEditBaseAvailable || this.docEditDraftDirty || this.docLocalDraft)) return false;

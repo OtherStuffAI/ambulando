@@ -6254,6 +6254,13 @@
       "notes": [
         "An open encrypted document no longer switches back to Decrypting… when a sync delivers the same version again."
       ]
+    },
+    {
+      "buildNumber": 2808,
+      "label": "Encrypted documents show another member's edit",
+      "notes": [
+        "An open encrypted document now shows the text of another member's newer edit once it is decrypted, instead of staying on Decrypting…."
+      ]
     }
   ]
 }
