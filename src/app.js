@@ -574,17 +574,30 @@ function mergeTaskIntoList(tasks = [], nextTask) {
   return merged;
 }
 
+// The accepted create's identity and base fields; the user's editable fields (the task draft payload) are not among them.
+const TASK_DRAFT_FIELDS = new Set([...Object.keys(normalizeTaskDraftPayload({ record_id: 'fields' })), 'assigned_to_npub']);
+
 async function replaceLocalTaskWithAcceptedPgTask(store, localRecordId, acceptedTask) {
   const previousId = String(localRecordId || '').trim();
   const acceptedId = String(acceptedTask?.record_id || '').trim();
   if (!acceptedId) return acceptedTask;
-  await replaceTaskRecordId(previousId, acceptedTask);
+  // An encrypted create keeps its record id, and its accepted row is already stored and openable while the command
+  // awaits its acknowledgement: by now the user may have opened, edited or saved it.
+  const sameRecord = previousId === acceptedId;
+  const stored = await replaceTaskRecordId(previousId, acceptedTask, { keepNewer: sameRecord });
+  if (stored === null) return acceptedTask;
   store.tasks = mergeTaskIntoList(
     (Array.isArray(store.tasks) ? store.tasks : []).filter((task) => task?.record_id !== previousId),
     acceptedTask,
   );
   if (store.activeTaskId === previousId) store.activeTaskId = acceptedId;
-  if (store.editingTask?.record_id === previousId) {
+  if (sameRecord && store.editingTask?.record_id === acceptedId && store.isTaskDetailEditing?.()) {
+    // The open edit keeps its buffer, editor and draft; only the accepted identity and base are taken.
+    const base = Object.fromEntries(Object.entries(acceptedTask).filter(([field]) => !TASK_DRAFT_FIELDS.has(field)));
+    store.editingTask = { ...toRaw(store.editingTask), ...base };
+    store.taskEditOriginal = { ...acceptedTask };
+    store.refreshTaskDraftDirtyState?.();
+  } else if (store.editingTask?.record_id === previousId) {
     store.editingTask = { ...acceptedTask };
     store.taskEditOriginal = { ...acceptedTask };
     store.taskDraftDirty = false;

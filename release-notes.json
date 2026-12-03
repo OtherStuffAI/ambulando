@@ -6261,6 +6261,13 @@
       "notes": [
         "An open encrypted document now shows the text of another member's newer edit once it is decrypted, instead of staying on Decrypting…."
       ]
+    },
+    {
+      "buildNumber": 2809,
+      "label": "New task descriptions keep your typing",
+      "notes": [
+        "A description typed into a task right after creating it is no longer cleared when the new task finishes syncing."
+      ]
     }
   ]
 }

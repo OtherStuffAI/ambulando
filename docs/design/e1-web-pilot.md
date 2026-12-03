@@ -213,6 +213,10 @@ are Tower PG only.
      would otherwise mark the base verified and keep the notice. Only for a clean view: no body loaded and no verified
      base, no edits, draft, restore choice, recovery, conflict or own lease, not purged, and decrypted for the signed-in
      reader's unlocked custody. Standard documents are unchanged (M1-26).
+   - An encrypted task create keeps its record id, and its accepted row is stored and openable while the create command
+     still awaits its acknowledgement. When the command resolves, a task open in edit mode keeps its buffer, editor and
+     draft and takes only the accepted identity and base (`replaceLocalTaskWithAcceptedPgTask`); an acknowledgement older
+     than the stored row (a later save accepted first) changes nothing. Id-remapped standard creates are unchanged (M1-29).
    - Encrypted documents decrypt only when opened. If another member's newer signed revision of the open
      document arrives as a pending copy, the body is read and decrypted again once. This uses the existing typed
      body read, for that document, revision and context (workspace, session and unlocked reader).

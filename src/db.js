@@ -2656,12 +2656,17 @@ export async function upsertTask(task) {
   return wsDb().tasks.put(sanitizeForStorage(task));
 }
 
-export async function replaceTaskRecordId(previousRecordId, task) {
+export async function replaceTaskRecordId(previousRecordId, task, options = {}) {
   if (!task?.record_id) return null;
   const nextTask = sanitizeForStorage(task);
   const previousId = String(previousRecordId || '').trim();
   const db = wsDb();
   return db.transaction('rw', db.tasks, async () => {
+    if (options.keepNewer === true && (!previousId || previousId === nextTask.record_id)) {
+      // An acknowledgement older than the stored row (a later save was accepted first) never downgrades it.
+      const held = await db.tasks.get(nextTask.record_id);
+      if (held && Number(held.version || 0) > Number(nextTask.version || 0)) return null;
+    }
     if (previousId && previousId !== nextTask.record_id) {
       await db.tasks.delete(previousId);
     }
