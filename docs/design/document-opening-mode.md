@@ -8,6 +8,12 @@ The **Edit** chip on a document open in View enters the rich editor (or the bloc
 editor when rich editing is off) through `enterSelectedDocEditMode`. That is the
 same lease-guarded entry an Edit opening preference uses. A refused lease leaves
 the document in View and not editable.
+
+**Resume draft** from View enters the editor through the same entry, so Save is a
+real save. Save and exit never reports an unsaved draft that is still shown on
+the preview surface as saved, and never releases it. State, mode, edit access and
+draft stay as they are. Opening the editor through the normal entry remains
+available, and a recovery or conflict explanation is kept.
 New-document creation keeps its explicit edit intent.
 
 The browser stores only explicit choices in `app_settings.documentOpeningModes`,

@@ -866,11 +866,14 @@ describe('encrypted document edit access, end to end', () => {
       await vi.waitFor(() => expect(store.selectedDocument?.e1_state).toBe('decrypted'), { timeout: 3000 });
       await store.resumeSelectedDocDraft();
       expect(store.docEditorContent).toBe('OLD-DRAFT-USER-TEXT');
-      const resumed = { state: store.docEditAccessState, baseAvailable: store.docEditBaseAvailable };
-      for (let click = 0; click < 2 && tower.patches.length === 0; click += 1) {
-        await chipClick();
-        await new Promise((resolve) => setTimeout(resolve, 600));
-      }
+      // Wait for the Resume acquisition to settle, then exactly ONE chip click (no retry that could mask a skipped save).
+      await vi.waitFor(() => expect(store.docEditAccessState).not.toBe('acquiring'), { timeout: 3000 });
+      const resumed = { state: store.docEditAccessState, mode: store.docEditorMode, baseAvailable: store.docEditBaseAvailable };
+      const before = tower.calls.length;
+      await chipClick();
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      resumed.writes = tower.calls.slice(before).filter((call) => call.method !== 'GET')
+        .map((call) => `${call.method} ${call.path.replace(/[0-9a-f-]{36}/g, ':u').replace('/api/v4/flightdeck-pg/workspaces/:u', '')}`);
       return resumed;
     }
 
@@ -880,9 +883,12 @@ describe('encrypted document edit access, end to end', () => {
       await store.closeDocument?.();
       await sealOldDraft(id, head);
       const resumed = await resumeAndSave(id);
-      expect(resumed).toMatchObject({ baseAvailable: true });
-      expect(resumed.state).not.toBe('recovery');
+      // Resume opens the real editor under the lease: the single chip click is a real save.
+      expect(resumed).toMatchObject({ baseAvailable: true, state: 'editing', mode: 'rich' });
       expect(tower.patches).toHaveLength(1);
+      const patchAt = resumed.writes.indexOf('PATCH /docs/:u');
+      expect(patchAt).toBeGreaterThanOrEqual(0);
+      expect(resumed.writes.slice(0, patchAt)).not.toContain('POST /edit-leases/:u/release');
       expect(verifyWriteManifestEvent(tower.patches[0].e1.m_event)).toMatchObject({ operation: 'update', previous_revision_id: head.e1_revision.revision_write_uuid, base_row_version: '1' });
     });
 
@@ -971,6 +977,74 @@ describe('encrypted document edit access, end to end', () => {
       }
       expect(tower.patches).toHaveLength(2);
       expect(verifyWriteManifestEvent(tower.patches[1].e1.m_event)).toMatchObject({ operation: 'update', base_row_version: '2' });
+    });
+
+    it('Resume with a refused lease stays in preview, not editable, with no save and the draft preserved', async () => {
+      const id = await openedInView();
+      const head = store.selectedDocument;
+      await store.closeDocument?.();
+      await sealOldDraft(id, head);
+      const base = net.fetch;
+      net.fetch = vi.fn(async (url, init = {}) => (new URL(String(url)).pathname.endsWith('/edit-leases/acquire')
+        ? json({ error: { code: 'edit_lease_held', message: 'Another editor holds this document' } }, 409) : base(url, init)));
+      await openFromList(id);
+      await vi.waitFor(() => expect(store.docDraftChoice?.document_id).toBe(id), { timeout: 3000 });
+      await vi.waitFor(() => expect(store.selectedDocument?.e1_state).toBe('decrypted'), { timeout: 3000 });
+      await store.resumeSelectedDocDraft();
+      await vi.waitFor(() => expect(store.docEditAccessState).toBe('blocked'), { timeout: 3000 });
+      expect(store.docEditorMode).toBe('preview');
+      expect(store.isSelectedDocRichEditorEditable()).toBe(false);
+      expect(store.docEditorContent).toBe('OLD-DRAFT-USER-TEXT');
+      expect(tower.patches).toHaveLength(0);
+      const { getDocumentDraft } = await import('../src/db.js');
+      expect(await getDocumentDraft(WS, id)).toBeTruthy();
+    });
+
+    it.each([
+      ['editing (lease held)', 'editing', true],
+      ['recovery (lease released)', 'recovery', false],
+    ])('Save and exit on a dirty draft shown in preview changes nothing and sends nothing: %s', async (_label, state, leaseHeld) => {
+      const id = await openedInView();
+      await chipClick();
+      await vi.waitFor(() => expect(store.docEditAccessState).toBe('editing'), { timeout: 3000 });
+      if (!leaseHeld) {
+        const { setPgEditLeaseSession } = await import('../src/pg-edit-session.js');
+        setPgEditLeaseSession(store, 'document', id, { lease: null, acquireState: null });
+      }
+      const recoveryMessage = 'The saved version this draft began from could not be verified. Your draft is preserved locally; saving will keep it as a separate recovery draft.';
+      Object.assign(store, { docEditAccessState: state, docEditorMode: 'preview', docEditorContent: 'UNSAVED-IN-PREVIEW', docEditDraftDirty: true,
+        ...(state === 'recovery' ? { docEditAccessMessage: recoveryMessage } : {}) });
+      const lease = store.pgEditLeaseSessions[`document:${id}`]?.lease || null;
+      const before = tower.calls.length;
+      expect(await store.saveAndExitSelectedDocEditMode()).toBe(false);
+      expect(tower.calls.slice(before).filter((call) => call.method !== 'GET')).toEqual([]);
+      expect(store).toMatchObject({ docEditAccessState: state, docEditorMode: 'preview', docEditorContent: 'UNSAVED-IN-PREVIEW', docEditDraftDirty: true });
+      expect(store.pgEditLeaseSessions[`document:${id}`]?.lease || null).toEqual(lease);
+      expect(store.docEditAccessMessage).toBe(state === 'recovery' ? recoveryMessage : 'Your draft is not saved yet. Open the editor to review and save it.');
+    });
+
+    it('standard workspace: Resume of a plain draft also opens the real editor under the concurrent session', async () => {
+      await setup({ encrypted: false });
+      (await import('../src/api.js')).setBaseUrl('https://tower.example');
+      towerFetch();
+      const id = crypto.randomUUID();
+      await getWorkspaceDb().documents.put({ record_id: id, owner_npub: npub, title: 'Plain doc', content: 'Plain body', content_blocks: [], pg_backend: true,
+        pg_record_type: 'doc', sync_status: 'synced', record_state: 'active', version: 1, scope_id: SCOPE, pg_channel_id: CHANNEL, channel_id: CHANNEL,
+        pg_workspace_id: WS, updated_at: new Date().toISOString() });
+      const { upsertDocumentDraft } = await import('../src/db.js');
+      await upsertDocumentDraft({ workspace_id: WS, document_id: id, title: 'Plain doc', content: 'PLAIN-DRAFT', content_blocks: [], draft_status: 'dirty',
+        base_available: true, base_row_version: 1, base_version_id: `${id}:1`, dirty_at: new Date().toISOString() });
+      store.navSection = 'docs';
+      store.applyDocuments(await getWorkspaceDb().documents.toArray());
+      await openFromList(id);
+      await vi.waitFor(() => expect(store.docDraftChoice?.document_id).toBe(id), { timeout: 3000 });
+      const before = tower.calls.length;
+      await store.resumeSelectedDocDraft();
+      await vi.waitFor(() => expect(store.docEditAccessState).not.toBe('acquiring'), { timeout: 3000 });
+      expect(store.docEditorContent).toBe('PLAIN-DRAFT');
+      expect(store.docEditorMode).toBe('rich');
+      expect(acquires().at(-1)).toMatchObject({ entity_id: id, document_edit_protocol: 'document_concurrent_edit_v1' });
+      expect(tower.calls.slice(before).some((call) => call.path.endsWith('/release'))).toBe(false);
     });
 
     it('a refused lease leaves the document in View and not editable', async () => {

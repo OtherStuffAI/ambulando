@@ -6191,6 +6191,13 @@
       "notes": [
         "A full sync started after unlocking keeps showing its progress until it finishes, and its result or error stays visible instead of closing early."
       ]
+    },
+    {
+      "buildNumber": 2799,
+      "label": "Resume draft opens the editor",
+      "notes": [
+        "Resuming a preserved draft opens the editor, so Save saves it. Save never closes an unsaved draft without saving it."
+      ]
     }
   ]
 }

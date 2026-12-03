@@ -1803,7 +1803,12 @@ export const docsManagerMixin = {
       this.docRichEditorAdapter?.setEditable?.(true);
     } else if (this.docEditDraftDirty) {
       this.docEditAccessMessage = '';
-      if (isSyncedPgRecord(item)) void this.beginSelectedDocLeaseAcquisition();
+      // From the preview, Resume enters the real editor through the same lease-guarded entry as Edit;
+      // acquiring without a mode would report editing over a surface that cannot be saved from.
+      if (isSyncedPgRecord(item)) {
+        if (this.docEditorMode === 'preview') void this.enterSelectedDocEditMode(this.isTiptapDocsEditorEnabled() ? 'rich' : 'block');
+        else void this.beginSelectedDocLeaseAcquisition();
+      }
     }
     if (this.docEditDraftDirty) this.scheduleDocAutosave();
     return draft;
@@ -3657,6 +3662,14 @@ export const docsManagerMixin = {
   async saveAndExitSelectedDocEditMode() {
     const item = this.selectedDocument;
     if (!item) return false;
+
+    // Fail closed: an unsaved draft shown on the preview surface is never reported as saved or released.
+    // State, mode, lease and draft stay exactly as they are; the normal editor entry remains available.
+    // A recovery or conflict explanation is kept as it is.
+    if (this.docEditorMode === 'preview' && this.docEditDraftDirty) {
+      if (this.docEditAccessState === 'editing') this.docEditAccessMessage = 'Your draft is not saved yet. Open the editor to review and save it.';
+      return false;
+    }
 
     if (Number(this.docRichImageUploadCount || 0) > 0) {
       this.error = 'Wait for pasted images to finish uploading before saving this document.';
