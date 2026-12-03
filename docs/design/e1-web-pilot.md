@@ -203,6 +203,15 @@ are Tower PG only.
        A sealed draft written next therefore records a verified base.
      - A cached decrypted row without a verified digest is read and verified
        again on open.
+   - Encrypted documents decrypt only when opened. If another member's newer signed revision of the open
+     document arrives as a pending copy, the body is read and decrypted again once. This uses the existing typed
+     body read, for that document, revision and context (workspace, session and unlocked reader).
+     - It does not happen while custody is locked or another identity is signed in, after a purge, or while the
+       editor has edits, a draft, a draft choice, recovery or a lease. A revision that arrived over the user's
+       edits is not read automatically.
+     - The result is written only if the stored row is still that pending revision in the same context. A body
+       of another revision is left to that revision's own pending copy.
+     - A failed read is not retried automatically; Try again stays available.
      - A draft saved before its base identity could be recorded (base
        unavailable, no stored content signature) is resumed with a repaired base
        only on strict same-revision proof. The draft's base document must carry

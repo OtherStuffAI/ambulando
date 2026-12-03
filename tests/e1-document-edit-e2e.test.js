@@ -1057,3 +1057,163 @@ describe('encrypted document edit access, end to end', () => {
     });
   });
 });
+
+// Encrypted documents decrypt only when opened. While A reads an open document, another member (B) saves a newer signed
+// revision; A's record-sync page then brings it as a pending copy. The open document must be read and decrypted again at
+// that revision without Try again (M1-23), and never while locked, for another identity, over a user's edits, or stale.
+describe('an open encrypted document follows another member\'s newer revision', () => {
+  const B_TEXT = 'Remote edit 5d7e by another member';
+  let other;
+
+  async function makeOtherMember() {
+    const { shareCustodyByBackup } = await import('./helpers/e1-custody.js');
+    const otherSecret = generateSecretKey();
+    const hex = getPublicKey(otherSecret);
+    other = { hex, npub: nip19.npubEncode(hex), keys: await shareCustodyByBackup(getE1KeyStore(), WS, hex),
+      signer: { pubkeyHex: hex, npub: nip19.npubEncode(hex), signEvent: async (template) => finalizeEvent({ ...template }, otherSecret) } };
+  }
+
+  // B saves through the real E1 document write path and B's own request-gate context; A's context is restored after.
+  async function remoteEdit(id, text = B_TEXT) {
+    const { writeE1Document } = await import('../src/e1/pg-writes.js');
+    const gateFor = (sessionNpub) => ({
+      activeContext: () => ({ workspaceId: WS, sessionNpub, workspace: store.currentWorkspace }),
+      contextFor: (workspaceId) => (workspaceId === WS ? { workspaceId: WS, sessionNpub, workspace: store.currentWorkspace } : null),
+    });
+    // B edits Tower's current head (B's own device has it decrypted).
+    const head = { record_id: id, e1_revision: { revision_write_uuid: tower.doc.metadata.e1.revision_write_uuid } };
+    configureE1RequestGate(gateFor(other.npub));
+    try {
+      await writeE1Document({
+        context: { workspaceId: WS, workspaceOwnerNpub: npub, baseUrl: 'https://tower.example', appNpub: entry.appNpub },
+        channel: { record_id: CHANNEL, scope_id: SCOPE },
+        document: { record_id: id, title: `Doc ${CANARY}`, e1_revision: head.e1_revision,
+          e1_document_body: JSON.stringify({ format: 'document_content_v1', content_model: { content: text, content_format: 'markdown' } }) },
+        previousDocument: head, operation: 'update', mentions: [], metadata: {}, saveFields: { row_version: tower.doc.row_version },
+        keyring: other.keys, signer: other.signer, requestOptions: { baseUrl: 'https://tower.example' },
+      });
+    } finally {
+      configureE1RequestGate(gateFor(npub));
+    }
+  }
+
+  // A opens the document for reading; B's save lands while A's body read is in flight, and A gets the older body.
+  async function openWhileRemoteEditLands() {
+    const id = await createEncryptedDoc();
+    await makeOtherMember();
+    await store.closeDocument?.();
+    await reload(id);
+    const base = net.fetch.getMockImplementation();
+    let held = false;
+    net.fetch.mockImplementation(async (url, init = {}) => {
+      if (!held && new URL(String(url)).pathname.endsWith(`/docs/${id}/body`)) {
+        held = true;
+        const before = { doc: tower.doc, container: tower.container };
+        await remoteEdit(id);
+        tower.bodyReads += 1;
+        return bodyResponseFor(before);
+      }
+      return base(url, init);
+    });
+    await openFromList(id);
+    await vi.waitFor(() => expect(store.selectedDocument?.e1_state).toBe('decrypted'), { timeout: 3000 });
+    expect(held).toBe(true);
+    // Tower's head is now B's revision; A shows its own older revision.
+    expect(tower.doc.metadata.e1.m_event.pubkey).toBe(other.hex);
+    expect(store.selectedDocument.e1_author_npub).toBe(npub);
+    expect(store.docEditAccessState).not.toBe('editing');
+    net.fetch.mockImplementation(base);
+    return id;
+  }
+
+  // Tower's body response for a captured revision (same shape as the stub), so a held read never touches live state.
+  async function bodyResponseFor({ doc, container }) {
+    const sha = [...new Uint8Array(await crypto.subtle.digest('SHA-256', container))].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+    return json({ doc,
+      canonical_version: { version_id: `${doc.id}:${doc.row_version}`, row_version: doc.row_version, storage_object_id: doc.storage_object_id, body_sha256_hex: sha, size_bytes: container.length },
+      body: { object_id: doc.storage_object_id, content_type: 'application/octet-stream', size_bytes: container.length, sha256_hex: sha, encoding: 'base64',
+        base64_data: btoa(String.fromCharCode(...container)) } });
+  }
+
+  const shown = () => ({ state: store.selectedDocument?.e1_state, author: store.selectedDocument?.e1_author_npub || '',
+    revision: store.selectedDocument?.e1_revision?.revision_write_uuid || null, remoteText: JSON.stringify(store.selectedDocument || {}).includes(B_TEXT) });
+
+  it('the record-sync page with the newer revision is read and decrypted again: verified, by the other member, no Try again', { timeout: 40000 }, async () => {
+    const id = await openWhileRemoteEditLands();
+    const reads = tower.bodyReads;
+    await redeliver();
+    await vi.waitFor(async () => {
+      store.applyDocuments(await getWorkspaceDb().documents.toArray());
+      expect(shown()).toEqual({ state: 'decrypted', author: other.npub, revision: tower.doc.metadata.e1.revision_write_uuid, remoteText: true });
+    }, { timeout: 5000 });
+    expect(tower.bodyReads).toBe(reads + 1);
+    expect(store.e1RowAttrs(store.selectedDocument)).toMatchObject({ 'data-record-id': id, 'data-e1-state': 'verified', 'data-author-npub': other.npub });
+    expect(JSON.stringify(tower.calls.slice(-3))).not.toContain(B_TEXT);
+  });
+
+  const negatives = {
+    'locked custody': async () => { await getE1KeyStore().lock(); },
+    'another signed-in identity': async () => { store.session = { npub: nip19.npubEncode(getPublicKey(generateSecretKey())), method: 'extension' }; },
+    'unsaved edits in the open editor': async () => { store.docEditDraftDirty = true; },
+  };
+  for (const [name, arrange] of Object.entries(negatives)) {
+    it(`${name}: the newer revision is not read automatically`, { timeout: 40000 }, async () => {
+      await openWhileRemoteEditLands();
+      await arrange();
+      const reads = tower.bodyReads;
+      await redeliver();
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      store.applyDocuments(await getWorkspaceDb().documents.toArray());
+      expect(tower.bodyReads).toBe(reads);
+      expect(shown().remoteText).toBe(false);
+    });
+  }
+
+  it('a failed read keeps Try again and is not retried automatically for the same revision', { timeout: 40000 }, async () => {
+    await openWhileRemoteEditLands();
+    const base = net.fetch.getMockImplementation();
+    net.fetch.mockImplementation(async (url, init = {}) => (new URL(String(url)).pathname.endsWith('/body')
+      ? new Response(JSON.stringify({ error: 'unavailable' }), { status: 503, headers: { 'content-type': 'application/json' } })
+      : base(url, init)));
+    const calls = () => tower.calls.length + net.fetch.mock.calls.filter(([url]) => String(url).endsWith('/body')).length;
+    const before = net.fetch.mock.calls.filter(([url]) => String(url).endsWith('/body')).length;
+    await redeliver();
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    for (let i = 0; i < 3; i += 1) store.applyDocuments(await getWorkspaceDb().documents.toArray());
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(net.fetch.mock.calls.filter(([url]) => String(url).endsWith('/body')).length).toBe(before + 1);
+    expect(shown().state).toBe('pending');
+    expect(calls()).toBeGreaterThan(0);
+  });
+
+  it('a body read that answers after a still newer revision arrived is not applied; the newest revision is decrypted', { timeout: 40000 }, async () => {
+    const id = await openWhileRemoteEditLands();
+    const base = net.fetch.getMockImplementation();
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    let first = true;
+    net.fetch.mockImplementation(async (url, init = {}) => {
+      if (first && new URL(String(url)).pathname.endsWith(`/docs/${id}/body`)) {
+        first = false;
+        const snapshot = { doc: tower.doc, container: tower.container };
+        await gate;
+        tower.bodyReads += 1;
+        return bodyResponseFor(snapshot);
+      }
+      return base(url, init);
+    });
+    await redeliver();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    // While that read is held, B saves again and A's next page brings the newest revision.
+    await remoteEdit(id, `${B_TEXT} again`);
+    await redeliver();
+    expect(first).toBe(false);
+    release();
+    await vi.waitFor(async () => {
+      store.applyDocuments(await getWorkspaceDb().documents.toArray());
+      expect(shown()).toMatchObject({ state: 'decrypted', author: other.npub, revision: tower.doc.metadata.e1.revision_write_uuid });
+    }, { timeout: 5000 });
+    expect(JSON.stringify(store.selectedDocument)).toContain(`${B_TEXT} again`);
+    net.fetch.mockImplementation(base);
+  });
+});

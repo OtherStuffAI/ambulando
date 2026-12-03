@@ -1,6 +1,8 @@
 import { liveQuery } from 'dexie';
 import { readPublicationHold, releasePublicationHold } from './docs/publication-holds.js';
 import { resolveE1WriteMode } from './e1/runtime.js';
+import { getE1KeyStore } from './e1/gate.js';
+import { sessionIdentityHex } from './e1/workspace-mode.js';
 import { unsupportedCapability } from './e1/errors.js';
 import { verifyWriteManifestEvent } from './e1/sdk.js';
 import { captureDocumentDomSelection, captureDocumentPreviewSelection, documentCommentSelection } from './docs/comment-selection.js';
@@ -2595,6 +2597,11 @@ export const docsManagerMixin = {
     const holdsText = this.docEditorBodyLoaded || this.docEditDraftDirty || this.docLocalDraft || this.docRecovery || this.docDraftChoice
       || this.docEditorContent || (this.docEditorBlocks || []).length > 0 || this.docEditorTitle !== (item.title ?? '');
     if (!holdsText) return false;
+    // A revision that arrives over the user's edits is not read automatically afterwards (Try again stays).
+    const revision = String(item.pg_e1?.m_event?.id || '').trim();
+    if (revision && this.hasSelectedDocUserEdits()) {
+      this._selectedE1DocRevisionHydrationKey = this.selectedE1DocRevisionHydrationKey(item.record_id, revision) || this._selectedE1DocRevisionHydrationKey;
+    }
     this.cancelDocAutosave?.();
     this.docLocalDraft = null;
     // An open restore choice holds the opened (sealed) draft; the stored sealed copy is untouched
@@ -2606,9 +2613,56 @@ export const docsManagerMixin = {
     return true;
   },
 
+  // The open document's edit state that a remote revision must never replace automatically.
+  hasSelectedDocUserEdits() {
+    return Boolean(this.docEditDraftDirty || this.docLocalDraft || this.docDraftChoice || this.docRecovery)
+      || ['editing', 'acquiring', 'offline', 'recovery', 'conflict'].includes(this.docEditAccessState);
+  },
+
+  selectedE1DocRevisionHydrationKey(recordId, revision) {
+    const keys = getE1KeyStore();
+    const reader = keys.isUnlocked?.() ? String(keys.currentIdentity?.() || '') : '';
+    // Only the signed-in identity's own unlocked custody decrypts for this editor.
+    return reader && reader === sessionIdentityHex(this.session?.npub) ? JSON.stringify([this.currentWorkspaceKey || '', this.session?.npub || '', Number(this._workspaceSelectionGeneration || 0),
+      reader, recordId, revision]) : '';
+  },
+
+  /**
+   * Encrypted documents decrypt only when opened. When another member's newer signed revision of the open document arrives
+   * as a pending copy, its body is read and decrypted again through the existing typed body read, once per document,
+   * revision and context. Not while custody is locked, after a purge, or while the user has edits, a draft or a lease.
+   * The result is written only if the stored row is still that pending revision in the same context; a failure keeps
+   * Try again. Read only: nothing is sent to Tower but the body read.
+   */
+  scheduleSelectedE1DocRevisionHydration(item = this.selectedDocument) {
+    if (!isTowerPgBackendMode() || !item?.pg_e1 || item.e1_state !== 'pending' || item.e1_purged === true) return false;
+    if (this.selectedDocType !== 'document' || this.selectedDocId !== item.record_id || this.hasSelectedDocUserEdits()) return false;
+    const recordId = item.record_id;
+    const revision = String(item.pg_e1.m_event?.id || '').trim();
+    const key = revision ? this.selectedE1DocRevisionHydrationKey(recordId, revision) : '';
+    if (!key || this._selectedE1DocRevisionHydrationKey === key) return false;
+    this._selectedE1DocRevisionHydrationKey = key;
+    const db = getWorkspaceDb();
+    const stillCurrent = () => getWorkspaceDb() === db && this.selectedE1DocRevisionHydrationKey(recordId, revision) === key
+      && this.selectedDocType === 'document' && this.selectedDocId === recordId && !this.hasSelectedDocUserEdits();
+    void (async () => {
+      const opened = await this.hydrateSelectedDocWithRetry(recordId, { requireFresh: true, isCurrent: stillCurrent });
+      // A body of another revision (the server moved on) is left to that revision's own pending copy.
+      if (!opened || opened.e1_state !== 'decrypted' || opened.pg_e1?.m_event?.id !== revision || !stillCurrent()) return;
+      await db.transaction('rw', db.documents, async () => {
+        const current = await db.documents.get(recordId);
+        if (!current || current.pg_e1?.m_event?.id !== revision || current.e1_state !== 'pending' || current.e1_purged === true) return;
+        if (!stillCurrent()) return;
+        await db.documents.put({ ...opened, pg_delta_generation: current.pg_delta_generation, pg_delta_family: current.pg_delta_family });
+      });
+    })().catch(() => {});
+    return true;
+  },
+
   observeSelectedDocAuthoritativeVersion() {
     const item = this.selectedDocument;
     if (!item || item.record_id !== this.docEditBaseRecordId) return false;
+    this.scheduleSelectedE1DocRevisionHydration(item);
     if (this.clearSelectedDocE1Plaintext()) return true;
     const currentVersion = Number(item.version || 0);
     const baseVersion = Number(this.docEditBaseRowVersion || 0);

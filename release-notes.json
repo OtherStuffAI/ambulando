@@ -6240,6 +6240,13 @@
         "Saving an encrypted task right after creating it no longer risks replacing its title with \"Decrypting…\"; editing waits until the task has finished decrypting and keeps your changes.",
         "In an encrypted workspace, admins can add existing members, including agents, to groups."
       ]
+    },
+    {
+      "buildNumber": 2806,
+      "label": "Open encrypted documents show others' edits",
+      "notes": [
+        "An open encrypted document now shows another member's newer edit without needing Try again."
+      ]
     }
   ]
 }
