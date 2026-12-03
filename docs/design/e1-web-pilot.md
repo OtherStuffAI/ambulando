@@ -511,7 +511,11 @@ are Tower PG only.
   - create an invite link, then confirm pending access with "Share earlier
     items" on by default;
   - create or restore a recovery backup.
-- A banner handles invite links (accept, then check access).
+- A banner handles invite links (accept, then check access). The app's
+  lifecycle init (`src/shell-state.js`) captures `#e1-invite=` and strips it
+  before route sync starts. Route sync keeps only `#drive?` hashes, so a later
+  capture would find nothing. Capture never accepts: the invitee still signs in
+  and presses Accept.
 - **Workspace access gate** (a signed-in device with listed workspaces and no
   selection). Several workspaces need an explicit choice, matched by exact
   workspace UUID. Continue stays disabled until a workspace is chosen, and a

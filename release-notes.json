@@ -6205,6 +6205,13 @@
       "notes": [
         "A new encrypted thread's first message no longer stays on Decrypting… in the open thread after the conversation reloads."
       ]
+    },
+    {
+      "buildNumber": 2801,
+      "label": "Encrypted workspace invite links open the invite",
+      "notes": [
+        "Opening an encrypted workspace invite link shows the invite banner again, so the invited person can sign in and accept."
+      ]
     }
   ]
 }

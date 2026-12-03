@@ -581,6 +581,8 @@ export function createShellState(options = {}) {
     async init() {
       // The central E1 request gate reads the selected workspace from this store.
       wireE1RequestGateToStore(this);
+      // An encrypted-workspace invite fragment is captured once and removed from the URL.
+      if (this.e1PilotEnabled) this.captureE1InviteFromLocation?.();
       this.initMentionPeopleReactivity?.();
       // NBrowser injects window.NStack at or just after document start. Probe
       // without delaying ordinary startup, and retry again whenever Connect opens.
