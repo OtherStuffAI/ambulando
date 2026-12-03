@@ -1217,3 +1217,82 @@ describe('an open encrypted document follows another member\'s newer revision', 
     net.fetch.mockImplementation(base);
   });
 });
+
+// M1-25: a record-sync page (the worker's applyPgRecordChanges path) re-delivers the SAME exact signed revision of an
+// encrypted document this reader already holds decrypted. It must stay decrypted and verified (no pending downgrade).
+describe('worker re-delivery of a decrypted encrypted document revision', () => {
+  // The journal brings the document again at a new position (as in M1-25, where the page arrived after A had read the body
+  // directly); the row is the same signed revision A already decrypted.
+  async function samePageThroughWorker(row = tower.doc) {
+    const journal = (await getWorkspaceDb().pg_record_rows.toArray()).find((entry) => entry.family === 'doc' && entry.id === tower.doc.id);
+    const version = String(BigInt(journal?.version || '0') + 1n);
+    await applyPgRecordChanges(store, { ...fixture.one_message_delta, next_cursor: 'm1-25', has_more: false,
+      changes: [{ family: 'doc', id: tower.doc.id, operation: 'upsert', version, workspace_id: WS,
+        scope_id: SCOPE, channel_id: row.channel_id, row }] });
+    store.applyDocuments(await getWorkspaceDb().documents.toArray());
+  }
+  const facts = (row) => ({ state: row?.e1_state, revision: row?.e1_revision?.revision_write_uuid || null,
+    m: row?.pg_e1?.m_event?.id || null, canary: String(row?.title || '').includes(CANARY), purged: row?.e1_purged === true });
+
+  it('the same exact revision through applyPgRecordChanges keeps the decrypted, verified document', { timeout: 40000 }, async () => {
+    const id = await createEncryptedDoc();
+    await store.closeDocument?.();
+    await reload(id);
+    await openFromList(id);
+    await vi.waitFor(() => expect(store.selectedDocument?.e1_state).toBe('decrypted'), { timeout: 3000 });
+    const held = facts(await getWorkspaceDb().documents.get(id));
+    expect(held).toEqual({ state: 'decrypted', revision: tower.doc.metadata.e1.revision_write_uuid, m: tower.doc.metadata.e1.m_event.id, canary: true, purged: false });
+
+    await samePageThroughWorker();
+
+    expect(facts(await getWorkspaceDb().documents.get(id))).toEqual(held);
+    expect(facts(store.selectedDocument)).toEqual(held);
+    expect(store.e1RowAttrs(store.selectedDocument)).toMatchObject({ 'data-record-id': id, 'data-e1-state': 'verified', 'data-author-npub': npub });
+  });
+
+  async function heldDecrypted() {
+    const id = await createEncryptedDoc();
+    await store.closeDocument?.();
+    await reload(id);
+    await openFromList(id);
+    await vi.waitFor(() => expect(store.selectedDocument?.e1_state).toBe('decrypted'), { timeout: 3000 });
+    await store.closeDocument?.();
+    return id;
+  }
+  const flip = (value) => `${String(value).slice(0, -4)}${String(value).slice(-4) === 'aaaa' ? 'bbbb' : 'aaaa'}`;
+  const withE1 = (change) => ({ ...tower.doc, metadata: { ...tower.doc.metadata, e1: change(tower.doc.metadata.e1) } });
+  const negatives = {
+    'an altered M signature': () => withE1((e1) => ({ ...e1, m_event: { ...e1.m_event, sig: flip(e1.m_event.sig) } })),
+    'altered M tags': () => withE1((e1) => ({ ...e1, m_event: { ...e1.m_event, tags: [...e1.m_event.tags, ['x', 'tampered']] } })),
+    'another storage object': () => withE1((e1) => ({ ...e1, storage_object_id: crypto.randomUUID() })),
+    'an altered digest': () => withE1((e1) => ({ ...e1, content_digest: flip(e1.content_digest) })),
+    'a new M': () => withE1((e1) => ({ ...e1, revision_write_uuid: crypto.randomUUID(), m_event: { ...e1.m_event, id: 'e'.repeat(64) } })),
+    'another claimed author': () => ({ ...tower.doc, created_by_actor_npub: nip19.npubEncode(getPublicKey(generateSecretKey())) }),
+    'another channel route': () => ({ ...tower.doc, channel_id: crypto.randomUUID() }),
+  };
+  for (const [name, row] of Object.entries(negatives)) {
+    it(`a re-delivery with ${name} is not kept: the row goes pending for its own verification`, { timeout: 40000 }, async () => {
+      const id = await heldDecrypted();
+      await samePageThroughWorker(row());
+      const stored = facts(await getWorkspaceDb().documents.get(id));
+      expect(stored.state).toBe('pending');
+      expect(stored.canary).toBe(false);
+    });
+  }
+
+  const contexts = {
+    'locked custody': async () => { await getE1KeyStore().lock(); },
+    'another signed-in identity': async () => { store.session = { npub: nip19.npubEncode(getPublicKey(generateSecretKey())), method: 'extension' }; },
+    'a purged prior copy': async (id) => { await getWorkspaceDb().documents.update(id, { e1_purged: true }); },
+  };
+  for (const [name, arrange] of Object.entries(contexts)) {
+    it(`${name}: the exact revision is not kept`, { timeout: 40000 }, async () => {
+      const id = await heldDecrypted();
+      await arrange(id);
+      await samePageThroughWorker();
+      const stored = facts(await getWorkspaceDb().documents.get(id));
+      expect(stored.state).toBe('pending');
+      expect(stored.canary).toBe(false);
+    });
+  }
+});

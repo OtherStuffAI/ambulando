@@ -17,7 +17,7 @@ import { isDmChannel } from './dm-scope.js';
 import { preserveHydratedDocumentContent } from './document-selection.js';
 import { getWorkspaceDb, reconcilePgMessageIdentity } from './db.js';
 import { sameLogicalValue } from './utils/state-helpers.js';
-import { keepVerifiedE1Task } from './e1/row-fields.js';
+import { keepVerifiedE1Document, keepVerifiedE1Task } from './e1/row-fields.js';
 import { sessionIdentityHex } from './e1/workspace-mode.js';
 import { getE1KeyStore } from './e1/gate.js';
 import {
@@ -546,6 +546,7 @@ async function applyRecordPage(store, page, options = {}) {
       }
       // Re-delivering a task revision this reader already decrypted must not show it as pending again.
       if (raw.family === 'task') mapped = keepVerifiedE1Task(prior, mapped, unlockedE1SessionReader(store));
+      if (raw.family === 'doc') mapped = keepVerifiedE1Document(prior, mapped, unlockedE1SessionReader(store));
       if (!sameLogicalValue(prior, { ...prior, ...mapped })) { await table.put(mapped); applied++; }
       if (raw.family === 'message') await reconcilePgMessageIdentity(db, mapped, clientId);
       if (raw.family === 'message' && canonical.thread_id && !mapped.parent_message_id) {

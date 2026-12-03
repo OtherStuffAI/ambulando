@@ -1,4 +1,5 @@
 import { getE1KeyStore } from './e1/gate.js';
+import { E1_DECRYPTED_DOCUMENT_FIELDS } from './e1/row-fields.js';
 
 const DOCUMENT_CONTENT_FIELDS = [
   'content',
@@ -21,23 +22,6 @@ const DOCUMENT_CONTENT_FIELDS = [
 ];
 
 // Fields a verified decrypt sets on an encrypted document row (src/e1/materialize.js applyE1Payload).
-const E1_DECRYPTED_DOCUMENT_FIELDS = [
-  'title',
-  'content',
-  'content_format',
-  'content_blocks',
-  'editor_state',
-  'editor_state_format',
-  'editor_state_version',
-  'content_storage_status',
-  'content_storage_error',
-  'pg_metadata',
-  'pg_created_by_actor_npub',
-  'e1_state',
-  'e1_revision',
-  'e1_reader',
-  'e1_author_npub',
-];
 
 function e1RevisionId(document = {}) {
   return String(document?.pg_e1?.m_event?.id || '').trim();

@@ -138,15 +138,40 @@ const DECRYPTED_TASK_FIELDS = Object.freeze([
   'e1_state', 'e1_revision', 'e1_reader', 'e1_author_npub', 'pg_created_by_actor_npub',
 ]);
 
+// Fields the decrypt pass writes onto a document (materialize.js applyE1Payload + resolveStoredDocumentContent). The mapper
+// clears each of them on a pending copy; storage, version and envelope metadata always come from the delivered row.
+export const E1_DECRYPTED_DOCUMENT_FIELDS = Object.freeze([
+  'title', 'content', 'content_format', 'content_blocks', 'editor_state', 'editor_state_format', 'editor_state_version',
+  'content_storage_status', 'content_storage_error', 'pg_metadata', 'pg_created_by_actor_npub',
+  'e1_state', 'e1_revision', 'e1_reader', 'e1_author_npub',
+]);
+
+// The prior row is this reader's verified decrypt of exactly the delivered revision: the whole envelope (signed M
+// including its signature and tags, digest, storage object or container), the claimed author and the route identity.
+function isVerifiedE1RedeliveryOf(prior, mapped, readerHex) {
+  if (!readerHex || prior?.e1_state !== E1_ROW_STATES.DECRYPTED || prior.e1_reader !== readerHex || !prior.e1_revision) return false;
+  if (mapped?.e1_state !== E1_ROW_STATES.PENDING || !mapped.pg_e1 || !prior.pg_e1) return false;
+  if (!sameLogicalValue(prior.pg_e1, mapped.pg_e1) || prior.pg_e1_claimed_author_npub !== mapped.pg_e1_claimed_author_npub) return false;
+  return !['record_id', 'pg_workspace_id', 'pg_channel_id', 'scope_id'].some((key) => (prior[key] || '') !== (mapped[key] || ''));
+}
+
+function withDecryptedFields(mapped, prior, fields) {
+  return { ...mapped, ...Object.fromEntries(fields.filter((key) => key in prior).map((key) => [key, prior[key]])) };
+}
+
 /**
  * A re-delivered task revision that this reader already verified and decrypted keeps its decrypted
  * fields. Only an identical E1 envelope qualifies; any difference stays pending for the pass to verify.
  */
 export function keepVerifiedE1Task(prior, mapped, readerHex) {
-  if (!readerHex || prior?.e1_state !== E1_ROW_STATES.DECRYPTED || prior.e1_reader !== readerHex || !prior.e1_revision) return mapped;
-  if (mapped?.e1_state !== E1_ROW_STATES.PENDING || !mapped.pg_e1 || !prior.pg_e1) return mapped;
-  // The whole envelope (signed M including its signature and tags, digest, container) and the route identity.
-  if (!sameLogicalValue(prior.pg_e1, mapped.pg_e1) || prior.pg_e1_claimed_author_npub !== mapped.pg_e1_claimed_author_npub) return mapped;
-  if (['record_id', 'pg_workspace_id', 'pg_channel_id', 'scope_id'].some((key) => (prior[key] || '') !== (mapped[key] || ''))) return mapped;
-  return { ...mapped, ...Object.fromEntries(DECRYPTED_TASK_FIELDS.filter((key) => key in prior).map((key) => [key, prior[key]])) };
+  return isVerifiedE1RedeliveryOf(prior, mapped, readerHex) ? withDecryptedFields(mapped, prior, DECRYPTED_TASK_FIELDS) : mapped;
+}
+
+/**
+ * The same rule for documents, which decrypt only when opened: a worker re-delivery of the exact revision this reader holds
+ * decrypted keeps it instead of destroying it. A purged copy (lock, sign-out, identity change) is never kept.
+ */
+export function keepVerifiedE1Document(prior, mapped, readerHex) {
+  if (prior?.e1_purged === true) return mapped;
+  return isVerifiedE1RedeliveryOf(prior, mapped, readerHex) ? withDecryptedFields(mapped, prior, E1_DECRYPTED_DOCUMENT_FIELDS) : mapped;
 }

@@ -203,6 +203,11 @@ are Tower PG only.
        A sealed draft written next therefore records a verified base.
      - A cached decrypted row without a verified digest is read and verified
        again on open.
+   - A record-sync page that re-delivers a document revision this reader holds decrypted keeps the decrypted fields
+     instead of writing a pending copy (`keepVerifiedE1Document`, the task rule from `keepVerifiedE1Task`). The whole E1
+     envelope, the claimed author, and the record, workspace, channel and scope must be identical, custody unlocked for
+     the signed-in reader, and the copy not purged. Anything else goes pending. Without this, a live session lost an
+     open document to a re-delivery of the same revision (M1-25).
    - Encrypted documents decrypt only when opened. If another member's newer signed revision of the open
      document arrives as a pending copy, the body is read and decrypted again once. This uses the existing typed
      body read, for that document, revision and context (workspace, session and unlocked reader).

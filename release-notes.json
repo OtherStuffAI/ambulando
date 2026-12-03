@@ -6247,6 +6247,13 @@
       "notes": [
         "An open encrypted document now shows another member's newer edit without needing Try again."
       ]
+    },
+    {
+      "buildNumber": 2807,
+      "label": "Encrypted documents stay readable during sync",
+      "notes": [
+        "An open encrypted document no longer switches back to Decrypting… when a sync delivers the same version again."
+      ]
     }
   ]
 }
