@@ -18,6 +18,14 @@ import { clearPgAuthorityPresentation } from './pg-authority-presentation.js';
 
 import { shutdownSyncWorker } from './sync-worker-client.js';
 import { wireE1RequestGateToStore } from './e1/request-gate.js';
+import {
+  beginWorkspaceStartup,
+  isWorkspaceStartupPending,
+  ownsWorkspaceStartup,
+  resetWorkspaceStartup,
+  settleWorkspaceStartup,
+  WORKSPACE_STARTUP_IDLE,
+} from './workspace-startup-readiness.js';
 import { purgeE1PlaintextForStoreSignOut } from './e1/purge.js';
 import { disposePipelineViewer } from './pipeline-viewer-view.js';
 import { getRunningBuildId } from './version-check.js';
@@ -89,6 +97,7 @@ export const SHELL_STATE_KEYS = Object.freeze([
   'extensionSignerPollTimer',
   'isLoggingIn',
   'loginError',
+  'workspaceStartup',
   'error',
 
   // Navigation
@@ -260,6 +269,7 @@ export const SHELL_METHOD_NAMES = Object.freeze([
   'maybeAutoLogin',
   'login',
   'logout',
+  'isWorkspaceStartupPending',
   'hasExtensionSigner',
   'openHarnessLink',
 ]);
@@ -270,6 +280,8 @@ export function detachLoggedOutWorkspace(store) {
   clearPgAuthorityPresentation(store, { preserveDrafts: false });
   store._workspaceSelectionRequest = (store._workspaceSelectionRequest || 0) + 1;
   store._workspaceSelectionGeneration = (store._workspaceSelectionGeneration || 0) + 1;
+  // A startup phase still running for the signed-out session can never settle.
+  resetWorkspaceStartup(store);
   store.stopDrive?.();
   store.stopBackgroundSync();
   shutdownSyncWorker();
@@ -379,6 +391,8 @@ export function createShellState(options = {}) {
     extensionSignerPollTimer: null,
     isLoggingIn: false,
     loginError: null,
+    // Observable startup workspace phase; see workspace-startup-readiness.js.
+    workspaceStartup: { ...WORKSPACE_STARTUP_IDLE },
     error: null,
 
     // ── Navigation ────────────────────────────────────────────
@@ -677,41 +691,59 @@ export function createShellState(options = {}) {
           await this.bootstrapSelectedWorkspace({ runAccessPrune: false });
         }
       }
-      await this.maybeAutoLogin();
-      if (towerPgMode && this.session?.npub) {
-        // Exact remembered key or a single unambiguous workspace; otherwise the access gate decides.
-        const restoreTarget = restoreWorkspaceSelection(this, { pgMode: true });
-        if (restoreTarget) {
-          await this.selectWorkspace(restoreTarget, { refresh: false });
-        } else {
-          this.prepareWorkspaceAccessGate?.();
+      // Pending until the deferred remote list, re-selection and bootstrap below finish.
+      // A login or logout supersedes this phase: after each await, a superseded init
+      // stops before it selects, gates, bootstraps or starts background sync.
+      const startupToken = beginWorkspaceStartup(this, 'init');
+      const ownsStartup = () => ownsWorkspaceStartup(this, startupToken);
+      try {
+        await this.maybeAutoLogin();
+        if (ownsStartup() && towerPgMode && this.session?.npub) {
+          // Exact remembered key or a single unambiguous workspace; otherwise the access gate decides.
+          const restoreTarget = restoreWorkspaceSelection(this, { pgMode: true });
+          if (restoreTarget) {
+            await this.selectWorkspace(restoreTarget, { refresh: false });
+          } else {
+            this.prepareWorkspaceAccessGate?.();
+          }
+          if (ownsStartup() && this.selectedWorkspaceKey) {
+            await this.bootstrapSelectedWorkspace({ runAccessPrune: false });
+          }
         }
-        if (this.selectedWorkspaceKey) {
-          await this.bootstrapSelectedWorkspace({ runAccessPrune: false });
+        if (ownsStartup()) {
+          this.updateWorkspaceBootstrapPrompt();
+          if (this.session?.npub && !this.newUserOnboardingOpen && !this.showWorkspaceAccessGate && (!this.backendUrl || (!this.selectedWorkspaceKey && !this.showWorkspaceBootstrapModal))) {
+            this.openConnectModal();
+          }
         }
+        this.pendingInviteToken = null;
+        this.routeSyncPaused = false;
+      } catch (error) {
+        settleWorkspaceStartup(this, startupToken, 'failed');
+        throw error;
       }
-      this.updateWorkspaceBootstrapPrompt();
-      if (this.session?.npub && !this.newUserOnboardingOpen && !this.showWorkspaceAccessGate && (!this.backendUrl || (!this.selectedWorkspaceKey && !this.showWorkspaceBootstrapModal))) {
-        this.openConnectModal();
-      }
-      this.pendingInviteToken = null;
-      this.routeSyncPaused = false;
       Promise.resolve().then(async () => {
+        if (!ownsStartup()) return;
         await this.hydrateKnownWorkspaceProfiles();
+        if (!ownsStartup()) return;
         this.filterKnownWorkspacesForActiveSession?.();
         this.updateWorkspaceBootstrapPrompt();
         await this.loadRemoteWorkspaces();
+        if (!ownsStartup()) return;
         if (this.showWorkspaceAccessGate || this.prepareWorkspaceAccessGate?.()) {
           this.updateWorkspaceBootstrapPrompt();
+          settleWorkspaceStartup(this, startupToken);
           return;
         }
         if (this.knownWorkspaces.length === 0 && this.superbasedConnectionConfig?.workspaceOwnerNpub && this.session?.npub) {
           await this.tryRecoverWorkspace();
+          if (!ownsStartup()) return;
         }
         const pgMode = isTowerPgBackendMode();
         const restoreTarget = !pgMode || this.session?.npub ? restoreWorkspaceSelection(this, { pgMode }) : '';
         if (restoreTarget) {
           await this.selectWorkspace(restoreTarget, { refresh: false });
+          if (!ownsStartup()) return;
         }
         this.updateWorkspaceBootstrapPrompt();
         if (this.session?.npub && !this.newUserOnboardingOpen && (!this.backendUrl || (!this.selectedWorkspaceKey && !this.showWorkspaceBootstrapModal))) {
@@ -719,9 +751,12 @@ export function createShellState(options = {}) {
         }
         if ((!isTowerPgBackendMode() || this.session?.npub) && this.selectedWorkspaceKey) {
           await this.bootstrapSelectedWorkspace({ runAccessPrune: true });
+          if (!ownsStartup()) return;
         }
         this.ensureBackgroundSync();
+        settleWorkspaceStartup(this, startupToken);
       }).catch((error) => {
+        settleWorkspaceStartup(this, startupToken, 'failed');
         console.debug('startup remote workspace refresh failed:', error?.message || error);
       });
     },
@@ -1377,10 +1412,16 @@ export function createShellState(options = {}) {
     async login(method, supplemental = null) {
       this.isLoggingIn = true;
       this.loginError = null;
+      // The same remote list, re-selection and bootstrap as startup; settles in `finally`.
+      const startupToken = beginWorkspaceStartup(this, 'login');
+      // A later login or a logout supersedes this one; it then stops before selection or bootstrap.
+      const ownsStartup = () => ownsWorkspaceStartup(this, startupToken);
+      let startupOutcome;
       try {
         const signedEvent = await signLoginEvent(method, supplemental);
         const pubkey = getPubkeyFromEvent(signedEvent);
         const npub = await pubkeyToNpub(pubkey);
+        if (!ownsStartup()) return;
 
         if (this.session?.npub && this.session.npub !== npub) {
           clearActiveWorkspaceKey();
@@ -1393,12 +1434,16 @@ export function createShellState(options = {}) {
         setAutoLogin(method, pubkey);
         this.resolveChatProfile(npub);
         await this.rememberPeople([npub], 'self');
+        if (!ownsStartup()) return;
         this.filterKnownWorkspacesForActiveSession?.();
         this.updateWorkspaceBootstrapPrompt();
 
         await this.discoverPgOnboardingAnnouncements?.();
+        if (!ownsStartup()) return;
         await this.discoverPgWorkspaceSelfIndex?.();
+        if (!ownsStartup()) return;
         await this.loadRemoteWorkspaces();
+        if (!ownsStartup()) return;
         if (this.showWorkspaceAccessGate || this.prepareWorkspaceAccessGate?.()) {
           this.updateWorkspaceBootstrapPrompt();
           return;
@@ -1407,6 +1452,7 @@ export function createShellState(options = {}) {
         const restoreTarget = restoreWorkspaceSelection(this, { pgMode });
         if (restoreTarget) {
           await this.selectWorkspace(restoreTarget, { refresh: false, useCachedImmediately: false });
+          if (!ownsStartup()) return;
         } else if (pgMode) {
           this.prepareWorkspaceAccessGate?.();
         }
@@ -1415,21 +1461,31 @@ export function createShellState(options = {}) {
         if (this.selectedWorkspaceKey && this.localWorkspaceCoreLoadedForKey !== this.selectedWorkspaceKey) return;
 
         await this.persistWorkspaceSettings();
+        if (!ownsStartup()) return;
 
         if (this.selectedWorkspaceKey) {
           await this.bootstrapSelectedWorkspace({ runAccessPrune: true });
+          if (!ownsStartup()) return;
         }
         this.updateWorkspaceBootstrapPrompt();
-        if (!await this.resumeNewUserOnboarding?.() && !this.showWorkspaceAccessGate && (!this.backendUrl || (!this.selectedWorkspaceKey && !this.showWorkspaceBootstrapModal))) {
+        const resumedOnboarding = await this.resumeNewUserOnboarding?.();
+        if (!ownsStartup()) return;
+        if (!resumedOnboarding && !this.showWorkspaceAccessGate && (!this.backendUrl || (!this.selectedWorkspaceKey && !this.showWorkspaceBootstrapModal))) {
           this.openConnectModal();
         }
         this.ensureBackgroundSync(true);
       } catch (error) {
         console.error('Login failed:', error);
         this.loginError = error.message || 'Login failed.';
+        startupOutcome = 'failed';
       } finally {
         this.isLoggingIn = false;
+        settleWorkspaceStartup(this, startupToken, startupOutcome);
       }
+    },
+
+    isWorkspaceStartupPending() {
+      return isWorkspaceStartupPending(this);
     },
 
     async logout() {

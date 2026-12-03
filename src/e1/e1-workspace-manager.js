@@ -19,6 +19,7 @@ import { createWorkspaceDb, getCurrentWorkspaceDbKey, hasWorkspaceDb } from '../
 import { createTowerPgWorkspaceMember } from '../tower-command-intents.js';
 import { resolveTowerPgWorkspaceContext } from '../pg-workspace-context.js';
 import { FLIGHT_DECK_PG_APP_NPUB } from '../app-identity.js';
+import { isWorkspaceStartupPending } from '../workspace-startup-readiness.js';
 import { getE1KeyStore, isE1PilotEnabled } from './gate.js';
 import {
   acceptE1Invite,
@@ -66,6 +67,8 @@ const E1_UNSUPPORTED_ACTIONS = Object.freeze({
   search: 'Server search',
   rename: 'Renaming',
 });
+
+const E1_STARTUP_PENDING_MESSAGE = 'The workspace is still loading. Check access again once it has finished.';
 
 // The verification markers e1RowAttrs may produce; syncE1RowAttrs sets or removes exactly these.
 const E1_ROW_MARKERS = Object.freeze(['data-record-id', 'data-e1-state', 'data-author-npub', 'data-creator-npub', 'data-creator-verified']);
@@ -301,6 +304,12 @@ export const e1WorkspaceManagerMixin = {
    * or for the workspace of a pending invite link.
    */
   async syncE1Access() {
+    // Startup re-selects the workspace, which aborts a full sync begun before it; wait for it to settle.
+    // Refusing (rather than awaiting startup) cannot deadlock a startup flow and leaves no hidden pending action.
+    if (isWorkspaceStartupPending(this)) {
+      this.e1PanelError = E1_STARTUP_PENDING_MESSAGE;
+      return null;
+    }
     return this.e1Run('Check access', async () => {
       const join = this.e1JoinToken;
       const selected = this.e1Context();

@@ -135,7 +135,7 @@
   <link rel="icon" type="image/png" sizes="16x16" href="/ambulando/passage-16.png" />
   <title>Ambulando</title>
 </head>
-<body x-data x-init="$store.chat.init()" x-cloak>
+<body x-data x-init="$store.chat.init()" x-cloak :data-workspace-startup="$store.chat.workspaceStartup.state" :data-workspace-startup-outcome="$store.chat.workspaceStartup.outcome" :data-workspace-startup-workspace-id="$store.chat.workspaceStartup.workspaceId">
   <template x-if="$store.chat.scopeDeleteConfirmation">
     <div
       class="modal-overlay scope-delete-confirm-overlay"
@@ -326,7 +326,7 @@
           <p class="access-alert access-alert-error" role="alert" x-show="$store.chat.e1PanelError" x-text="$store.chat.e1PanelError"></p>
           <div class="access-inline-row">
             <button type="button" class="btn-primary btn-compact" x-show="$store.chat.e1JoinState === 'ready'" :disabled="$store.chat.e1PanelBusy || !$store.chat.session?.npub" @click="$store.chat.acceptE1InviteFromLink()" data-testid="e1-accept-invite">Accept invite</button>
-            <button type="button" class="btn-secondary btn-compact" x-show="$store.chat.e1JoinState === 'waiting_for_access'" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.syncE1Access()" data-testid="e1-check-access">Check access</button>
+            <button type="button" class="btn-secondary btn-compact" x-show="$store.chat.e1JoinState === 'waiting_for_access'" :disabled="$store.chat.e1PanelBusy || $store.chat.isWorkspaceStartupPending()" @click="$store.chat.syncE1Access()" data-testid="e1-check-access">Check access</button>
             <button type="button" class="btn-secondary btn-compact" @click="$store.chat.e1JoinToken = null; $store.chat.e1JoinState = ''">Dismiss</button>
           </div>
         </div>
@@ -10025,8 +10025,9 @@
                 <p class="access-alert" role="status" data-testid="e1-pending-change" x-show="$store.chat.e1CurrentStatus?.pending_candidate_id">A key change was not confirmed by the server. It is kept on this device; retry it before making other key changes.</p>
                 <p class="access-alert access-alert-error" role="alert" x-show="$store.chat.e1PanelError" x-text="$store.chat.e1PanelError"></p>
                 <p class="access-alert access-alert-success" role="status" data-testid="e1-notice" x-show="$store.chat.e1PanelNotice" x-text="$store.chat.e1PanelNotice"></p>
+                <p class="access-help" role="status" data-testid="e1-startup-pending" x-show="$store.chat.isWorkspaceStartupPending()">The workspace is still loading. Check access is available once it has finished.</p>
                 <div class="access-inline-row">
-                  <button type="button" class="btn-secondary btn-compact" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.syncE1Access()" data-testid="e1-sync">Check access</button>
+                  <button type="button" class="btn-secondary btn-compact" :disabled="$store.chat.e1PanelBusy || $store.chat.isWorkspaceStartupPending()" @click="$store.chat.syncE1Access()" data-testid="e1-sync">Check access</button>
                   <button type="button" class="btn-secondary btn-compact" x-show="$store.chat.e1CurrentStatus?.state === 'locked'" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.unlockE1Workspaces()" data-testid="e1-unlock">Unlock</button>
                   <button type="button" class="btn-secondary btn-compact" x-show="$store.chat.e1CurrentStatus?.state === 'unlocked'" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.lockE1Workspaces()" data-testid="e1-lock">Lock on this device</button>
                   <button type="button" class="btn-secondary btn-compact" x-show="$store.chat.e1CurrentStatus?.state === 'unlocked' && $store.chat.canAdminWorkspace" :disabled="$store.chat.e1PanelBusy" @click="$store.chat.previewE1KeyRotation()" data-testid="e1-rotate">Rotate key…</button>
@@ -12283,6 +12284,8 @@
         <template x-for="(result, idx) in $store.chat.mentionResults" :key="result.type + ':' + result.id">
           <li
             class="mention-result-item"
+            :data-mention-type="result.type"
+            :data-mention-id="result.id"
             :class="{ 'mention-result-active': idx === $store.chat.mentionSelectedIndex }"
             @click="$store.chat.selectMention(result)"
             @mouseenter="$store.chat.mentionSelectedIndex = idx"

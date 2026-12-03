@@ -6225,6 +6225,13 @@
       "label": "Stable encrypted document list row identity",
       "notes": [],
       "noUserVisibleChanges": true
+    },
+    {
+      "buildNumber": 2804,
+      "label": "Check access waits for the workspace to load",
+      "notes": [
+        "In an encrypted workspace, Check access is unavailable for the first moments while the workspace is still loading, instead of failing with a sync error."
+      ]
     }
   ]
 }

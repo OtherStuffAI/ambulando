@@ -600,6 +600,14 @@ Other hooks:
 
 - `e1-verify-failed`, `e1-stale-instruction` and `e1-ask-again` in message rows;
 - `e1-composer-locked`;
+- mention picker: each `.mention-result-item` carries its existing result type and id as `data-mention-type` and `data-mention-id` (for a person or agent, the full npub), so a result can be chosen by identity rather than by its display label. These are identity only. Rendered mention links and composer pills use the same attribute names, so select picker rows through `.mention-result-item`;
+- startup readiness: `<body>` carries `data-workspace-startup` (`idle`, `pending` or `settled`), `data-workspace-startup-outcome` and `data-workspace-startup-workspace-id`.
+  - It is `pending` from session restore (or an interactive login) until the deferred remote workspace list, the restored re-selection and its bootstrap finish. Re-selecting bumps the selection generation, which aborts a Tower load begun before it.
+  - `settled` means finished, not succeeded. The outcome is `workspace-loaded`, `workspace-unavailable`, `no-workspace`, `access-gate`, `signed-out` or `failed`; none of them says anything about keys.
+  - The settled record (outcome, workspace id) describes how that startup phase ended and is not updated afterwards. A later Connect, workspace switch or encrypted-workspace creation is not a startup phase. Before Check access, wait until `data-workspace-startup` is not `pending`, then check the active `e1-access-card[data-workspace-id]` and that `e1-sync` is enabled. Do not wait for a startup outcome or startup workspace id.
+  - A later init, login or logout supersedes a pending phase. After each await, a superseded init or login stops before it selects, opens the access gate or Connect, bootstraps or starts background sync, and its completion is ignored. A call already in progress when it is superseded still finishes. Logout returns it to `idle`.
+  - Both Check access buttons (`e1-sync`, `e1-check-access`) are disabled while pending and `e1-startup-pending` explains why. Calling `syncE1Access` while pending refuses without a request.
+  - Other manual sync and refresh actions are not gated.
 - `member-remove[data-member-npub]`;
 - `global-search-input` (command palette), opened with `command-palette-open`;
 - navigation: `manage-workspace-open` (avatar menu and sidebar) → `settings-tab-encryption`;
