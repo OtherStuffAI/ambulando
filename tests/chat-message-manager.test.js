@@ -5753,6 +5753,31 @@ it.each([false, true, 'create', 'create-explicit'])('retains the real signed com
   }
 });
 
+it.each([false, true])('a retry keeps the encrypted re-seal history of a superseded message (reply=%s)', async reply => {
+  const key = `chat-e1-superseded-retry-${reply}`;
+  await openWorkspaceDb(key).open(); await clearRuntimeData();
+  isTowerPgBackendMode.mockReturnValue(true);
+  const superseded = { thread_uuid: 'original-thread', attempts: [{ m_event_id: 'a'.repeat(64), operation_uuid: 'op-1' }] };
+  const root = { record_id: 'root', channel_id: 'channel', pg_thread_id: 'original-thread', parent_message_id: null, body: 'Root', sync_status: 'synced', pg_backend: true };
+  const failed = { record_id: 'failed', pg_client_request_id: 'failed', channel_id: 'channel', body: 'Kept', sender_npub: 'npub1viewer',
+    pg_backend: true, pg_workspace_id: 'workspace-1', sync_status: 'failed', record_state: 'active', pg_create_command: null, pg_e1_superseded: superseded,
+    ...(reply ? { parent_message_id: 'root', pg_thread_id: 'original-thread', thread_id: 'original-thread' } : {}) };
+  if (reply) await upsertMessage(root);
+  await upsertMessage(failed);
+  const seen = [];
+  createTowerPgMessageFromLocal.mockImplementation(async (_store, row) => {
+    seen.push({ passed: row.pg_e1_superseded, durable: (await getMessageById(row.record_id)).pg_e1_superseded });
+    throw new Error('still offline');
+  });
+  const s = createStore({ session: { npub: 'npub1viewer' }, currentWorkspace: { workspaceId: 'workspace-1' }, currentWorkspaceKey: key,
+    channels: [{ record_id: 'channel' }], selectedChannelId: 'channel', messages: reply ? [root, failed] : [failed], activeThreadId: reply ? 'root' : null });
+  try {
+    await s.resendFailedMessage('failed');
+    expect(seen).toEqual([{ passed: superseded, durable: superseded }]);
+    expect((await getMessageById('failed')).pg_e1_superseded).toEqual(superseded);
+  } finally { await deleteWorkspaceDb(key); }
+});
+
 it('does not rebuild a rendered failed command after canonical acknowledgement removed its durable row', async () => {
   const key = 'chat-stale-rendered-retry';
   await openWorkspaceDb(key).open(); await clearRuntimeData();

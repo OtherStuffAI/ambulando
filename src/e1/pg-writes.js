@@ -139,6 +139,7 @@ export async function buildE1MessageCommand({ store, message, identity, threadId
   // A re-encryption after a definite stale_epoch keeps the same record and thread ids,
   // so a late-landing earlier attempt can only collide (record_id_conflict), never duplicate.
   const superseded = message.pg_e1_superseded || {};
+  const supersededAttempts = Array.isArray(superseded.attempts) ? superseded.attempts : [];
   const threadUuid = threadId || superseded.thread_uuid || crypto.randomUUID();
   return withRefusals(identity.workspaceId, async () => {
     const sealed = await sealE1Write({
@@ -175,7 +176,10 @@ export async function buildE1MessageCommand({ store, message, identity, threadId
         plaintext_sha256: await sha256Hex(PAYLOAD_CODECS.message.encode(payload)),
         recipients: sealed.recipients,
         i_event: null,
-        superseded_attempts: Array.isArray(superseded.attempts) ? superseded.attempts : [],
+        // Content re-sealed after the workspace key changed never carries an agent
+        // instruction automatically: only an explicit Ask again may sign one.
+        instruction_withheld: supersededAttempts.length > 0 && sealed.recipients.length > 0,
+        superseded_attempts: supersededAttempts,
       },
     };
   });
@@ -197,7 +201,8 @@ export async function validateE1MessageCommand(command, { message, identity, thr
       : (h.thread_mode !== 'root' || h.thread_uuid !== local.thread_uuid || payload.create_thread !== true || payload.thread_id))
     || local.plaintext_sha256 !== currentDigest
     || payload.e1.i_event !== undefined
-    || !Array.isArray(local.recipients)) {
+    || !Array.isArray(local.recipients)
+    || (local.instruction_withheld && local.i_event)) {
     throw new Error('Saved message command differs from its original message. Recovery is required.');
   }
   if (local.i_event) assertInstructionBindsCommand(local.i_event, payload.e1.m_event, manifest, local.recipients);
@@ -219,7 +224,7 @@ function assertInstructionBindsCommand(iEvent, mEvent, manifest, recipients) {
  */
 export async function ensureE1MessageInstruction(command, { signer, persist = async (next) => next }) {
   const local = command.e1 || {};
-  if (!local.recipients?.length || local.i_event) return command;
+  if (!local.recipients?.length || local.i_event || local.instruction_withheld) return command;
   const payload = JSON.parse(command.json);
   const iEvent = await signE1Instruction({ mEvent: payload.e1.m_event, recipients: local.recipients, signer });
   const next = { ...command, e1: { ...local, i_event: iEvent } };
@@ -261,6 +266,47 @@ export async function buildE1InstructionResend({ row, keyring, signer, nowSecond
     parentInstructionUuid: instruction.instruction_uuid,
     currentPolicyGeneration: String(active.policy_generation),
   });
+}
+
+/**
+ * Explicit same-author Ask again for an instruction this device withheld after
+ * re-sealing the message under a changed workspace key. No instruction was ever
+ * admitted for this M, so this is Tower's deferred initial I (empty parent,
+ * `I[17] == M.H[11]`), valid only while the verified active generation still
+ * equals the generation M was sealed under.
+ */
+export function assertE1DeferredInstructionRow({ row, withheld, signer }) {
+  if (row?.e1_instruction?.state !== 'withheld' || !withheld) {
+    throw new E1Refusal(E1_ERROR_CODES.INSTRUCTION_STALE, 'Only an agent request this device held back can be asked again.');
+  }
+  if (row.e1_state !== 'decrypted' || !row.pg_e1?.m_event || row.pg_e1.m_event.id !== withheld.m_event_id) {
+    throw new E1Refusal(E1_ERROR_CODES.INVALID_E1_ENVELOPE, 'Refresh this message before asking the agent again.');
+  }
+  const manifest = verifyWriteManifestEvent(row.pg_e1.m_event);
+  if (manifest.author_pubkey !== signer.pubkeyHex || withheld.author_pubkey !== signer.pubkeyHex) {
+    throw new E1Refusal(E1_ERROR_CODES.UNSUPPORTED_CRYPTO_CAPABILITY, 'Only the author can ask the agent again.');
+  }
+  // A persisted request must be the initial I over exactly this M (retries resend its bytes).
+  if (withheld.i_event) {
+    let instruction;
+    try {
+      instruction = verifyInstructionEvent(withheld.i_event, { writeEvent: row.pg_e1.m_event, writeManifest: manifest });
+    } catch {
+      instruction = null;
+    }
+    if (!instruction || instruction.parent_instruction_uuid !== '' || instruction.author_pubkey !== signer.pubkeyHex) {
+      throw new Error('The saved agent request differs from its message. Recovery is required.');
+    }
+  }
+  return manifest;
+}
+
+export async function buildE1DeferredInstruction({ row, withheld, signer, activeGeneration }) {
+  const manifest = assertE1DeferredInstructionRow({ row, withheld, signer });
+  if (String(activeGeneration) !== manifest.header.policy_generation) {
+    throw new E1Refusal(E1_ERROR_CODES.AUTHORITY_CHANGED, 'The workspace key changed again, so the agent cannot be asked about this message. Send your request as a new message.');
+  }
+  return signE1Instruction({ mEvent: row.pg_e1.m_event, recipients: withheld.recipients, signer });
 }
 
 // --- Tasks ----------------------------------------------------------------

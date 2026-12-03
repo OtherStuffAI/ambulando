@@ -11,7 +11,7 @@ import { runE1PassAfterMaterialization, resetE1WorkerPassForTests } from '../src
 import { lockE1Custody, purgeE1PlaintextForStoreSignOut } from '../src/e1/purge.js';
 import { reconcileE1InstructionReceipts } from '../src/e1/instruction-receipts.js';
 import { mapPgDocToLocal, mapPgMessageToLocal, mapPgTaskToLocal } from '../src/pg-read-hydrator.js';
-import { E1_ROW_STATES, e1RowStateNotice } from '../src/e1/errors.js';
+import { E1Refusal, E1_ROW_STATES, e1RowStateNotice } from '../src/e1/errors.js';
 
 const C = fixture.constants;
 const WS = C.workspace_uuid;
@@ -20,11 +20,17 @@ const CHANNEL = C.channel_uuid;
 const CANARY = 'CANARY-e1-9b1d-never-on-the-wire';
 const PLACEHOLDER = '[encrypted]';
 
-const runtime = vi.hoisted(() => ({ mode: { encrypted: false }, signer: null }));
+const runtime = vi.hoisted(() => ({ mode: { encrypted: false }, signer: null, refresh: null }));
 
+// The verified refresh (syncE1WorkspaceAccess, covered in e1-governance tests) is a local double:
+// by default it reports the device's verified active epoch; tests install a roll or a refusal.
 vi.mock('../src/e1/runtime.js', () => ({
   resolveE1WriteMode: vi.fn(async () => runtime.mode),
   getE1Signer: vi.fn(async () => runtime.signer),
+  refreshE1WriteAuthority: vi.fn(async (context, { keyring }) => {
+    if (runtime.refresh) await runtime.refresh(context, keyring);
+    return { status: await keyring.status(context.workspaceId), active: await keyring.getActiveEpoch(context.workspaceId) };
+  }),
 }));
 
 vi.mock('../src/api.js', () => ({
@@ -157,6 +163,7 @@ describe('E1 pilot through the existing Tower write adapter', () => {
     keyring = await keyStoreFor(author.pubkeyHex);
     runtime.mode = { encrypted: true, keyring };
     runtime.signer = author;
+    runtime.refresh = null;
   });
 
   it('sends encrypted messages with ciphertext only and keeps the plaintext locally', async () => {
@@ -486,6 +493,289 @@ describe('E1 pilot through the existing Tower write adapter', () => {
     api.createTowerPgChannelMessage.mockImplementation(async (_ws, _channel, body) => ({ message: serverEcho('message', body, { body: PLACEHOLDER }) }));
     const accepted = await adapter.createTowerPgMessageFromLocal(store(author), { record_id: crypto.randomUUID(), channel_id: CHANNEL, body: `${bot.mention} go` });
     expect(accepted.e1_instruction.state).toBe('unconfirmed');
+  });
+
+  // --- Key changed on another device while a message waited to send (WEB44) ---
+
+  // Tower's fences in order: policy generation CAS (authority_changed), then the active epoch
+  // (stale_epoch); author receipts answer lost acknowledgements.
+  function fakeRotatingServer() {
+    const stored = new Map();
+    const receipts = new Map();
+    const instructions = [];
+    let generation = 1;
+    const server = {
+      stored, instructions,
+      rollTo: (next) => { generation = next; },
+      post: async (_ws, _channel, body) => {
+        const manifest = verifyWriteManifestEvent(body.e1.m_event);
+        if (body.expected_policy_generation !== generation) throw Object.assign(new Error('workspace encryption policy changed or writes are paused'), { status: 409, code: 'authority_changed' });
+        if (manifest.header.policy_generation !== String(generation)) throw Object.assign(new Error('stale'), { status: 409, code: 'stale_epoch' });
+        if (stored.has(manifest.header.record_uuid)) throw Object.assign(new Error('conflict'), { status: 409, code: 'record_id_conflict' });
+        const message = serverEcho('message', body, { body: PLACEHOLDER, thread_id: manifest.header.thread_uuid });
+        stored.set(message.id, message);
+        const content = { status: 'accepted', operation_uuid: manifest.operation_uuid, m_event_id: body.e1.m_event.id, record_uuid: message.id };
+        receipts.set(manifest.operation_uuid, content);
+        let instruction = null;
+        if (body.e1.i_event) {
+          const parsed = parseInstructionEvent(body.e1.i_event);
+          instruction = { status: 'admitted', instruction_uuid: parsed.instruction_uuid, i_event_id: body.e1.i_event.id, m_event_id: body.e1.m_event.id };
+          instructions.push(instruction);
+        }
+        return { message, e1_receipts: { content, instruction } };
+      },
+      submitInstruction: async (_ws, body) => {
+        const parsed = parseInstructionEvent(body.i_event);
+        const replay = instructions.find((entry) => entry.i_event_id === body.i_event.id);
+        if (replay) return { instruction: { ...replay, replayed: true } };
+        if (body.expected_policy_generation !== generation) throw Object.assign(new Error('workspace encryption policy changed or writes are paused'), { status: 409, code: 'authority_changed' });
+        if (instructions.some((entry) => entry.m_event_id === parsed.m_event_id)) throw Object.assign(new Error('already'), { status: 409, code: 'idempotency_conflict' });
+        const instruction = { status: 'admitted', instruction_uuid: parsed.instruction_uuid, i_event_id: body.i_event.id, m_event_id: parsed.m_event_id };
+        instructions.push(instruction);
+        return { instruction };
+      },
+      receipt: async (_ws, operationUuid) => {
+        const content = receipts.get(operationUuid);
+        if (!content) throw Object.assign(new Error('missing'), { status: 404 });
+        return { content_receipt: content, instruction_receipt: instructions.find((entry) => entry.m_event_id === content.m_event_id) || null };
+      },
+      get: async (_ws, id) => ({ message: stored.get(id) }),
+    };
+    api.createTowerPgChannelMessage.mockImplementation(server.post);
+    api.submitTowerPgE1Instruction.mockImplementation(server.submitInstruction);
+    api.getTowerPgE1Receipt.mockImplementation(server.receipt);
+    api.getTowerPgMessage.mockImplementation(server.get);
+    return server;
+  }
+
+  // Offline compose at generation 1, then another device rolls the key (generation 2) and this device
+  // reconnects: the first delivery attempt is definitely refused by the generation fence.
+  async function composeThenRollElsewhere(db, server, body) {
+    const pending = pendingMessage(body);
+    await db.chat_messages.put(pending);
+    api.createTowerPgChannelMessage.mockImplementationOnce(async () => { throw Object.assign(new Error('offline'), { status: 0 }); });
+    await expect(adapter.createTowerPgMessageFromLocal(store(author), pending)).rejects.toThrow('offline');
+    server.rollTo(2);
+    return pending;
+  }
+
+  const sentBodies = () => api.createTowerPgChannelMessage.mock.calls.map((call) => call[2]);
+  const retryFromRow = async (db, pending) => adapter.createTowerPgMessageFromLocal(store(author), { ...pending, ...(await db.chat_messages.get(pending.record_id)) });
+
+  it('after another device rolls the key, the kept message is re-sealed once under the new key and its agent request is held back', async () => {
+    const db = openWorkspaceDb(`e1-roll-elsewhere-${dbCounter++}`);
+    await db.open();
+    const server = fakeRotatingServer();
+    const bot = agent();
+    const pending = await composeThenRollElsewhere(db, server, `${bot.mention} summarise ${CANARY}`);
+    const original = sentBodies()[0];
+    expect(original.e1.i_event).toBeDefined();
+    runtime.refresh = (_context, custody) => rotateCustody(custody, WS, ISSUER);
+
+    await expect(adapter.createTowerPgMessageFromLocal(store(author), pending)).rejects.toMatchObject({ code: 'stale_epoch', preserveDraft: true });
+    const kept = await db.chat_messages.get(pending.record_id);
+    expect(kept.body).toBe(`${bot.mention} summarise ${CANARY}`);
+    expect(kept.pg_create_command).toBeNull();
+    const firstM = verifyWriteManifestEvent(original.e1.m_event);
+    expect(kept.pg_e1_superseded.attempts).toEqual([{ m_event_id: original.e1.m_event.id, operation_uuid: firstM.operation_uuid }]);
+
+    const accepted = await retryFromRow(db, pending);
+    const resealed = sentBodies().at(-1);
+    const m2 = verifyWriteManifestEvent(resealed.e1.m_event);
+    expect(resealed.expected_policy_generation).toBe(2);
+    expect(m2.header).toMatchObject({ epoch: '2', policy_generation: '2', record_uuid: pending.record_id, thread_uuid: firstM.header.thread_uuid });
+    // Content only: no instruction is signed or sent with the re-sealed message, and the old I never runs.
+    expect(resealed.e1.i_event).toBeUndefined();
+    expect(server.instructions).toEqual([]);
+    expect(server.stored.size).toBe(1);
+    expect(allRequestText()).not.toContain(CANARY);
+    expect(accepted).toMatchObject({ e1_state: 'decrypted', body: `${bot.mention} summarise ${CANARY}` });
+    expect(accepted.e1_instruction).toEqual({ state: 'withheld', m_event_id: resealed.e1.m_event.id, recipients: [['agent', bot.pubkeyHex, 'explicit_mention', '']] });
+    // Local and distinct from a server receipt: nothing claims an instruction id.
+    expect(accepted.e1_instruction.i_event_id).toBeUndefined();
+    const record = (await db.sync_state.get(`e1-withheld-instruction:${pending.record_id}`)).value;
+    expect(record).toMatchObject({ m_event_id: resealed.e1.m_event.id, author_pubkey: author.pubkeyHex, i_event: null });
+  });
+
+  it('an ordinary message without an agent mention is re-sealed transparently with no notice', async () => {
+    const db = openWorkspaceDb(`e1-roll-plain-${dbCounter++}`);
+    await db.open();
+    const server = fakeRotatingServer();
+    const pending = await composeThenRollElsewhere(db, server, `Plain ${CANARY}`);
+    runtime.refresh = (_context, custody) => rotateCustody(custody, WS, ISSUER);
+    await expect(adapter.createTowerPgMessageFromLocal(store(author), pending)).rejects.toMatchObject({ code: 'stale_epoch' });
+    const accepted = await retryFromRow(db, pending);
+    expect(verifyWriteManifestEvent(sentBodies().at(-1).e1.m_event).header.epoch).toBe('2');
+    expect(accepted.e1_instruction).toBeNull();
+    expect(await db.sync_state.get(`e1-withheld-instruction:${pending.record_id}`)).toBeUndefined();
+  });
+
+  it('an original attempt accepted with a lost acknowledgement is adopted: no refresh, re-seal or second instruction', async () => {
+    const db = openWorkspaceDb(`e1-roll-lostack-${dbCounter++}`);
+    await db.open();
+    const server = fakeRotatingServer();
+    const bot = agent();
+    const pending = pendingMessage(`${bot.mention} go ${CANARY}`);
+    await db.chat_messages.put(pending);
+    api.createTowerPgChannelMessage.mockImplementationOnce(async (...args) => {
+      await server.post(...args);
+      throw Object.assign(new Error('network'), { status: 0 });
+    });
+    await expect(adapter.createTowerPgMessageFromLocal(store(author), pending)).rejects.toThrow('network');
+    server.rollTo(2);
+    const refresh = vi.fn();
+    runtime.refresh = refresh;
+    const accepted = await adapter.createTowerPgMessageFromLocal(store(author), pending);
+    expect(sentBodies()).toHaveLength(2);
+    expect(JSON.stringify(sentBodies()[1])).toBe(JSON.stringify(sentBodies()[0]));
+    expect(refresh).not.toHaveBeenCalled();
+    expect(server.stored.size).toBe(1);
+    expect(server.instructions).toHaveLength(1);
+    expect(accepted.e1_instruction).toMatchObject({ state: 'admitted', i_event_id: sentBodies()[0].e1.i_event.id });
+  });
+
+  it('Ask again signs exactly one initial instruction at the current generation, persisted before sending and retried byte-identically', async () => {
+    const db = openWorkspaceDb(`e1-roll-ask-${dbCounter++}`);
+    await db.open();
+    const server = fakeRotatingServer();
+    const bot = agent();
+    const pending = await composeThenRollElsewhere(db, server, `${bot.mention} please ${CANARY}`);
+    runtime.refresh = (_context, custody) => rotateCustody(custody, WS, ISSUER);
+    await expect(adapter.createTowerPgMessageFromLocal(store(author), pending)).rejects.toMatchObject({ code: 'stale_epoch' });
+    runtime.refresh = null;
+    const accepted = await retryFromRow(db, pending);
+    const row = { ...accepted, pg_workspace_id: WS };
+
+    // Lost response on the first Ask again: the I was persisted before transmission.
+    api.submitTowerPgE1Instruction.mockImplementationOnce(async (...args) => {
+      await server.submitInstruction(...args);
+      throw Object.assign(new Error('network'), { status: 0 });
+    });
+    await expect(adapter.resendTowerPgMessageInstructionFromLocal(store(author), row, { db })).rejects.toThrow('network');
+    const persisted = (await db.sync_state.get(`e1-withheld-instruction:${pending.record_id}`)).value.i_event;
+    const [, firstInput] = api.submitTowerPgE1Instruction.mock.calls[0];
+    expect(firstInput.i_event.id).toBe(persisted.id);
+    const instruction = verifyInstructionEvent(firstInput.i_event, { writeEvent: accepted.pg_e1.m_event });
+    expect(instruction).toMatchObject({ parent_instruction_uuid: '', policy_generation: '2', author_pubkey: author.pubkeyHex });
+    expect(firstInput.expected_policy_generation).toBe(2);
+
+    const asked = await adapter.resendTowerPgMessageInstructionFromLocal(store(author), row, { db });
+    const [, secondInput] = api.submitTowerPgE1Instruction.mock.calls[1];
+    expect(JSON.stringify(secondInput)).toBe(JSON.stringify(firstInput));
+    expect(server.instructions).toHaveLength(1);
+    expect(asked.e1_instruction).toMatchObject({ state: 'admitted', i_event_id: persisted.id });
+  });
+
+  it('if the key changes again before Ask again, nothing is signed or sent and the message stays held back', async () => {
+    const db = openWorkspaceDb(`e1-roll-again-${dbCounter++}`);
+    await db.open();
+    const server = fakeRotatingServer();
+    const bot = agent();
+    const pending = await composeThenRollElsewhere(db, server, `${bot.mention} later ${CANARY}`);
+    runtime.refresh = (_context, custody) => rotateCustody(custody, WS, ISSUER);
+    await expect(adapter.createTowerPgMessageFromLocal(store(author), pending)).rejects.toMatchObject({ code: 'stale_epoch' });
+    runtime.refresh = null;
+    const accepted = await retryFromRow(db, pending);
+    server.rollTo(3);
+    runtime.refresh = (_context, custody) => rotateCustody(custody, WS, ISSUER, { membershipRevision: 2 });
+    await expect(adapter.resendTowerPgMessageInstructionFromLocal(store(author), { ...accepted, pg_workspace_id: WS }, { db }))
+      .rejects.toMatchObject({ code: 'authority_changed', message: expect.stringMatching(/Send your request as a new message/) });
+    expect(api.submitTowerPgE1Instruction).not.toHaveBeenCalled();
+    expect((await db.sync_state.get(`e1-withheld-instruction:${pending.record_id}`)).value.i_event).toBeNull();
+    // Ask again is only for this device's held-back state on the author's own verified row.
+    const other = makeSigner();
+    runtime.signer = other;
+    await expect(adapter.resendTowerPgMessageInstructionFromLocal(store(other), { ...accepted, pg_workspace_id: WS }, { db })).rejects.toThrow();
+    expect(api.submitTowerPgE1Instruction).not.toHaveBeenCalled();
+  });
+
+  it('paused, fenced, removed, rolled-back, unchanged or keyless states keep the frozen message and never fall back', async () => {
+    const db = openWorkspaceDb(`e1-roll-refuse-${dbCounter++}`);
+    await db.open();
+    const server = fakeRotatingServer();
+    const bot = agent();
+    const pending = await composeThenRollElsewhere(db, server, `${bot.mention} wait ${CANARY}`);
+    const frozen = (await db.chat_messages.get(pending.record_id)).pg_create_command;
+    const refusals = [
+      () => { throw new E1Refusal('authority_changed', 'This encrypted workspace is paused until a key holder rotates its key. Your draft has been kept.'); },
+      () => { throw new E1Refusal('missing_epoch_key', 'This device does not hold the new workspace key yet. Your draft has been kept.'); },
+      () => { throw new E1Refusal('stale_epoch', 'The server is behind the workspace state this device has verified. Writes stay paused.', { security_alert: true }); },
+    ];
+    for (const refusal of refusals) {
+      runtime.refresh = refusal;
+      await expect(adapter.createTowerPgMessageFromLocal(store(author), pending)).rejects.toMatchObject({ preserveDraft: true });
+    }
+    // A verified refresh that shows no newer generation keeps today's refusal.
+    runtime.refresh = null;
+    await expect(adapter.createTowerPgMessageFromLocal(store(author), pending)).rejects.toMatchObject({ code: 'authority_changed' });
+    const row = await db.chat_messages.get(pending.record_id);
+    expect(row.pg_create_command).toEqual(frozen);
+    expect(row.pg_e1_superseded).toBeUndefined();
+    expect(row.body).toBe(`${bot.mention} wait ${CANARY}`);
+    expect(sentBodies().every((body) => JSON.stringify(body) === JSON.stringify(sentBodies()[0]))).toBe(true);
+    expect(server.stored.size).toBe(0);
+  });
+
+  it('a workspace or account switch during the refresh stops the send and keeps the draft', async () => {
+    const db = openWorkspaceDb(`e1-roll-switch-${dbCounter++}`);
+    await db.open();
+    const server = fakeRotatingServer();
+    const bot = agent();
+    const pending = await composeThenRollElsewhere(db, server, `${bot.mention} switch ${CANARY}`);
+    const frozen = (await db.chat_messages.get(pending.record_id)).pg_create_command;
+    const s = store(author);
+    runtime.refresh = async (_context, custody) => {
+      await rotateCustody(custody, WS, ISSUER);
+      s.session = { npub: makeSigner().npub };
+    };
+    await expect(adapter.createTowerPgMessageFromLocal(s, pending)).rejects.toThrow(/Workspace changed/);
+    const row = await db.chat_messages.get(pending.record_id);
+    expect(row.pg_create_command).toEqual(frozen);
+    expect(row.body).toBe(`${bot.mention} switch ${CANARY}`);
+    expect(sentBodies()).toHaveLength(2);
+  });
+
+  it('a stale_epoch re-seal never re-signs the agent request either', async () => {
+    const db = openWorkspaceDb(`e1-stale-withheld-${dbCounter++}`);
+    await db.open();
+    const server = fakeRotatingServer();
+    const bot = agent();
+    const pending = pendingMessage(`${bot.mention} stale ${CANARY}`);
+    await db.chat_messages.put(pending);
+    // Generation unchanged but the epoch moved (e.g. this device already refreshed its fence).
+    api.createTowerPgChannelMessage.mockImplementationOnce(async () => { throw Object.assign(new Error('stale'), { status: 409, code: 'stale_epoch' }); });
+    await expect(adapter.createTowerPgMessageFromLocal(store(author), pending)).rejects.toMatchObject({ code: 'stale_epoch' });
+    await rotateCustody(keyring, WS, ISSUER);
+    server.rollTo(2);
+    const accepted = await retryFromRow(db, pending);
+    expect(sentBodies().at(-1).e1.i_event).toBeUndefined();
+    expect(server.instructions).toEqual([]);
+    expect(accepted.e1_instruction.state).toBe('withheld');
+  });
+
+  it('a resynced row restores the held-back state for its author from the local record, never as a server outcome', async () => {
+    const db = openWorkspaceDb(`e1-roll-resync-${dbCounter++}`);
+    await db.open();
+    const server = fakeRotatingServer();
+    const bot = agent();
+    const pending = await composeThenRollElsewhere(db, server, `${bot.mention} resync ${CANARY}`);
+    runtime.refresh = (_context, custody) => rotateCustody(custody, WS, ISSUER);
+    await expect(adapter.createTowerPgMessageFromLocal(store(author), pending)).rejects.toMatchObject({ code: 'stale_epoch' });
+    await retryFromRow(db, pending);
+    const stored = server.stored.get(pending.record_id);
+    const threadById = new Map([[stored.thread_id, { id: stored.thread_id, source_message_id: stored.id }]]);
+    await db.chat_messages.put(mapPgMessageToLocal(stored, { threadById }));
+    await runE1DecryptPass({ db, keyring, workspaceId: WS, readerHex: author.pubkeyHex });
+    expect(await db.chat_messages.get(stored.id)).toMatchObject({ e1_instruction: null, e1_instruction_lookup: 'pending' });
+    await primeE1Expectations(author.npub, { store: keyring });
+    expect(await reconcileE1InstructionReceipts(store(author), { getReceipt: (op) => server.receipt(WS, op), db })).toBe(1);
+    expect((await db.chat_messages.get(stored.id)).e1_instruction).toMatchObject({ state: 'withheld', m_event_id: stored.metadata.e1.m_event.id });
+    // After an admitted Ask again, the server receipt wins over the local record.
+    runtime.refresh = null;
+    await adapter.resendTowerPgMessageInstructionFromLocal(store(author), { ...(await db.chat_messages.get(stored.id)), pg_workspace_id: WS }, { db });
+    await db.chat_messages.update(stored.id, { e1_instruction: null, e1_instruction_lookup: 'pending' });
+    await reconcileE1InstructionReceipts(store(author), { getReceipt: (op) => server.receipt(WS, op), db });
+    expect((await db.chat_messages.get(stored.id)).e1_instruction.state).toBe('admitted');
   });
 
   it('refuses without a held key and never falls back to plaintext', async () => {

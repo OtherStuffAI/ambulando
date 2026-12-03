@@ -3,6 +3,7 @@ import { getWorkspaceDb } from '../db.js';
 import { resolveTowerPgWorkspaceContext } from '../pg-workspace-context.js';
 import { explicitMentionRecipients } from './content.js';
 import { verifyWriteManifestEvent } from './sdk.js';
+import { readWithheldInstruction, withheldInstructionState } from './withheld-instructions.js';
 import { isE1WorkspaceExpectedSync, sessionIdentityHex } from './workspace-mode.js';
 
 const INSTRUCTION_STATES = Object.freeze({ admitted: 'admitted', instruction_stale: 'stale' });
@@ -52,6 +53,11 @@ export async function reconcileE1InstructionReceipts(store, { limit = 20, getRec
     const content = receipt?.content_receipt;
     const instruction = content?.m_event_id === mEvent.id ? receipt?.instruction_receipt : null;
     const state = instruction && instruction.m_event_id === mEvent.id ? INSTRUCTION_STATES[instruction.status] : null;
+    // No server instruction for this M: an instruction this device deliberately held back
+    // (after a key change) is shown as such, never as a server outcome.
+    const withheld = state || content?.m_event_id !== mEvent.id ? null : await readWithheldInstruction(workspaceDb, {
+      workspaceId: context.workspaceId, recordId: row.record_id, mEventId: mEvent.id, authorPubkey: readerHex,
+    });
     const patch = {
       e1_instruction_lookup: null,
       e1_instruction: state ? {
@@ -59,7 +65,7 @@ export async function reconcileE1InstructionReceipts(store, { limit = 20, getRec
         instruction_uuid: String(instruction.instruction_uuid || ''),
         i_event_id: String(instruction.i_event_id || ''),
         recipients: explicitMentionRecipients(row.body),
-      } : null,
+      } : withheldInstructionState(withheld),
     };
     await workspaceDb.transaction('rw', workspaceDb.chat_messages, async () => {
       const current = await workspaceDb.chat_messages.get(row.record_id);

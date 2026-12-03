@@ -327,7 +327,9 @@ const QUALIFIED_WORKSPACE_ROUTES = Object.freeze([
   route('PATCH', `/tasks/${SEG}`, e1RecordRoute('task', 'update'), [FIELD.uuid]),
   route('POST', `/channels/${SEG}/docs`, e1RecordRoute('document', 'create'), [FIELD.uuid]),
   route('PATCH', `/docs/${SEG}`, e1RecordRoute('document', 'update'), [FIELD.uuid]),
-  // Explicit same-author resend after a terminal instruction_stale (the only standalone I this client sends).
+  // Explicit same-author standalone I: a resend after a terminal instruction_stale (parent-bound), or
+  // Ask again for an instruction this device held back after a key change (Tower's deferred initial I,
+  // empty parent; Tower admits it only while the message has no prior instruction).
   route('POST', '/encryption/instructions', (body, { workspaceId, identityHex }) => {
     if (!plainObject(body) || Object.keys(body).some((key) => key !== 'i_event' && key !== 'expected_policy_generation')) throw refusal('Instruction resend carries non-allowlisted fields');
     assertStrictEvent(body.i_event, 'Instruction');
@@ -338,7 +340,7 @@ const QUALIFIED_WORKSPACE_ROUTES = Object.freeze([
       throw refusal('Instruction does not verify');
     }
     if (instruction.author_pubkey !== identityHex || instruction.workspace_uuid !== workspaceId
-      || !instruction.parent_instruction_uuid || instruction.trigger_revision !== '') {
+      || instruction.trigger_revision !== '') {
       throw refusal('Only a same-author resend bound to this workspace is allowed');
     }
     // The required policy fence must be exactly the generation the I was signed under.

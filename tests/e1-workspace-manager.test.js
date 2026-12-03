@@ -266,7 +266,7 @@ describe('stable harness hooks (ENC12 selector contract S1-S12)', () => {
       'e1-unlock', 'e1-lock', 'e1-rotate', 'e1-retry', 'e1-invite-form', 'e1-invite-npub', 'e1-invite-submit', 'e1-invite-link',
       'e1-refresh-pending', 'e1-pending-item', 'e1-share-history', 'e1-confirm-access', 'e1-backup-passphrase', 'e1-backup-text',
       'e1-export-backup', 'e1-restore-text', 'e1-restore-backup', 'e1-unsupported', 'e1-pending-change', 'e1-composer-locked',
-      'e1-stale-instruction', 'e1-ask-again', 'e1-verify-failed', 'member-remove', 'global-search-input',
+      'e1-stale-instruction', 'e1-ask-again', 'e1-withheld-instruction', 'e1-withheld-ask-again', 'e1-verify-failed', 'member-remove', 'global-search-input',
       'e1-rotation-preview', 'e1-rotation-recipients', 'e1-rotation-unverified', 'e1-rotate-confirm', 'e1-retry-sharing',
       'e1-reshare', 'e1-reshare-item', 'e1-share-current-key', 'settings-tab-encryption', 'settings-encryption',
       'command-palette-open', 'task-description-edit', 'doc-title-input', 'new-doc-button', 'new-doc-submit',

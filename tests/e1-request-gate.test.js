@@ -428,7 +428,7 @@ describe('qualified E1 routes are admitted only by content inspection', () => {
     expect(JSON.parse(net.fetch.mock.calls[0][1].body)).toEqual({ i_event: resend, expected_policy_generation: 1 });
   });
 
-  it('instruction resends pass only as same-author, workspace-bound, parent-linked I events', async () => {
+  it('standalone instructions pass only as same-author, workspace-bound I events fenced at their own generation', async () => {
     const { signE1Instruction } = await import('../src/e1/content.js');
     const body = await messageBody();
     const recipients = [['agent', makeSigner().pubkeyHex, 'explicit_mention', '']];
@@ -441,6 +441,18 @@ describe('qualified E1 routes are admitted only by content inspection', () => {
     net.sign.mockClear();
     const initial = await signE1Instruction({ mEvent: body.e1.m_event, recipients, signer });
     await expectNothingLeft(() => api.submitTowerPgE1Instruction(WS, { i_event: initial, expected_policy_generation: 4 }, { baseUrl: BASE }));
+    // Ask again for a held-back instruction: Tower's deferred initial I (empty parent, I[17] == M.H[11]).
+    await api.submitTowerPgE1Instruction(WS, { i_event: initial, expected_policy_generation: 1 }, { baseUrl: BASE });
+    expect(JSON.parse(net.fetch.mock.calls[0][1].body)).toEqual({ i_event: initial, expected_policy_generation: 1 });
+    net.fetch.mockClear();
+    net.sign.mockClear();
+    const otherAuthor = makeSigner();
+    const foreign = await sealE1Write({
+      family: 'message', workspaceId: WS, recordUuid: crypto.randomUUID(), operation: 'create', channelUuid: CHANNEL, scopeUuid: SCOPE,
+      threadMode: 'root', threadUuid: crypto.randomUUID(), payload: { body: 'x' }, keyring: keys, signer: otherAuthor,
+    });
+    const otherAuthorInitial = await signE1Instruction({ mEvent: foreign.mEvent, recipients, signer: otherAuthor });
+    await expectNothingLeft(() => api.submitTowerPgE1Instruction(WS, { i_event: otherAuthorInitial, expected_policy_generation: 1 }, { baseUrl: BASE }));
     await expectNothingLeft(() => api.submitTowerPgE1Instruction(WS, { i_event: resend }, { baseUrl: BASE }));
     await expectNothingLeft(() => api.submitTowerPgE1Instruction(WS, { i_event: resend, expected_policy_generation: 3 }, { baseUrl: BASE }));
     await expectNothingLeft(() => api.submitTowerPgE1Instruction(WS, { i_event: resend, expected_policy_generation: '4' }, { baseUrl: BASE }));

@@ -6275,6 +6275,14 @@
       "notes": [
         "After signing out and in with another account on the same browser, the workspace chooser no longer keeps the previous account's step or details, so returning members reach their workspace again."
       ]
+    },
+    {
+      "buildNumber": 2811,
+      "label": "Messages written offline send after a key change",
+      "notes": [
+        "A message written while offline is sent once you reconnect, even if someone changed the encrypted workspace's key in the meantime.",
+        "If that message asked an agent, the agent is not asked automatically; the message shows a notice with Ask again so you can choose to send the request."
+      ]
     }
   ]
 }

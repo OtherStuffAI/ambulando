@@ -58,12 +58,20 @@ import { canonicalDocumentAgentMentions } from './document-agent-mentions.js';
 import { canonicalActorMentions } from './mention-composer.js';
 import { canonicalAgentMentionsFromSelection } from './agent-direct-chat.js';
 import { createDiagnosticOperation, finishDiagnosticOperation, emitDiagnostic } from './diagnostics-events.js';
-import { getE1Signer, resolveE1WriteMode } from './e1/runtime.js';
+import { getE1Signer, refreshE1WriteAuthority, resolveE1WriteMode } from './e1/runtime.js';
 import { E1Refusal } from './e1/errors.js';
 import { createTowerE1Transport } from './e1/transport.js';
 import { instructionStateFor } from './e1/content.js';
 import { parseInstructionEvent, verifyWriteManifestEvent } from './e1/sdk.js';
 import {
+  attachWithheldInstruction,
+  readWithheldInstruction,
+  recordWithheldInstruction,
+  withheldInstructionState,
+} from './e1/withheld-instructions.js';
+import {
+  assertE1DeferredInstructionRow,
+  buildE1DeferredInstruction,
   buildE1InstructionResend,
   buildE1MessageCommand,
   createE1Task,
@@ -851,7 +859,7 @@ export async function createTowerPgMessageFromLocal(store, message, options = {}
   await validateFrozen(command);
   if (commandDb) {
     const candidate = command;
-    const frozen = await commandDb.transaction('rw', commandDb.chat_messages, async () => {
+    const frozen = await commandDb.transaction('rw', commandDb.chat_messages, commandDb.sync_state, async () => {
       assertSource();
       const row = await commandDb.chat_messages.get(message.record_id);
       assertPendingRow(row);
@@ -860,6 +868,9 @@ export async function createTowerPgMessageFromLocal(store, message, options = {}
       const winner = row.pg_create_command || candidate;
       if (!winner.e1) validateCommand(winner);
       await commandDb.chat_messages.update(message.record_id, { pg_create_command: winner });
+      // A held-back instruction is recorded with its command, so any acceptance path
+      // (direct, reconciled or synced) shows it and only Ask again can send one.
+      await recordWithheldInstruction(commandDb, { workspaceId: context.workspaceId, command: winner });
       return winner;
     });
     if (frozen.e1) await validateFrozen(frozen);
@@ -895,7 +906,18 @@ export async function createTowerPgMessageFromLocal(store, message, options = {}
       // the SAME operation through the author-scoped receipt before any re-encryption.
       const reconciled = await reconcileE1MessageCreate(context, message, command, error, createTowerE1Transport(context, e1Api()));
       if (reconciled) return reconciled;
-      if (error.code === 'authority_changed') throw error;
+      if (error.code === 'authority_changed') {
+        // Tower checks the policy generation before the epoch, so a key change made on another
+        // device arrives as authority_changed. Re-seal only after a verified refresh shows the
+        // active policy advanced past this command and this device holds its key; a paused,
+        // fenced, removed, rolled-back or unchanged state keeps the frozen command and the draft.
+        const sealedGeneration = Number(verifyWriteManifestEvent(payload.e1.m_event).header.policy_generation);
+        const { active } = await refreshE1WriteAuthority(context, { keyring: e1Mode.keyring });
+        assertSource();
+        await options.assertCanSend?.();
+        assertSource();
+        if (!(Number(active.policy_generation) > sealedGeneration)) throw error;
+      }
       // Definitely not accepted: drop the frozen ciphertext so the next retry re-encrypts the
       // kept draft under the current epoch, keeping the record/thread ids and our prior attempts.
       if (commandDb) {
@@ -944,6 +966,9 @@ export async function createTowerPgMessageFromLocal(store, message, options = {}
     title: mapped.pg_thread_id && !mapped.parent_message_id ? (threadTitle || trimText(messageBody) || 'Untitled thread') : '',
     pg_metadata: { ...(message.pg_metadata || {}) },
   });
+  if (command.e1.instruction_withheld && mapped.pg_e1?.m_event?.id === payload.e1.m_event.id) {
+    return { ...accepted, e1_instruction: withheldInstructionState({ m_event_id: payload.e1.m_event.id, recipients: command.e1.recipients }) };
+  }
   // A sent I gets a visible outcome from the split receipt: admitted, stale (terminal;
   // explicit resend allowed) or unconfirmed.
   const sentIEvent = mapped.pg_e1?.m_event?.id === payload.e1.m_event.id ? command.e1.i_event : null;
@@ -996,7 +1021,8 @@ async function reconcileE1MessageCreate(context, message, command, cause, transp
  * Explicit user resend of an agent instruction the server reported as expired
  * (terminal `instruction_stale`) over this account's accepted message.
  */
-export async function resendTowerPgMessageInstructionFromLocal(store, message, { transport = null } = {}) {
+export async function resendTowerPgMessageInstructionFromLocal(store, message, { transport = null, db = null } = {}) {
+  if (message?.e1_instruction?.state === 'withheld') return askAgainWithheldE1Instruction(store, message, { transport, db });
   const context = resolveTowerPgWorkspaceContext(store);
   const e1Mode = await resolveE1WriteMode(context);
   if (!e1Mode.encrypted) refuseUnsupportedE1Operation('Resending agent instructions');
@@ -1005,6 +1031,57 @@ export async function resendTowerPgMessageInstructionFromLocal(store, message, {
   const expectedPolicyGeneration = Number(parseInstructionEvent(iEvent).policy_generation);
   const receipt = await (transport || createTowerE1Transport(context, e1Api())).submitInstructionResend(context.workspaceId, { i_event: iEvent, expected_policy_generation: expectedPolicyGeneration });
   return { ...message, e1_instruction: instructionStateFor(iEvent, { mEvent: message.pg_e1.m_event, receipt }) };
+}
+
+/**
+ * Explicit Ask again for an instruction this device held back after re-sealing the
+ * message under a changed key. Signs Tower's deferred initial I once, persists it
+ * before transmission and resends those exact bytes on every retry.
+ */
+async function askAgainWithheldE1Instruction(store, message, { transport, db }) {
+  const sourceDbKey = getCurrentWorkspaceDbKey();
+  const workspaceDb = db || getWorkspaceDb();
+  const context = resolveTowerPgWorkspaceContext(store);
+  const assertSource = () => {
+    const current = resolveTowerPgWorkspaceContext(store);
+    if (getCurrentWorkspaceDbKey() !== sourceDbKey || (!db && getWorkspaceDb() !== workspaceDb)
+      || message.pg_workspace_id !== context.workspaceId
+      || ['workspaceId', 'baseUrl', 'appNpub', 'sessionNpub', 'generation'].some(key => current[key] !== context[key])) {
+      throw new Error('Workspace changed before the agent could be asked. Try again in its original workspace.');
+    }
+  };
+  const e1Mode = await resolveE1WriteMode(context);
+  if (!e1Mode.encrypted) refuseUnsupportedE1Operation('Asking agents again');
+  assertSource();
+  const signer = await getE1Signer(context);
+  const mEvent = message.pg_e1?.m_event;
+  const withheld = mEvent ? await readWithheldInstruction(workspaceDb, {
+    workspaceId: context.workspaceId, recordId: message.record_id, mEventId: mEvent.id, authorPubkey: signer.pubkeyHex,
+  }) : null;
+  assertE1DeferredInstructionRow({ row: message, withheld, signer });
+  let iEvent = withheld.i_event;
+  if (!iEvent) {
+    const { active } = await refreshE1WriteAuthority(context, { keyring: e1Mode.keyring });
+    assertSource();
+    const signed = await buildE1DeferredInstruction({ row: message, withheld, signer, activeGeneration: active.policy_generation });
+    assertSource();
+    iEvent = await attachWithheldInstruction(workspaceDb, { recordId: message.record_id, mEventId: mEvent.id, iEvent: signed });
+  }
+  assertSource();
+  // The required fence is the generation the initial I was signed under (I[17] == M.H[11]).
+  const expectedPolicyGeneration = Number(parseInstructionEvent(iEvent).policy_generation);
+  let receipt;
+  try {
+    receipt = await (transport || createTowerE1Transport(context, e1Api())).submitInstructionResend(context.workspaceId, { i_event: iEvent, expected_policy_generation: expectedPolicyGeneration });
+  } catch (error) {
+    // Tower answers an identical retry from its stored receipt before any fence, so this
+    // refusal means the request was not admitted and can never be under the newer key.
+    if (error?.code === 'authority_changed') {
+      throw new E1Refusal('authority_changed', 'The workspace key changed again, so the agent cannot be asked about this message. Send your request as a new message.');
+    }
+    throw error;
+  }
+  return { ...message, e1_instruction: instructionStateFor(iEvent, { mEvent, receipt }) };
 }
 
 export async function branchTowerPgThreadFromMessage(store, message, { clientRequestId, recipientNpub = '', parentThreadId: parentThreadIdOverride = '' } = {}) {

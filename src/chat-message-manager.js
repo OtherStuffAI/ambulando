@@ -2792,6 +2792,8 @@ export const chatMessageManagerMixin = {
       delete localRow.pg_metadata;
       if (retrySourceMessage.pg_metadata) localRow.pg_metadata = JSON.parse(JSON.stringify(retrySourceMessage.pg_metadata));
       if (retrySourceMessage.pg_create_command) localRow.pg_create_command = JSON.parse(JSON.stringify(retrySourceMessage.pg_create_command));
+      // An encrypted re-seal keeps its record/thread ids, earlier attempts and held-back instruction.
+      if (retrySourceMessage.pg_e1_superseded) localRow.pg_e1_superseded = JSON.parse(JSON.stringify(retrySourceMessage.pg_e1_superseded));
       if (retrySourceMessage.pg_thread_create_draft) localRow.pg_thread_create_draft = retrySourceMessage.pg_thread_create_draft;
     }
     const replacedRecordId = String(options?.replaceRecordId || '').trim();
@@ -3132,6 +3134,7 @@ export const chatMessageManagerMixin = {
       delete localRow.pg_metadata;
       if (retrySourceMessage.pg_metadata) localRow.pg_metadata = JSON.parse(JSON.stringify(retrySourceMessage.pg_metadata));
       if (retrySourceMessage.pg_create_command) localRow.pg_create_command = JSON.parse(JSON.stringify(retrySourceMessage.pg_create_command));
+      if (retrySourceMessage.pg_e1_superseded) localRow.pg_e1_superseded = JSON.parse(JSON.stringify(retrySourceMessage.pg_e1_superseded));
     }
     const replacedRecordId = String(options?.replaceRecordId || '').trim();
     await persistReply(() => replacedRecordId
@@ -3386,10 +3389,13 @@ export const chatMessageManagerMixin = {
     }
   },
 
-  /** Only the verified author may resend an agent instruction the server reported as expired. */
+  /**
+   * Only the verified author may resend an agent instruction the server reported as expired,
+   * or ask again for one this device held back after the workspace key changed.
+   */
   canResendE1Instruction(message) {
     const viewerNpub = String(this.session?.npub || '').trim();
-    return message?.e1_instruction?.state === 'stale'
+    return ['stale', 'withheld'].includes(message?.e1_instruction?.state)
       && message?.e1_state === 'decrypted'
       && Boolean(viewerNpub)
       && message?.e1_author_npub === viewerNpub;

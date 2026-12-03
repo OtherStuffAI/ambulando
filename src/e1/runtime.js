@@ -1,4 +1,4 @@
-import { signNostrEvent } from '../auth/nostr.js';
+import { getE1IdentityProvider, signNostrEvent } from '../auth/nostr.js';
 import { getE1KeyStore, isE1PilotEnabled } from './gate.js';
 import { E1Refusal, unknownWorkspaceStateRefusal } from './errors.js';
 import { E1_WORKSPACE_STATES, resolveWorkspaceE1State, sessionIdentityHex } from './workspace-mode.js';
@@ -41,4 +41,34 @@ export async function resolveE1WriteMode(context = {}, { env, store } = {}) {
   if (status.state === 'fenced') throw new E1Refusal('authority_changed', 'This encrypted workspace is paused until a key holder rotates its key. Your draft has been kept.');
   if (status.state !== 'unlocked') throw new E1Refusal('missing_epoch_key', 'This device cannot write to this encrypted workspace yet. Your draft has been kept.');
   return { encrypted: true, keyring: keys };
+}
+
+/**
+ * Verified refresh before deciding that a refused write may be re-sealed: brings
+ * custody up to the server's signed policy chain (syncE1WorkspaceAccess verifies
+ * every step; a server behind or beside the local pin is a security refusal),
+ * then re-reads write readiness. Never trusts a 409 payload. Returns the public
+ * custody status plus the verified active epoch, or a refusal keeping the draft.
+ */
+export async function refreshE1WriteAuthority(context = {}, { keyring } = {}) {
+  const [{ syncE1WorkspaceAccess }, { createTowerE1Transport }, api] = await Promise.all([
+    import('./governance.js'), import('./transport.js'), import('../api.js'),
+  ]);
+  const identity = await getE1IdentityProvider();
+  if (identity.pubkeyHex !== sessionIdentityHex(context.sessionNpub)) {
+    throw new E1Refusal('authority_changed', 'Sign in again to send encrypted items. Your draft has been kept.');
+  }
+  const transport = createTowerE1Transport(context, {
+    getTowerPgE1State: api.getTowerPgE1State,
+    listTowerPgE1Grants: api.listTowerPgE1Grants,
+    submitTowerPgE1Grant: api.submitTowerPgE1Grant,
+  });
+  const synced = await syncE1WorkspaceAccess({ custody: keyring, transport, identity, workspaceId: context.workspaceId });
+  if (synced?.state !== 'current') {
+    throw new E1Refusal('missing_epoch_key', 'This device does not hold the new workspace key yet. Your draft has been kept.');
+  }
+  const status = await keyring.status(context.workspaceId);
+  if (status.state === 'fenced') throw new E1Refusal('authority_changed', 'This encrypted workspace is paused until a key holder rotates its key. Your draft has been kept.');
+  if (status.state !== 'unlocked') throw new E1Refusal('missing_epoch_key', 'This device cannot write to this encrypted workspace yet. Your draft has been kept.');
+  return { status, active: await keyring.getActiveEpoch(context.workspaceId) };
 }
