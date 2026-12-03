@@ -75,6 +75,15 @@ Suggested shape:
 }
 ```
 
+In Tower PG mode the record-sync path is labelled with `markEncryptedRecordSyncDisabled()`
+(`state: 'disabled'`, `phase: 'idle'`) by background passes.
+- A manual full sync (`syncNow` → `performTowerPgFullSync`) owns the session while its progress
+  modal is open. Background passes then only clear their own flags.
+- The modal therefore stays running until the full sync reaches `done` or `error`, and that
+  result stays visible. It never shows a close button with a family still `active`, and never
+  hides an error.
+- The background label applies again once the modal is closed.
+
 ### 2. Instrument the sync worker
 
 `src/worker/sync-worker.js` already has the right phases:

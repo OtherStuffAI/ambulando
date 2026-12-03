@@ -6184,6 +6184,13 @@
         "Saving an encrypted pilot document no longer stops with a false \"Newer version available\" when nothing changed on the server.",
         "A preserved draft of an encrypted pilot document can be resumed and saved when the document has not changed since the draft began."
       ]
+    },
+    {
+      "buildNumber": 2798,
+      "label": "Manual sync shows its real result",
+      "notes": [
+        "A full sync started after unlocking keeps showing its progress until it finishes, and its result or error stays visible instead of closing early."
+      ]
     }
   ]
 }

@@ -1164,9 +1164,12 @@ export const syncManagerMixin = {
   },
 
   markEncryptedRecordSyncDisabled() {
-    this.syncing = false;
     this.backgroundSyncInFlight = false;
     this.catchUpSyncActive = false;
+    // A manual full sync owns the progress session while its modal is open: background passes
+    // must not mark it finished (early close button, family left active) or hide its result.
+    if (this.showSyncProgressModal && this.syncSession?.manual) return;
+    this.syncing = false;
     this.syncStatus = 'disabled';
     this.updateSyncSession?.({
       state: 'disabled',

@@ -3942,3 +3942,63 @@ describe('app data refresh', () => {
     expect(store.performSync).toHaveBeenCalledOnce();
   });
 });
+
+describe('manual full sync owns its progress while a background pass runs', () => {
+  function pgStore(requestTowerSyncFamily) {
+    isTowerPgBackendMode.mockReturnValue(true);
+    return createStore({
+      session: { npub: 'npub1me' }, backendUrl: 'https://backend.example.com', isTowerPgMode: true,
+      currentWorkspace: { pgBackendMode: true, workspaceId: 'workspace-1' },
+      requestTowerSyncFamily, loadLocalWorkspaceCoreData: vi.fn(async () => ({ scopes: [], channels: [] })), validateSelectedBoardId: vi.fn(),
+      getTowerSyncService: vi.fn(() => ({ start: vi.fn(), inFlight: new Map() })), recoverVisibleAgentActivities: vi.fn(async () => {}),
+      refreshTowerPgWorkspaceMembers: vi.fn(async () => {}),
+    });
+  }
+
+  for (const background of ['ensureBackgroundSync', 'backgroundSyncTick']) {
+    it(`${background} during a pending manual sync never shows it finished with an active family, and it ends done`, async () => {
+      // One in-flight bootstrap that every caller joins, as TowerSyncService coalesces it.
+      let resolveBootstrap;
+      const bootstrap = new Promise((resolve) => { resolveBootstrap = resolve; });
+      const store = pgStore(vi.fn((family) => (family === 'workspace-bootstrap' ? bootstrap : Promise.resolve({ family }))));
+      const manual = store.syncNow();
+      await vi.waitFor(() => expect(store.syncFamilyProgress.map((family) => family.status)).toEqual(['active']));
+      const pass = Promise.resolve().then(() => store[background]()).catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      // Still running: no close button (phase not idle/done/error), syncing, family active.
+      expect(store.syncSession).toMatchObject({ state: 'syncing', phase: 'pulling', manual: true });
+      expect(store.syncing).toBe(true);
+      expect(store.syncFamilyProgress.map((family) => family.status)).toEqual(['active']);
+      store.closeSyncProgressModal();
+      expect(store.showSyncProgressModal).toBe(true);
+      resolveBootstrap({ applied: 3 });
+      await manual;
+      await pass;
+      expect(store.syncFamilyProgress.map((family) => family.status)).toEqual(['done']);
+      expect(store.syncSession).toMatchObject({ phase: 'done', state: 'synced', pulled: 3 });
+      expect(store.syncStatus).toBe('synced');
+    });
+  }
+
+  it('a failed joined bootstrap ends with a visible error, not a silent idle session', async () => {
+    let rejectBootstrap;
+    const store = pgStore(vi.fn((family) => (family === 'workspace-bootstrap'
+      ? new Promise((_resolve, reject) => { rejectBootstrap = reject; }) : Promise.resolve({}))));
+    const manual = store.syncNow();
+    await vi.waitFor(() => expect(typeof rejectBootstrap).toBe('function'));
+    rejectBootstrap(new Error('Workspace changed while loading Tower data'));
+    await manual;
+    expect(store.syncFamilyProgress.map((family) => family.status)).toEqual(['error']);
+    expect(store.syncSession).toMatchObject({ phase: 'error', state: 'error', error: 'Workspace changed while loading Tower data' });
+  });
+
+  it('once the manual sync modal is closed, the background marker applies as before', async () => {
+    const store = pgStore(vi.fn(async (family) => (family === 'workspace-bootstrap' ? { applied: 1 } : {})));
+    await store.syncNow();
+    store.closeSyncProgressModal();
+    expect(store.showSyncProgressModal).toBe(false);
+    store.markEncryptedRecordSyncDisabled();
+    expect(store.syncSession).toMatchObject({ state: 'disabled', phase: 'idle' });
+    expect(store.syncStatus).toBe('disabled');
+  });
+});
