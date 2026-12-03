@@ -115,6 +115,7 @@ import {
   docsManagerMixin,
   documentContentSignature,
   isDocumentContentReadyForEditor,
+  documentEditorBaseIdentity,
   mergeDocumentSaveReferences,
 } from '../src/docs-manager.js';
 import {
@@ -3542,6 +3543,24 @@ describe('docsManagerMixin canonical row normalization', () => {
     expect(isDocumentContentReadyForEditor({ content_storage_object_id: null, e1_state: 'verify_failed' })).toBe(false);
     // Standard documents are unchanged: no storage id is still complete.
     expect(isDocumentContentReadyForEditor({ content_storage_object_id: null, content: 'plain' })).toBe(true);
+  });
+
+  it('an encrypted document base identity is its verified revision digest only, failing closed otherwise', () => {
+    const digest = 'ab'.repeat(32);
+    const contentModel = richDocContentModel('Body');
+    const e1 = { record_id: 'doc-e1', version: 1, pg_e1: { m_event: { id: 'm-1' } }, e1_state: 'decrypted', content_storage_status: 'loaded', ...contentModel };
+    const verified = documentEditorBaseIdentity({ ...e1, e1_revision: { revision_write_uuid: 'r-1', content_digest: digest }, pg_canonical_body_sha256_hex: null, content_sha256_hex: '' });
+    expect(verified).toMatchObject({ base_available: true, base_row_version: 1, base_body_sha256_hex: digest });
+    // A stale stored hash never stands in for the verified digest.
+    expect(documentEditorBaseIdentity({ ...e1, e1_revision: { revision_write_uuid: 'r-1', content_digest: digest }, pg_canonical_body_sha256_hex: 'cd'.repeat(32) }).base_body_sha256_hex).toBe(digest);
+    for (const revision of [{ revision_write_uuid: 'r-1' }, { revision_write_uuid: 'r-1', content_digest: 'not-hex' }, { revision_write_uuid: 'r-1', content_digest: 'ab'.repeat(31) }]) {
+      expect(documentEditorBaseIdentity({ ...e1, e1_revision: revision, pg_canonical_body_sha256_hex: 'cd'.repeat(32) })).toMatchObject({ base_available: false, base_body_sha256_hex: null });
+    }
+    for (const state of ['pending', 'locked', 'verify_failed']) {
+      expect(documentEditorBaseIdentity({ ...e1, e1_state: state, e1_revision: { content_digest: digest }, pg_canonical_body_sha256_hex: 'cd'.repeat(32) }).base_available).toBe(false);
+    }
+    // Standard documents keep their stored canonical hash.
+    expect(documentEditorBaseIdentity({ record_id: 'doc', version: 2, content: 'x', pg_canonical_body_sha256_hex: 'ef'.repeat(32) }).base_body_sha256_hex).toBe('ef'.repeat(32));
   });
 
   it('recognizes explicit local editor models on fresh storage-backed remote rows', () => {

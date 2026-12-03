@@ -58,7 +58,7 @@ import {
 } from './chat-presentation-cache.js';
 import { diffLines } from 'diff';
 import { commentBelongsToDocBlock } from './doc-comment-anchors.js';
-import { docsManagerMixin } from './docs-manager.js';
+import { docsManagerMixin, verifiedE1BodyDigest } from './docs-manager.js';
 import {
   formatDocTableDateTime,
   nextDocTableSort,
@@ -9667,8 +9667,9 @@ export function initApp() {
       const docId = String(recordId || '').trim();
       if (!docId || !isTowerPgBackendMode()) return Promise.resolve(null);
       const existing = this.documents.find((item) => item.record_id === docId);
-      // An encrypted row counts as loaded only once its revision is decrypted.
-      if (existing?.content_storage_status === 'loaded' && (!existing.pg_e1 || existing.e1_state === 'decrypted')
+      // An encrypted row counts as loaded only once its revision is decrypted with a verified body
+      // digest (its editor base identity); otherwise the body is read and verified again.
+      if (existing?.content_storage_status === 'loaded' && (!existing.pg_e1 || verifiedE1BodyDigest(existing))
         && options.force !== true) return Promise.resolve(existing);
       if (this.docHydrationInFlightById?.[docId]) return this.docHydrationInFlightById[docId];
       const hydration = this.requestTowerSyncFamily?.('document', docId, { force: true })

@@ -179,6 +179,31 @@ are Tower PG only.
    - A document is editor-ready, leasable and persistable only as a verified,
      decrypted revision. Pending, locked, missing-key, unsupported and
      verify-failed rows stay read-only, so a notice is never saved as a body.
+   - An encrypted document's editor base body identity is its verified revision's
+     `content_digest`, the sha256 of the stored container. It is checked on open
+     and bound in the signed manifest, and it equals the storage object's sha256
+     that Tower reports as the canonical body hash.
+     - Stored hash fields are not used for E1 rows. A missing, invalid or
+       unverified digest leaves the base unavailable, so the save stays
+       fail-closed.
+     - The pre-save head check stays strict.
+     - After every accepted E1 save, including an in-place autosave, the
+       editor base takes the same verified identity
+       (`acceptSelectedPgDocSaveCanonical` uses `documentEditorBaseIdentity`).
+       A sealed draft written next therefore records a verified base.
+     - A cached decrypted row without a verified digest is read and verified
+       again on open.
+     - A draft saved before its base identity could be recorded (base
+       unavailable, no stored content signature) is resumed with a repaired base
+       only on strict same-revision proof. The draft's base document must carry
+       the same signed write manifest as the currently verified, decrypted head:
+       SDK-verified, with an equal event id. The manifest's content digest must
+       equal the head's verified digest, and the record, workspace, row version
+       and storage object must match.
+       - Unsigned fields are ignored.
+       - Otherwise the draft stays in recovery with no write.
+       - A server head that changed since then is still stopped by the strict
+         pre-save head check.
    - Opening always fetches and decrypts the body until the row is decrypted.
      A pending row is never treated as loaded, including by prefetches and the
      post-acquire fresh read, which opens the container through the verified
@@ -555,7 +580,7 @@ Other hooks:
 - `global-search-input` (command palette), opened with `command-palette-open`;
 - navigation: `manage-workspace-open` (avatar menu and sidebar) → `settings-tab-encryption`;
 - tasks: `task-description-edit` → `task-description-input` (rich editor; commit with `task-save`, never on blur or Enter), and the existing `[data-new-task-input]`;
-- documents: `new-doc-button` → `new-doc-title-input` (Enter or `new-doc-submit`); in an open document `doc-title-input` is the title, `doc-edit-toggle` enters edit mode and saves on exit, `doc-body-input` is the rich body (remote autosave after 15 s otherwise);
+- documents: `new-doc-button` → `new-doc-title-input` (Enter or `new-doc-submit`); in an open document `doc-title-input` is the title, `doc-edit-toggle` enters edit mode (from View: the rich editor, under the edit lease) and saves on exit, `doc-body-input` is the rich body (remote autosave after 15 s otherwise);
 - `e1-notice` holds the Encryption card's result message.
 
 The pilot build sets `VITE_E1_PILOT=1`; any other value hides the pilot UI.

@@ -5634,7 +5634,9 @@
                           ? $store.chat.saveAndExitSelectedDocEditMode()
                           : ($store.chat.docEditAccessState === 'blocked'
                             ? $store.chat.retrySelectedDocEditAccess()
-                            : $store.chat.beginSelectedDocLeaseAcquisition())"
+                            : ($store.chat.docEditorMode === 'preview'
+                              ? $store.chat.enterSelectedDocEditMode($store.chat.isTiptapDocsEditorEnabled() ? 'rich' : 'block')
+                              : $store.chat.beginSelectedDocLeaseAcquisition()))"
                         x-text="$store.chat.docRichImageUploadCount > 0
                           ? 'Uploading…'
                           : (!$store.chat.isSelectedDocDraftReadyForPersistence()

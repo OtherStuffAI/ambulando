@@ -2,6 +2,7 @@ import { liveQuery } from 'dexie';
 import { readPublicationHold, releasePublicationHold } from './docs/publication-holds.js';
 import { resolveE1WriteMode } from './e1/runtime.js';
 import { unsupportedCapability } from './e1/errors.js';
+import { verifyWriteManifestEvent } from './e1/sdk.js';
 import { captureDocumentDomSelection, captureDocumentPreviewSelection, documentCommentSelection } from './docs/comment-selection.js';
 import { CanvasReferenceCatalog, canvasChatSuggestions, parseCanvasChatReference } from './canvas/chat-references.js';
 import { hydrateCanvasList } from './canvas/sync-service.js';
@@ -176,8 +177,53 @@ function canonicalDocVersionId(item = {}) {
   return recordId && rowVersion > 0 ? `${recordId}:${rowVersion}` : null;
 }
 
+/**
+ * The body identity of an encrypted document is its verified revision's content digest only:
+ * sha256 of the stored container (checked when the container is opened, and bound in the signed
+ * manifest), which equals the storage object's sha256 Tower reports as the canonical body hash.
+ * Stored hash fields are not used for E1 rows; a missing, invalid or unverified digest yields no
+ * identity, so the base is unavailable and a save stays fail-closed.
+ */
+export function verifiedE1BodyDigest(item = {}) {
+  if (!item?.pg_e1 || item.e1_state !== 'decrypted') return null;
+  const digest = String(item.e1_revision?.content_digest || '').trim().toLowerCase();
+  return /^[0-9a-f]{64}$/.test(digest) ? digest : null;
+}
+
+/**
+ * Strict same-revision proof for a draft saved before its base identity could be recorded:
+ * the draft's base document carries the SAME signed write manifest as the currently verified,
+ * decrypted head (signature and structure checked by the SDK, equal event id), the manifest's
+ * content digest equals the head's verified digest, and record, workspace, row version and
+ * storage object all match. Anything else is no proof; a changed head is never repaired.
+ */
+export function e1DraftBaseIsVerifiedHead(draft = {}, item = {}, workspaceId = '') {
+  const headDigest = verifiedE1BodyDigest(item);
+  const headEvent = item?.pg_e1?.m_event;
+  const baseEvent = draft?.base_document?.pg_e1?.m_event;
+  if (!headDigest || !headEvent?.id || !baseEvent?.id || baseEvent.id !== headEvent.id) return false;
+  let manifest;
+  try {
+    manifest = verifyWriteManifestEvent(baseEvent);
+  } catch {
+    return false;
+  }
+  const head = documentEditorBaseIdentity(item);
+  const storageObjectId = String(item.pg_e1?.storage_object_id || '').trim();
+  return String(manifest.content_digest || '').toLowerCase() === headDigest
+    && manifest.header?.record_uuid === item.record_id
+    && manifest.header?.workspace_uuid === String(workspaceId || '').trim()
+    && Number(draft.base_row_version || 0) === Number(head.base_row_version || 0) && head.base_row_version > 0
+    && Boolean(draft.base_storage_object_id)
+    && draft.base_storage_object_id === head.base_storage_object_id
+    && (!storageObjectId || storageObjectId === draft.base_storage_object_id)
+    && optionalIdentityMatches(draft.base_version_id, head.base_version_id);
+}
+
 export function documentEditorBaseIdentity(item = {}) {
-  const bodySha256Hex = String(item?.pg_canonical_body_sha256_hex || item?.content_sha256_hex || '').trim() || null;
+  const bodySha256Hex = item?.pg_e1 || item?.e1_state
+    ? verifiedE1BodyDigest(item)
+    : String(item?.pg_canonical_body_sha256_hex || item?.content_sha256_hex || '').trim() || null;
   const storageObjectId = String(item?.pg_canonical_storage_object_id || item?.content_storage_object_id || '').trim() || null;
   const rowVersion = Number(item?.version || item?.row_version || 0);
   const baseAvailable = isDocumentContentReadyForEditor(item)
@@ -1680,7 +1726,9 @@ export const docsManagerMixin = {
       && draft.base_storage_object_id === head.base_storage_object_id
       && optionalIdentityMatches(draft.base_version_id, head.base_version_id)
       && optionalIdentityMatches(draft.base_body_sha256_hex, head.base_body_sha256_hex, { lowerCase: true })
-      && draft.base_content_signature === documentContentSignature(item);
+      && (draft.base_content_signature === documentContentSignature(item)
+        // An encrypted draft without a stored content signature: only the strict same-revision proof.
+        || (Boolean(item.pg_e1) && !draft.base_content_signature && e1DraftBaseIsVerifiedHead(draft, item, workspaceId)));
     const sameBase = recoveredBase || draftBaseMatchesHead(draft, head);
     const draftAlreadyCanonical = !draft.recovery_id
       && isDocumentContentReadyForEditor(item)
@@ -2595,7 +2643,9 @@ export const docsManagerMixin = {
     canonical.sync_status = 'synced';
     canonical.content_storage_status = submittedDocument && isDocumentContentReadyForEditor(submittedDocument) ? 'loaded' : (canonical.content_storage_object_id ? 'remote' : null);
     canonical.content_storage_error = null;
-    const canonicalIdentity = {
+    // An encrypted accepted row's identity is its verified revision digest (documentEditorBaseIdentity);
+    // its stored hash fields are empty for E1. Standard rows keep their stored canonical identity.
+    const canonicalIdentity = canonical.pg_e1 || canonical.e1_state ? documentEditorBaseIdentity(canonical) : {
       row_version: canonical.version || canonical.row_version,
       version_id: canonical.pg_canonical_version_id,
       storage_object_id: canonical.pg_canonical_storage_object_id || canonical.content_storage_object_id,

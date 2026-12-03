@@ -6175,6 +6175,15 @@
         "Documents in encrypted pilot workspaces can be edited again instead of stopping at \"Edit access unavailable\".",
         "An encrypted document opens for editing only after it is decrypted and verified; until then it stays read-only, and reopening it after a reload loads it again."
       ]
+    },
+    {
+      "buildNumber": 2797,
+      "label": "Edit opens the editor",
+      "notes": [
+        "Choosing Edit on a document opened for viewing now opens the editor instead of leaving the page read-only.",
+        "Saving an encrypted pilot document no longer stops with a false \"Newer version available\" when nothing changed on the server.",
+        "A preserved draft of an encrypted pilot document can be resumed and saved when the document has not changed since the draft began."
+      ]
     }
   ]
 }

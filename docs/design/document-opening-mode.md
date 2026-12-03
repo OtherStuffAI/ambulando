@@ -4,6 +4,10 @@ Settings → Deck → Default document opening mode offers View and Edit. Existi
 documents open in View when the signed-in user has no explicit choice. Choosing
 Edit requests entry through the existing edit permission and lease flow; denial
 keeps the document in View. Manual View/Edit switching does not save a preference.
+The **Edit** chip on a document open in View enters the rich editor (or the block
+editor when rich editing is off) through `enterSelectedDocEditMode`. That is the
+same lease-guarded entry an Edit opening preference uses. A refused lease leaves
+the document in View and not editable.
 New-document creation keeps its explicit edit intent.
 
 The browser stores only explicit choices in `app_settings.documentOpeningModes`,

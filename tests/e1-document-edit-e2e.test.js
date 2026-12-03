@@ -715,4 +715,271 @@ describe('encrypted document edit access, end to end', () => {
       expect(id).toBeTruthy();
     });
   });
+  describe('the Edit chip on a document opened in View', () => {
+    // The chip's real @click expression from index.html, evaluated against the store.
+    const chipClick = async () => {
+      const { readFileSync } = await import('node:fs');
+      const html = readFileSync(`${process.cwd()}/index.html`, 'utf8');
+      const tag = html.slice(html.indexOf('data-testid="doc-edit-toggle"'));
+      const expression = /@click="([^"]+)"/.exec(tag)[1];
+      return new Function('$store', `return (${expression});`)({ chat: store });
+    };
+
+    async function openedInView({ acquire } = {}) {
+      const id = await createEncryptedDoc();
+      await store.closeDocument?.();
+      await reload(id);
+      if (acquire) {
+        const base = net.fetch;
+        net.fetch = vi.fn(async (url, init = {}) => (new URL(String(url)).pathname.endsWith('/edit-leases/acquire') ? acquire(url, init) : base(url, init)));
+      }
+      await openFromList(id);
+      await vi.waitFor(() => expect(store.selectedDocument?.e1_state).toBe('decrypted'), { timeout: 3000 });
+      await vi.waitFor(() => expect(store.isSelectedDocDraftReadyForPersistence()).toBe(true), { timeout: 3000 });
+      expect(store.docEditorMode).toBe('preview');
+      expect(store.docEditAccessState).toBe('ready');
+      return id;
+    }
+
+    it('enters the rich editor under the exclusive lease, and the edit saves through the encrypted update', async () => {
+      const id = await openedInView();
+      const before = acquires().length;
+      await chipClick();
+      await vi.waitFor(() => expect(store.docEditAccessState).toBe('editing'), { timeout: 3000 });
+      expect(store.docEditorMode).toBe('rich');
+      expect(store.isSelectedDocRichEditorEditable()).toBe(true);
+      expect(acquires().slice(before)).toEqual([expect.objectContaining({ entity_id: id, document_edit_protocol: 'document_edit_session_v1' })]);
+      // The rich editor's content model (no TipTap DOM in node), then the chip saves and exits.
+      const { createDocumentEditorState } = await import('../src/docs/editor/document-editor-store.js');
+      Object.assign(store, { docEditorContentModel: createDocumentEditorState({ content: `Chip edit ${CANARY}`, content_blocks: [] }).contentModel, docEditDraftDirty: true });
+      const head = tower.doc.metadata.e1.revision_write_uuid;
+      await chipClick();
+      await vi.waitFor(() => expect(tower.patches).toHaveLength(1), { timeout: 3000 });
+      const manifest = verifyWriteManifestEvent(tower.patches[0].e1.m_event);
+      expect(manifest).toMatchObject({ operation: 'update', previous_revision_id: head, base_row_version: '1' });
+      expect(Object.keys(tower.patches[0]).sort()).toEqual(['e1', 'expected_policy_generation', 'lease_token']);
+      expect(JSON.stringify(tower.calls)).not.toContain(CANARY);
+      await vi.waitFor(() => expect(store.docEditAccessState).toBe('ready'), { timeout: 3000 });
+    });
+
+    it('standard workspace: the chip still enters the rich editor and negotiates the concurrent session', async () => {
+      await setup({ encrypted: false });
+      (await import('../src/api.js')).setBaseUrl('https://tower.example');
+      towerFetch();
+      const id = crypto.randomUUID();
+      await getWorkspaceDb().documents.put({ record_id: id, owner_npub: npub, title: 'Plain doc', content: 'Plain body', content_blocks: [], pg_backend: true,
+        pg_record_type: 'doc', sync_status: 'synced', record_state: 'active', version: 1, scope_id: SCOPE, pg_channel_id: CHANNEL, channel_id: CHANNEL,
+        pg_workspace_id: WS, updated_at: new Date().toISOString() });
+      store.navSection = 'docs';
+      store.applyDocuments(await getWorkspaceDb().documents.toArray());
+      await openFromList(id);
+      await vi.waitFor(() => expect(store.isSelectedDocDraftReadyForPersistence()).toBe(true), { timeout: 3000 });
+      expect(store.docEditorMode).toBe('preview');
+      await chipClick();
+      await vi.waitFor(() => expect(store.docEditAccessState).toBe('editing'), { timeout: 3000 });
+      expect(store.docEditorMode).toBe('rich');
+      expect(acquires().at(-1)).toMatchObject({ entity_id: id, document_edit_protocol: 'document_concurrent_edit_v1' });
+    });
+
+    it('a second save after the first is not a false conflict (accepted row keeps the verified body identity)', async () => {
+      await openedInView();
+      const { createDocumentEditorState } = await import('../src/docs/editor/document-editor-store.js');
+      for (const [round, text] of [[1, 'First'], [2, 'Second']]) {
+        await chipClick();
+        await vi.waitFor(() => expect(store.docEditAccessState).toBe('editing'), { timeout: 3000 });
+        Object.assign(store, { docEditorContentModel: createDocumentEditorState({ content: `${text} ${CANARY}`, content_blocks: [] }).contentModel, docEditDraftDirty: true });
+        await chipClick();
+        await vi.waitFor(() => expect(tower.patches.length === round || store.docEditAccessState === 'conflict').toBe(true), { timeout: 3000 });
+        expect(store.docEditAccessMessage).not.toMatch(/Newer version available/);
+        expect(tower.patches).toHaveLength(round);
+        await vi.waitFor(() => expect(store.docEditAccessState).toBe('ready'), { timeout: 3000 });
+      }
+      expect(verifyWriteManifestEvent(tower.patches[1].e1.m_event)).toMatchObject({ operation: 'update', base_row_version: '2' });
+    });
+
+    it('a persisted decrypted row without a stored body hash opens without a body read and still saves (verified digest identity)', async () => {
+      const id = await openedInView();
+      await store.closeDocument?.();
+      // What a same-revision sync merge or an accepted save leaves: decrypted, loaded, body hash fields empty.
+      const row = { ...(await getWorkspaceDb().documents.get(id)), pg_canonical_body_sha256_hex: null, content_sha256_hex: '', pg_canonical_storage_object_id: null };
+      await getWorkspaceDb().documents.put(row);
+      store.documents = [row];
+      const reads = tower.bodyReads;
+      await openFromList(id);
+      await vi.waitFor(() => expect(store.isSelectedDocDraftReadyForPersistence()).toBe(true), { timeout: 3000 });
+      expect(tower.bodyReads).toBe(reads);
+      await chipClick();
+      await vi.waitFor(() => expect(store.docEditAccessState).toBe('editing'), { timeout: 3000 });
+      const { createDocumentEditorState } = await import('../src/docs/editor/document-editor-store.js');
+      Object.assign(store, { docEditorContentModel: createDocumentEditorState({ content: `Persisted ${CANARY}`, content_blocks: [] }).contentModel, docEditDraftDirty: true });
+      await chipClick();
+      await vi.waitFor(() => expect(tower.patches.length === 1 || store.docEditAccessState === 'conflict').toBe(true), { timeout: 3000 });
+      expect(store.docEditAccessMessage).not.toMatch(/Newer version available/);
+      expect(tower.patches).toHaveLength(1);
+    });
+
+    it('a cached decrypted row without a verified digest is read and verified again on open, then saves', async () => {
+      const id = await openedInView();
+      await store.closeDocument?.();
+      const cached = await getWorkspaceDb().documents.get(id);
+      const row = { ...cached, e1_revision: { ...cached.e1_revision, content_digest: undefined } };
+      await getWorkspaceDb().documents.put(row);
+      store.documents = [row];
+      const reads = tower.bodyReads;
+      await openFromList(id);
+      await vi.waitFor(() => expect(tower.bodyReads).toBeGreaterThan(reads), { timeout: 3000 });
+      await vi.waitFor(() => expect(store.selectedDocument?.e1_revision?.content_digest).toMatch(/^[0-9a-f]{64}$/), { timeout: 3000 });
+      await chipClick();
+      await vi.waitFor(() => expect(store.docEditAccessState).toBe('editing'), { timeout: 3000 });
+      const { createDocumentEditorState } = await import('../src/docs/editor/document-editor-store.js');
+      Object.assign(store, { docEditorContentModel: createDocumentEditorState({ content: `Reverified ${CANARY}`, content_blocks: [] }).contentModel, docEditDraftDirty: true });
+      await chipClick();
+      await vi.waitFor(() => expect(tower.patches.length === 1 || store.docEditAccessState === 'conflict').toBe(true), { timeout: 3000 });
+      expect(tower.patches).toHaveLength(1);
+    });
+
+    it('a real newer server revision still stops the save with the conflict (fence unchanged)', async () => {
+      await openedInView();
+      await chipClick();
+      await vi.waitFor(() => expect(store.docEditAccessState).toBe('editing'), { timeout: 3000 });
+      // Another writer advanced the head on the server.
+      tower.doc = { ...tower.doc, row_version: 2 };
+      const { createDocumentEditorState } = await import('../src/docs/editor/document-editor-store.js');
+      Object.assign(store, { docEditorContentModel: createDocumentEditorState({ content: `Stale ${CANARY}`, content_blocks: [] }).contentModel, docEditDraftDirty: true });
+      await chipClick();
+      await vi.waitFor(() => expect(['conflict', 'recovery']).toContain(store.docEditAccessState), { timeout: 3000 });
+      expect(tower.patches).toHaveLength(0);
+    });
+
+    // A pre-fix sealed draft: base unavailable, null base hash, correct v1 ids, no content signature.
+    async function sealOldDraft(id, head, baseOverrides = {}, draftOverrides = {}) {
+      const { upsertDocumentDraft } = await import('../src/db.js');
+      return upsertDocumentDraft({ workspace_id: WS, document_id: id, e1_document: true, title: head.title, content: 'OLD-DRAFT-USER-TEXT', content_blocks: [], editor_state: null,
+        editor_mode: 'rich', draft_status: 'dirty', base_available: false, base_row_version: 1, base_version_id: `${id}:1`,
+        base_storage_object_id: head.pg_canonical_storage_object_id, base_body_sha256_hex: null,
+        base_document: { ...head, pg_canonical_body_sha256_hex: null, content_sha256_hex: '', ...baseOverrides }, needs_head_check: false,
+        dirty_at: new Date().toISOString(), ...draftOverrides });
+    }
+    async function resumeAndSave(id) {
+      await openFromList(id);
+      await vi.waitFor(() => expect(store.docDraftChoice?.document_id).toBe(id), { timeout: 3000 });
+      await vi.waitFor(() => expect(store.selectedDocument?.e1_state).toBe('decrypted'), { timeout: 3000 });
+      await store.resumeSelectedDocDraft();
+      expect(store.docEditorContent).toBe('OLD-DRAFT-USER-TEXT');
+      const resumed = { state: store.docEditAccessState, baseAvailable: store.docEditBaseAvailable };
+      for (let click = 0; click < 2 && tower.patches.length === 0; click += 1) {
+        await chipClick();
+        await new Promise((resolve) => setTimeout(resolve, 600));
+      }
+      return resumed;
+    }
+
+    it('an old sealed draft of the same signed revision resumes with a repaired base and saves once', async () => {
+      const id = await openedInView();
+      const head = store.selectedDocument;
+      await store.closeDocument?.();
+      await sealOldDraft(id, head);
+      const resumed = await resumeAndSave(id);
+      expect(resumed).toMatchObject({ baseAvailable: true });
+      expect(resumed.state).not.toBe('recovery');
+      expect(tower.patches).toHaveLength(1);
+      expect(verifyWriteManifestEvent(tower.patches[0].e1.m_event)).toMatchObject({ operation: 'update', previous_revision_id: head.e1_revision.revision_write_uuid, base_row_version: '1' });
+    });
+
+    it.each([
+      ['a base manifest that is not the head revision', (head) => ({ pg_e1: { ...head.pg_e1, m_event: { ...head.pg_e1.m_event, id: 'f'.repeat(64) } } }), () => {}],
+      ['a tampered base manifest signature', (head) => ({ pg_e1: { ...head.pg_e1, m_event: { ...head.pg_e1.m_event, sig: '0'.repeat(128) } } }), () => {}],
+      ['a base claiming decrypted without a signed manifest', () => ({ pg_e1: null }), () => {}],
+    ])('no repair for %s: recovery, 0 PATCH, draft preserved', async (_label, baseOverrides, arrange) => {
+      const id = await openedInView();
+      const head = store.selectedDocument;
+      await store.closeDocument?.();
+      await sealOldDraft(id, head, baseOverrides(head));
+      arrange();
+      const resumed = await resumeAndSave(id);
+      expect(resumed).toMatchObject({ state: 'recovery', baseAvailable: false });
+      expect(tower.patches).toHaveLength(0);
+      expect(store.docEditorContent).toBe('OLD-DRAFT-USER-TEXT');
+    });
+
+    it('a newer server head is still caught by the strict pre-save head check: conflict, 0 PATCH, draft preserved', async () => {
+      const id = await openedInView();
+      const head = store.selectedDocument;
+      await store.closeDocument?.();
+      await sealOldDraft(id, head);
+      tower.doc = { ...tower.doc, row_version: 2 };
+      await resumeAndSave(id);
+      expect(tower.patches).toHaveLength(0);
+      expect(['conflict', 'recovery']).toContain(store.docEditAccessState);
+      expect(store.docEditorContent).toBe('OLD-DRAFT-USER-TEXT');
+    });
+
+    it('the proof uses only the signed manifest: an unsigned base digest field is ignored', async () => {
+      const id = await openedInView();
+      const head = store.selectedDocument;
+      await store.closeDocument?.();
+      await sealOldDraft(id, head, { e1_revision: { ...head.e1_revision, content_digest: 'ab'.repeat(32) } });
+      const resumed = await resumeAndSave(id);
+      expect(resumed.baseAvailable).toBe(true);
+      expect(tower.patches).toHaveLength(1);
+    });
+
+    it.each([
+      ['a different storage object', (head) => ({ base_storage_object_id: crypto.randomUUID() })],
+      ['a different base row version', () => ({ base_row_version: 2, base_version_id: undefined })],
+    ])('no repair for %s', async (_label, draftOverrides) => {
+      const id = await openedInView();
+      const head = store.selectedDocument;
+      await store.closeDocument?.();
+      await sealOldDraft(id, head, {}, draftOverrides(head));
+      const resumed = await resumeAndSave(id);
+      expect(resumed.baseAvailable).toBe(false);
+      expect(tower.patches).toHaveLength(0);
+    });
+
+    it('after an in-place autosave the editor base stays verified, so a sealed draft written next resumes and saves', async () => {
+      const id = await openedInView();
+      await chipClick();
+      await vi.waitFor(() => expect(store.docEditAccessState).toBe('editing'), { timeout: 3000 });
+      const { createDocumentEditorState } = await import('../src/docs/editor/document-editor-store.js');
+      Object.assign(store, { docEditorContentModel: createDocumentEditorState({ content: `Autosave one ${CANARY}`, content_blocks: [] }).contentModel, docEditDraftDirty: true });
+      await store.saveSelectedDocItem({ autosave: true });
+      expect(tower.patches).toHaveLength(1);
+      expect(store.docEditAccessState).toBe('editing');
+      const digest = verifyWriteManifestEvent(tower.patches[0].e1.m_event).content_digest;
+      // Immediately after the accepted save, before any later repair: verified base at v2.
+      expect(store.docEditBaseAvailable).toBe(true);
+      expect(store.docEditBaseRowVersion).toBe(2);
+      expect(store.docEditBaseBodySha256Hex).toBe(digest);
+      // The user keeps typing; the sealed local draft records that verified base.
+      Object.assign(store, { docEditorContentModel: createDocumentEditorState({ content: 'AFTER-AUTOSAVE-USER-TEXT', content_blocks: [] }).contentModel, docEditDraftDirty: true });
+      const draft = await store.persistSelectedDocDraft({ immediate: true });
+      expect(draft).toMatchObject({ base_available: true, base_row_version: 2, base_body_sha256_hex: digest });
+      // Reload: the draft is offered, resumes on the verified base and saves once more.
+      await store.releaseSelectedDocCheckout?.();
+      await store.closeDocument?.();
+      store.documents = [];
+      store.applyDocuments(await getWorkspaceDb().documents.toArray());
+      await openFromList(id);
+      await vi.waitFor(() => expect(store.docDraftChoice?.document_id).toBe(id), { timeout: 3000 });
+      await store.resumeSelectedDocDraft();
+      expect(store.docEditAccessState).not.toBe('recovery');
+      expect(store.docEditBaseAvailable).toBe(true);
+      for (let click = 0; click < 2 && tower.patches.length === 1; click += 1) {
+        await chipClick();
+        await new Promise((resolve) => setTimeout(resolve, 600));
+      }
+      expect(tower.patches).toHaveLength(2);
+      expect(verifyWriteManifestEvent(tower.patches[1].e1.m_event)).toMatchObject({ operation: 'update', base_row_version: '2' });
+    });
+
+    it('a refused lease leaves the document in View and not editable', async () => {
+      await openedInView({ acquire: async () => json({ error: { code: 'edit_lease_held', message: 'Another editor holds this document' } }, 409) });
+      await chipClick();
+      await vi.waitFor(() => expect(store.docEditAccessState).toBe('blocked'), { timeout: 3000 });
+      expect(store.docEditorMode).toBe('preview');
+      expect(store.isSelectedDocRichEditorEditable()).toBe(false);
+      expect(tower.patches).toHaveLength(0);
+    });
+  });
 });
