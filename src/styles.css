@@ -528,6 +528,11 @@ button:disabled {
   padding: 0.25rem;
   box-shadow: 0 12px 30px color-mix(in srgb, color-mix(in srgb, var(--foreground) 12%, transparent) 20%, transparent);
   min-width: 170px;
+  /* Long status or error notices must not push the actions off-screen: the
+     menu stays inside the visible viewport below the header and scrolls. */
+  max-height: calc(var(--sol-visual-height, 100dvh) - 5rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   z-index: 20;
 }
 
