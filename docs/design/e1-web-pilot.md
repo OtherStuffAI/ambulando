@@ -263,6 +263,13 @@ are Tower PG only.
   with `e1_reader`. Otherwise the row shows `locked`, `missing_key`,
   `unsupported` or `verify_failed` copy. Rows without a verified `e1_revision`
   cannot be edited.
+- Decrypts and downgrades rewrite a message at the same version. The chat
+  store's message presentation signature therefore includes `e1_state`, the
+  verified revision (`revision_write_uuid`, `content_digest`) and
+  `e1_author_npub`. The feed, the main feed and an open thread root follow every
+  E1 outcome, and a downgraded row never leaves plaintext in the store. A typed
+  thread or channel read can briefly show a pending root until the worker E1
+  pass runs.
 
 ## Local plaintext custody (M2)
 

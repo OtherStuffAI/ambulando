@@ -67,8 +67,22 @@ async function setup({ encrypted }) {
   net.identity = { pubkeyHex: pubkey, signEvent: async (template) => finalizeEvent({ ...template }, secret) };
   net.fetch = vi.fn(async (url, init = {}) => {
     const method = init.method || 'GET';
-    if (method === 'POST' && /\/channels\/[^/]+\/messages$/.test(new URL(String(url)).pathname)) {
-      return new Response(JSON.stringify(echo(url, init)), { status: 201, headers: { 'content-type': 'application/json' } });
+    const path = new URL(String(url)).pathname;
+    if (method === 'POST' && /\/channels\/[^/]+\/messages$/.test(path)) {
+      const echoed = echo(url, init);
+      net.last = echoed;
+      return new Response(JSON.stringify(echoed), { status: 201, headers: { 'content-type': 'application/json' } });
+    }
+    if (method === 'GET' && net.last && path.endsWith(`/threads/${net.last.thread.id}`)) {
+      return new Response(JSON.stringify({ thread: { id: net.last.thread.id, workspace_id: WS, scope_id: SCOPE, channel_id: CHANNEL, source_message_id: net.last.message.id,
+        row_version: 1, title: '', created_at: net.last.message.created_at, updated_at: net.last.message.created_at } }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (method === 'GET' && net.last && /\/channels\/[^/]+\/threads$/.test(path)) {
+      const thread = { id: net.last.thread.id, workspace_id: WS, scope_id: SCOPE, channel_id: CHANNEL, source_message_id: net.last.message.id, row_version: 1, title: '', created_at: new Date().toISOString(), updated_at: new Date().toISOString() };
+      return new Response(JSON.stringify({ threads: [thread], next_cursor: null }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (method === 'GET' && net.last && /\/channels\/[^/]+\/messages$/.test(path)) {
+      return new Response(JSON.stringify({ messages: [net.last.message], next_cursor: null }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
     return new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } });
   });
@@ -206,5 +220,76 @@ describe('Deck new thread from the All board, end to end', () => {
     const sent = posts();
     expect(sent.map((call) => call.path)).toEqual([`/api/v4/flightdeck-pg/workspaces/${WS}/channels/${CHANNEL}/messages`]);
     expect(JSON.parse(sent[0].body)).toMatchObject({ body: 'standard thread', create_thread: true });
+  });
+});
+
+describe('Deck new thread: the open thread root follows the E1 pass after a typed thread read', () => {
+  // Field 2799 M1.2: the accepted root was decrypted, then the thread transcript read (threads/:id +
+  // effective_transcript) replaced it with Tower's pending E1 row. The worker E1 pass decrypted Dexie
+  // again, but the store kept the pending copy because its presentation signature ignored E1 state.
+  async function sendAndStartLiveQueries() {
+    await setup({ encrypted: true });
+    await routeFromAll();
+    store.threadInput = `Plan ${CANARY}`;
+    expect(await store.sendDeckThread()).toBe(true);
+    const { sectionLiveQueryMixin } = await import('../src/section-live-queries.js');
+    store.startWorkspaceLiveQueries = sectionLiveQueryMixin.startWorkspaceLiveQueries;
+    store.stopWorkspaceLiveQueries = sectionLiveQueryMixin.stopWorkspaceLiveQueries;
+    store.startWorkspaceLiveQueries();
+    await settle();
+    return net.last.message.id;
+  }
+  const copies = (id) => [store.getThreadParentMessage(), store.messages.find((m) => m.record_id === id), (store.mainFeedMessages || []).find((m) => m.record_id === id)];
+  const shown = (row) => ({ state: row?.e1_state, author: row?.e1_author_npub === npub, canary: String(row?.body || '').includes(CANARY) });
+
+  it('a reconciled typed thread read leaves the root pending; the real E1 pass refreshes messages, the main feed and the modal parent', { timeout: 30000 }, async () => {
+    const id = await sendAndStartLiveQueries();
+    expect(store.activeThreadId).toBe(id);
+    for (const row of copies(id)) expect(shown(row)).toEqual({ state: 'decrypted', author: true, canary: true });
+    // Record-sync acknowledged the command and the accepted row is reconciled (the run's state before its typed read).
+    await getWorkspaceDb().pending_writes.where('record_id').equals(id).delete();
+    await getWorkspaceDb().chat_messages.update(id, { pg_reconciliation_pending: false });
+    const { hydrateTowerPgThreadMessages } = await import('../src/pg-read-hydrator.js');
+    await hydrateTowerPgThreadMessages(store, CHANNEL, net.last.thread.id);
+    await settle();
+    expect((await getWorkspaceDb().chat_messages.get(id)).e1_state).toBe('pending');
+    for (const row of copies(id)) expect(shown(row)).toEqual({ state: 'pending', author: false, canary: false });
+    const { runE1PassAfterMaterialization } = await import('../src/e1/worker-pass.js');
+    expect((await runE1PassAfterMaterialization({ session: store.session, currentWorkspace: store.currentWorkspace })).decrypted).toBeGreaterThanOrEqual(1);
+    await settle();
+    expect((await getWorkspaceDb().chat_messages.get(id)).e1_state).toBe('decrypted');
+    for (const row of copies(id)) expect(shown(row)).toEqual({ state: 'decrypted', author: true, canary: true });
+  });
+
+  for (const outcome of ['pending', 'verify_failed']) {
+    it(`a decrypted root that becomes ${outcome} in Dexie at the same version leaves no plaintext in the store`, { timeout: 30000 }, async () => {
+      const id = await sendAndStartLiveQueries();
+      const row = await getWorkspaceDb().chat_messages.get(id);
+      const { e1NoticeFields } = await import('../src/e1/row-fields.js');
+      await getWorkspaceDb().chat_messages.put({ ...row, ...e1NoticeFields('message', outcome), e1_state: outcome, e1_revision: null, e1_reader: null, e1_author_npub: null });
+      await settle();
+      for (const copy of copies(id)) expect(shown(copy)).toEqual({ state: outcome, author: false, canary: false });
+    });
+  }
+
+  it('standard workspace: the sent root presentation is unchanged by a same-version Dexie write', { timeout: 30000 }, async () => {
+    await setup({ encrypted: false });
+    await routeFromAll();
+    store.threadInput = 'standard thread';
+    expect(await store.sendDeckThread()).toBe(true);
+    const { sectionLiveQueryMixin } = await import('../src/section-live-queries.js');
+    store.startWorkspaceLiveQueries = sectionLiveQueryMixin.startWorkspaceLiveQueries;
+    store.stopWorkspaceLiveQueries = sectionLiveQueryMixin.stopWorkspaceLiveQueries;
+    store.startWorkspaceLiveQueries();
+    await settle();
+    const id = net.last.message.id;
+    const before = store.messages.find((m) => m.record_id === id);
+    const revision = store.messageCollectionRevision;
+    const row = await getWorkspaceDb().chat_messages.get(id);
+    await getWorkspaceDb().chat_messages.put({ ...row });
+    await settle();
+    expect(store.messages.find((m) => m.record_id === id)).toBe(before);
+    expect(store.messageCollectionRevision).toBe(revision);
+    expect(store.getThreadParentMessage()?.body).toBe('standard thread');
   });
 });

@@ -117,10 +117,13 @@ const composerAutosizeFrames = new WeakMap();
 const composerAutosizeMetrics = new WeakMap();
 const MAX_INCREMENTAL_MESSAGE_UPDATES = 12;
 
+// E1 decrypts and downgrades rewrite a row at the same version, so its E1 state, verified revision
+// and author are part of the presentation identity.
 function messagePresentationSignature(message) {
   return JSON.stringify([defaultRecordSignature(message), message?.parent_message_id,
     message?.pg_thread_id, message?.pg_effective_message_ids, message?.pg_client_record_id,
-    message?.pg_reconciliation_pending]);
+    message?.pg_reconciliation_pending, message?.e1_state, message?.e1_revision?.revision_write_uuid,
+    message?.e1_revision?.content_digest, message?.e1_author_npub]);
 }
 
 function incrementalMessagePatch(current = [], next = []) {

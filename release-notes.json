@@ -6198,6 +6198,13 @@
       "notes": [
         "Resuming a preserved draft opens the editor, so Save saves it. Save never closes an unsaved draft without saving it."
       ]
+    },
+    {
+      "buildNumber": 2800,
+      "label": "Encrypted thread roots finish decrypting",
+      "notes": [
+        "A new encrypted thread's first message no longer stays on Decrypting… in the open thread after the conversation reloads."
+      ]
     }
   ]
 }
