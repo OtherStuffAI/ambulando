@@ -6212,6 +6212,13 @@
       "notes": [
         "Opening an encrypted workspace invite link shows the invite banner again, so the invited person can sign in and accept."
       ]
+    },
+    {
+      "buildNumber": 2802,
+      "label": "Encrypted tasks finish decrypting",
+      "notes": [
+        "Encrypted tasks no longer stay on Decrypting… after a reload or a quick edit, and a task that can no longer be read never keeps showing its old text."
+      ]
     }
   ]
 }

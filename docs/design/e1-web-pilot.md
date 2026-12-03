@@ -270,6 +270,19 @@ are Tower PG only.
   E1 outcome, and a downgraded row never leaves plaintext in the store. A typed
   thread or channel read can briefly show a pending root until the worker E1
   pass runs.
+- Tasks use the same rule: the task presentation signature includes `e1_state`,
+  the verified revision and `e1_author_npub`.
+- The worker E1 pass runs after each materialised bundle. A main-thread write
+  that leaves an encrypted message, task or document pending also requests the
+  pass, so the row does not wait for the next sync. Examples are a typed read,
+  or a newer revision landing while a pass over the older one is in flight.
+  - The Dexie hooks request it only after the transaction commits, and only for
+    the workspace database that is still open.
+  - `requestTowerPgE1DecryptPass` captures the database, worker, reader and
+    workspace together. It repeats only while that context is current; a newer
+    context gets its own request.
+  - The worker runs the existing pass alone, after its workspace fences. Pilot-off
+    builds and standard workspaces request nothing.
 
 ## Local plaintext custody (M2)
 

@@ -1,3 +1,4 @@
+import { E1_ROW_STATES } from './e1/errors.js';
 import { deleteSealedDocumentDraft, deleteSupersededSealedDraft, inspectDocumentDraft, isE1DocumentDraft, openDocumentDraft, sealDocumentDraft } from './e1/document-drafts.js';
 import { readPublicationHold, consumeThreadDocDetaches } from './docs/publication-holds.js';
 import { canonicalProfileNpub, profileHex, mergeUsableProfile, usableProfileText } from './profile-identity.js';
@@ -181,6 +182,41 @@ const WORKSPACE_STORES_V25 = {
   pg_attention_counts: '&key',
   comments: WORKSPACE_STORES_V24.comments + ', pg_client_record_id, [target_record_id+cache_active+cache_time+record_id], [parent_comment_id+cache_active+cache_time+record_id], [owner_npub+cache_active+cache_time+record_id]',
 };
+
+// Encrypted rows are decrypted only by the worker E1 pass, which runs after each materialised bundle.
+// A main-thread write that leaves a row pending (a typed read, or a newer revision while a pass over
+// the older one is in flight) asks for that pass after commit. The worker never registers a listener.
+let e1PendingWriteListener = null;
+const e1PendingWriteTransactions = new WeakSet();
+
+export function setE1PendingWriteListener(listener) {
+  e1PendingWriteListener = typeof listener === 'function' ? listener : null;
+}
+
+// Only a committed write to the workspace database that is still open asks for a pass; aborted
+// transactions never complete, and a switched workspace never receives another partition's request.
+function requestE1PassAfterCommit(transaction) {
+  const listener = e1PendingWriteListener;
+  const db = transaction?.db;
+  if (!listener || !db || e1PendingWriteTransactions.has(transaction)) return;
+  e1PendingWriteTransactions.add(transaction);
+  transaction.on('complete', () => {
+    if (db === _currentWorkspaceDb) listener();
+  });
+}
+
+function noteE1PendingCreate(transaction, row) {
+  if (row?.pg_e1 && row.e1_state === E1_ROW_STATES.PENDING) requestE1PassAfterCommit(transaction);
+}
+
+// Dexie reports nested updates as key paths (`pg_e1.m_event.id`), so a new revision shows as any `pg_e1` change.
+function noteE1PendingUpdate(transaction, previous, changes) {
+  const state = Object.hasOwn(changes, 'e1_state') ? changes.e1_state : previous?.e1_state;
+  if (state !== E1_ROW_STATES.PENDING || !(previous?.pg_e1 || changes.pg_e1)) return;
+  const revisionChanged = Object.keys(changes).some((key) => key === 'pg_e1' || key.startsWith('pg_e1.'));
+  if (previous?.e1_state === E1_ROW_STATES.PENDING && !revisionChanged) return;
+  requestE1PassAfterCommit(transaction);
+}
 
 function activityIndexFields(row) {
   return {
@@ -413,14 +449,14 @@ function* workspaceDbRegistration(workspaceDbKey, db = new Dexie(`wingman-fd-ws-
   yield;
   db.version(36).stores({ scope_orders: '&record_id, workspace_id', pg_archived_targets: '&key, family, id' });
   const commentFields = activityIndexFields;
-  db.documents.hook('creating', (_key, row) => { Object.assign(row, commentFields(row)); });
-  db.documents.hook('updating', (changes, _key, row) => commentFields({ ...row, ...changes }));
+  db.documents.hook('creating', (_key, row, transaction) => { noteE1PendingCreate(transaction, row); Object.assign(row, commentFields(row)); });
+  db.documents.hook('updating', (changes, _key, row, transaction) => { noteE1PendingUpdate(transaction, row, changes); return commentFields({ ...row, ...changes }); });
   db.comments.hook('creating', (_key, row) => { Object.assign(row, commentFields(row)); });
   db.comments.hook('updating', (changes, _key, row) => commentFields({ ...row, ...changes }));
-  db.tasks.hook('creating', (_key, row) => { Object.assign(row, taskIndexFields(row)); });
-  db.tasks.hook('updating', (changes, _key, row) => taskIndexFields({ ...row, ...changes }));
-  db.chat_messages.hook('creating', (_key, row) => { Object.assign(row, messageIndexFields(row)); });
-  db.chat_messages.hook('updating', (changes, _key, row) => messageIndexFields({ ...row, ...changes }));
+  db.tasks.hook('creating', (_key, row, transaction) => { noteE1PendingCreate(transaction, row); Object.assign(row, taskIndexFields(row)); });
+  db.tasks.hook('updating', (changes, _key, row, transaction) => { noteE1PendingUpdate(transaction, row, changes); return taskIndexFields({ ...row, ...changes }); });
+  db.chat_messages.hook('creating', (_key, row, transaction) => { noteE1PendingCreate(transaction, row); Object.assign(row, messageIndexFields(row)); });
+  db.chat_messages.hook('updating', (changes, _key, row, transaction) => { noteE1PendingUpdate(transaction, row, changes); return messageIndexFields({ ...row, ...changes }); });
   return db;
 }
 

@@ -59,6 +59,8 @@ async function applyBundle(message) {
   }
   boundWorkspaceKey = workspaceKey;
   openWorkspaceDb(workspaceDbKey);
+  // A main-thread write left encrypted rows pending: run the E1 pass alone, after any earlier bundle in this queue.
+  if (message.bundle?.e1_decrypt_pass === true) return runE1PassAfterMaterialization(message.store || {});
   if (message.bundle?.private_preference_operation) return applyPrivatePreferenceOperation(message.bundle.private_preference_operation);
   if (message.bundle?.generic_inbox_operation) return applyGenericInboxOperation(message.bundle.generic_inbox_operation);
   if (message.bundle?.notification_inbox_operation) return applyNotificationInboxOperation(message.bundle.notification_inbox_operation);

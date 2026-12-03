@@ -135,6 +135,7 @@ import { replaceTowerSyncService } from './tower-sync-service.js';
 import { TowerPgMaterializationWorkerClient } from './tower-pg-materialization-worker-client.js';
 import { reconcileE1InstructionReceipts } from './e1/instruction-receipts.js';
 import { isE1WorkspaceEncryptedSync } from './e1/workspace-mode.js';
+import { isE1PilotEnabled } from './e1/gate.js';
 import { resolveTowerPgWorkspaceContext as resolveE1WorkspaceContext } from './pg-workspace-context.js';
 import { prepareTowerWorkspaceCommand } from './tower-command-port.js';
 import { hydratePriorityContext } from './pg-priority-sync.js';
@@ -659,6 +660,47 @@ export const syncManagerMixin = {
     // decryption (no-op elsewhere). Never delays or fails materialisation.
     void reconcileE1InstructionReceipts(this).catch(() => {});
     return result;
+  },
+
+  towerPgE1DecryptPassContextKey() {
+    const workspace = this.currentWorkspace || {};
+    return JSON.stringify([this.workspaceDbKey || '', this.session?.npub || '', workspace.workspaceId || workspace.workspace_id || '',
+      this.backendUrl || '', Number(this._workspaceSelectionGeneration || 0)]);
+  },
+
+  /**
+   * Asks the materialisation worker for one E1 pass over the open workspace database. The database,
+   * worker, reader and workspace are captured with the request; a repeat runs only while that context is
+   * still current, and a request from a newer context starts its own pass once this one settles.
+   */
+  requestTowerPgE1DecryptPass() {
+    if (!isE1PilotEnabled() || !isTowerPgBackendMode() || !this.workspaceDbKey) return null;
+    const key = this.towerPgE1DecryptPassContextKey();
+    const running = this._towerPgE1DecryptPass;
+    if (running) {
+      if (running.key === key) running.again = true;
+      else running.next = true;
+      return running.promise;
+    }
+    const run = { key, again: false, next: false, promise: null };
+    const workspaceDbKey = this.workspaceDbKey;
+    const store = this.buildTowerPgMaterializationStoreSnapshot();
+    const worker = this.getTowerPgMaterializationWorker();
+    this._towerPgE1DecryptPass = run;
+    run.promise = (async () => {
+      try {
+        do {
+          run.again = false;
+          await worker.materialize({ workspaceDbKey, store, bundle: { e1_decrypt_pass: true } });
+        } while (run.again && !worker.disposed && this.towerPgE1DecryptPassContextKey() === key);
+      } catch {
+        // Rows stay in their fail-closed pending state until the next materialised bundle.
+      } finally {
+        if (this._towerPgE1DecryptPass === run) this._towerPgE1DecryptPass = null;
+        if (run.next || (run.again && this.towerPgE1DecryptPassContextKey() !== key)) void this.requestTowerPgE1DecryptPass();
+      }
+    })();
+    return run.promise;
   },
 
   prioritizeTowerPgForeground(reason = 'visible-read', durationMs = 750) {

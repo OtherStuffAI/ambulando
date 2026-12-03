@@ -258,6 +258,7 @@ import {
   isWorkspaceDbOpenForKey,
   getRecentChatRoots,
   findChatRootsMatching,
+  setE1PendingWriteListener,
 } from './db.js';
 import { chatThreadMentionCandidates } from './chat-thread-mentions.js';
 import {
@@ -5397,6 +5398,11 @@ export function initApp() {
         String(task?.state || ''),
         String(task?.board_order ?? ''),
         String(task?.sync_status || ''),
+        // E1 decrypts and downgrades rewrite a task at the same version.
+        String(task?.e1_state || ''),
+        String(task?.e1_revision?.revision_write_uuid || ''),
+        String(task?.e1_revision?.content_digest || ''),
+        String(task?.e1_author_npub || ''),
       ].join('|'))) {
         this.tasks = hydratedTasks;
       }
@@ -10838,6 +10844,8 @@ export function initApp() {
     workroomDetailMixin,
     recordTransferManagerMixin,
   );
+  // Main thread only: writes that leave encrypted rows pending request the worker E1 pass.
+  setE1PendingWriteListener(() => storeObj.requestTowerPgE1DecryptPass?.());
 
   if (typeof window !== 'undefined') {
     window.Alpine = Alpine;
