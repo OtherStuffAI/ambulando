@@ -282,6 +282,8 @@ export function detachLoggedOutWorkspace(store) {
   store._workspaceSelectionGeneration = (store._workspaceSelectionGeneration || 0) + 1;
   // A startup phase still running for the signed-out session can never settle.
   resetWorkspaceStartup(store);
+  // Connect's chooser, host step and request diagnostics belong to the identity that used them.
+  store.resetConnectTransientFlow?.();
   store.stopDrive?.();
   store.stopBackgroundSync();
   shutdownSyncWorker();

@@ -6268,6 +6268,13 @@
       "notes": [
         "A description typed into a task right after creating it is no longer cleared when the new task finishes syncing."
       ]
+    },
+    {
+      "buildNumber": 2810,
+      "label": "Signing in again opens your workspace",
+      "notes": [
+        "After signing out and in with another account on the same browser, the workspace chooser no longer keeps the previous account's step or details, so returning members reach their workspace again."
+      ]
     }
   ]
 }

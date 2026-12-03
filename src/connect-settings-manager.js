@@ -917,6 +917,48 @@ export const connectSettingsManagerMixin = {
     this.refreshKnownHostsMetadata().catch(() => {});
   },
 
+  /**
+   * Clears Connect's transient flow when the signed-in identity signs out: the open modal, host step, chooser rows,
+   * request diagnostics and errors. Configured backend, settings and known hosts stay. A Connect request still in flight
+   * for the previous identity is discarded when it answers (connectFlowGeneration).
+   */
+  resetConnectTransientFlow() {
+    this.connectFlowGeneration = Number(this.connectFlowGeneration || 0) + 1;
+    this.showConnectModal = false;
+    this.connectOpenedExplicitly = false;
+    this.connectStep = 1;
+    this.connectHostUrl = '';
+    this.connectHostLabel = '';
+    this.connectHostServiceNpub = '';
+    this.connectHostTowerName = '';
+    this.connectHostTowerDescription = '';
+    this.connectHostError = null;
+    this.connectHostBusy = false;
+    this.connectHostedNotice = '';
+    this.connectManualUrl = '';
+    this.connectHostedConfig = null;
+    this.connectHostedIntent = null;
+    this.connectHostedPhase = 'idle';
+    this.connectHostedTermsAccepted = false;
+    this.connectWorkspacePreview = null;
+    this.connectWorkspaces = [];
+    this.connectWorkspacesBusy = false;
+    this.connectWorkspacesError = null;
+    this.connectWorkspaceRequestDiagnostics = null;
+    this.connectNewWorkspaceName = '';
+    this.connectNewWorkspaceDescription = '';
+    this.connectTokenInput = '';
+    this.connectShowTokenFallback = false;
+    this.resetConnectPgBootstrapState();
+  },
+
+  // The Connect flow of this signed-in identity, still current after an await.
+  connectFlowContext() {
+    const generation = Number(this.connectFlowGeneration || 0);
+    const actor = String(this.session?.npub || '');
+    return () => generation === Number(this.connectFlowGeneration || 0) && actor === String(this.session?.npub || '');
+  },
+
   closeConnectModal() {
     if (this.connectHostBusy || this.connectWorkspacesBusy || this.connectCreatingWorkspace) return;
     this.showConnectModal = false;
@@ -1182,12 +1224,14 @@ export const connectSettingsManagerMixin = {
     }
     this.connectHostError = null;
     this.connectHostBusy = true;
+    const current = this.connectFlowContext();
     try {
       const cleanUrl = trimUrl(hostUrl);
       if (!cleanUrl) throw new Error('URL is required');
       this.backendUrl = normalizeBackendUrl(cleanUrl);
       setBaseUrl(this.backendUrl);
       const result = await getTowerPgService({ baseUrl: this.backendUrl, appNpub: FLIGHT_DECK_PG_APP_NPUB });
+      if (!current()) return;
       const service = result.service || {};
       const towerName = trimText(service.name);
       const towerDescription = trimText(service.description);
@@ -1196,8 +1240,10 @@ export const connectSettingsManagerMixin = {
       this.connectHostedTermsAccepted = false;
       try {
         const config = hostedConfig || await hostedSignupConfig();
+        if (!current()) return;
         if (config && normalizeBackendUrl(config.tower_public_base_url) === this.backendUrl) this.connectHostedConfig = config;
       } catch { /* A self-hosted Tower can still use its existing admin setup path. */ }
+      if (!current()) return;
       this.connectHostLabel = towerName || trimText(hostLabel) || this.backendUrl;
       this.connectHostServiceNpub = trimText(service.service_npub);
       this.connectHostTowerName = towerName;
@@ -1210,13 +1256,14 @@ export const connectSettingsManagerMixin = {
         towerDescription,
       });
       await this.saveSettings();
+      if (!current()) return;
       this.connectStep = 2;
       this.connectPgOnboardingStep = 2;
       await this.loadConnectWorkspaces();
     } catch (error) {
-      this.connectHostError = `Failed to connect: ${pgErrorMessage(error)}`;
+      if (current()) this.connectHostError = `Failed to connect: ${pgErrorMessage(error)}`;
     } finally {
-      this.connectHostBusy = false;
+      if (current()) this.connectHostBusy = false;
     }
   },
 
@@ -1333,14 +1380,19 @@ export const connectSettingsManagerMixin = {
     this.connectWorkspacesBusy = true;
     this.connectWorkspacesError = null;
     this.connectWorkspaceRequestDiagnostics = null;
+    // A list signed for this identity and Tower never fills the chooser of a later identity, flow or Tower.
+    const flowCurrent = this.connectFlowContext();
+    const requestBaseUrl = this.connectHostUrl || this.backendUrl;
+    const current = () => flowCurrent() && (this.connectHostUrl || this.backendUrl) === requestBaseUrl;
     try {
       if (isTowerPgBackendMode()) {
         const result = await listTowerPgWorkspacesForPicker({
-          baseUrl: this.connectHostUrl || this.backendUrl,
+          baseUrl: requestBaseUrl,
           // App registrations are installation-specific. Show all authorized
           // locator/app pairs and let the user confirm the exact identity.
           appNpub: '',
         });
+        if (!current()) return;
         const mappedWorkspaces = (result.workspaces || []).map((entry) => ({
           ...entry,
           directHttpsUrl: normalizeBackendUrl(entry.tower_base_url || this.connectHostUrl || this.backendUrl),
@@ -1358,6 +1410,7 @@ export const connectSettingsManagerMixin = {
         return;
       }
       const result = await getWorkspaces(this.session.npub);
+      if (!current()) return;
       this.connectWorkspaces = (result.workspaces || []).map((entry) => ({
         ...entry,
         directHttpsUrl: entry.direct_https_url || entry.directHttpsUrl || this.connectHostUrl,
@@ -1365,12 +1418,13 @@ export const connectSettingsManagerMixin = {
         appNpub: APP_NPUB,
       }));
     } catch (error) {
+      if (!current()) return;
       this.connectWorkspacesError = `Failed to load workspaces: ${error?.message || error}`;
       this.connectWorkspaceRequestDiagnostics = buildConnectWorkspaceErrorDiagnostics(this, error);
       this.connectWorkspaces = [];
     } finally {
-      this.connectWorkspacesBusy = false;
-      if (typeof window !== 'undefined' && window.Alpine?.nextTick) {
+      if (current()) this.connectWorkspacesBusy = false;
+      if (current() && typeof window !== 'undefined' && window.Alpine?.nextTick) {
         window.Alpine.nextTick(() => this.updateConnectWorkspaceVisibleRowCount());
       }
     }
