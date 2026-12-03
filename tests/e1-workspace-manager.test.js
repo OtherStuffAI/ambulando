@@ -26,8 +26,10 @@ vi.mock('../src/tower-command-intents.js', async (importOriginal) => ({
   ...(await importOriginal()),
   createTowerPgWorkspaceMember: vi.fn(async (_store, workspaceId, body) => { invites.members.push({ workspaceId, body }); return {}; }),
 }));
+const governanceOverrides = vi.hoisted(() => ({ rotate: null }));
 vi.mock('../src/e1/governance.js', async (importOriginal) => ({
   ...(await importOriginal()),
+  rotateE1WorkspaceKey: vi.fn(async (input) => (governanceOverrides.rotate ? governanceOverrides.rotate(input) : (await importOriginal()).rotateE1WorkspaceKey(input))),
   createE1Invite: vi.fn(async (input) => { invites.anchors.push(input); return { invitationUuid: 'i-1', token: { workspace_id: input.workspaceId, inviter_pubkey: 'a'.repeat(64), anchor_event_id: 'b'.repeat(64), epoch_manifest_digest: 'c'.repeat(64), key_commitment: 'R'.repeat(42) + 'Q', invite_secret_b64url: 'V'.repeat(42) + 'U', tower_base_url: '' } }; }),
 }));
 
@@ -164,6 +166,30 @@ describe('existing-app encrypted workspace UI', () => {
     expect(store.previewE1KeyRotation).toHaveBeenCalledTimes(1);
     store.cancelE1KeyRotation();
     expect(store.e1RotationPreview).toBeNull();
+  });
+
+  it("after a rotation, an undelivered grant to this account's other devices is not reported as another member", async () => {
+    const store = makeStore({ session: { npub: nip19.npubEncode(net.identity.pubkeyHex) }, e1RotationPreview: { recipients: [], unverifiedMembers: [] } });
+    store.refreshE1WorkspaceStatus = vi.fn(async () => null);
+    const other = getPublicKey(generateSecretKey());
+    try {
+      governanceOverrides.rotate = async () => ({ status: {}, unshared: [{ recipientPubkey: net.identity.pubkeyHex, code: null }], unverifiedMembers: [] });
+      await store.rotateE1Key();
+      expect(store.e1PanelNotice).toMatch(/^Key rotated\. /);
+      expect(store.e1PanelNotice).toContain('Your other devices have not received the new key yet.');
+      expect(store.e1PanelNotice).not.toContain('member(s) have not received');
+      store.e1RotationPreview = { recipients: [], unverifiedMembers: [] };
+      governanceOverrides.rotate = async () => ({ status: {}, unshared: [{ recipientPubkey: other, code: null }, { recipientPubkey: net.identity.pubkeyHex, code: null }], unverifiedMembers: [] });
+      await store.rotateE1Key();
+      expect(store.e1PanelNotice).toContain('1 member(s) have not received the new key yet.');
+      expect(store.e1PanelNotice).toContain('Your other devices have not received the new key yet.');
+      store.e1RotationPreview = { recipients: [], unverifiedMembers: [] };
+      governanceOverrides.rotate = async () => ({ status: {}, unshared: [], unverifiedMembers: [] });
+      await store.rotateE1Key();
+      expect(store.e1PanelNotice).toBe('Key rotated. New items use the new key; people who were removed cannot read them.');
+    } finally {
+      governanceOverrides.rotate = null;
+    }
   });
 
   it('refuses when the signer is not the signed-in account', async () => {

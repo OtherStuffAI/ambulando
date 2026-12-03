@@ -2,7 +2,7 @@
   "contract": "workspace-encryption-e1",
   "note": "Byte copy of the shared NStack SDK for the isolated web pilot. Do not edit vendored files; resync with scripts/sync-e1-sdk.mjs.",
   "source_repository": "tower",
-  "source_commit": "d9e743f3eeba11f5d134492ece258d101d0853a3",
+  "source_commit": "32f4e08a935bdadaeff3807bd0807a362fcfe4f2",
   "files": [
     {
       "target": "workspace-e1.ts",
@@ -15,8 +15,8 @@
       "target": "workspace-e1-keyring.ts",
       "source_path": "src/crypto/workspace-e1-keyring.ts",
       "source_tracked_at_commit": true,
-      "source_sha256": "66d3c798d6bdfc494de6a66b6eac3f14343d379924a3516f39d4fd78ea049fc4",
-      "vendored_sha256": "66d3c798d6bdfc494de6a66b6eac3f14343d379924a3516f39d4fd78ea049fc4"
+      "source_sha256": "d907938d911738ed545c1120de3045daed3365455e80ebc9cf04b653ee0fbf88",
+      "vendored_sha256": "d907938d911738ed545c1120de3045daed3365455e80ebc9cf04b653ee0fbf88"
     },
     {
       "target": "workspace-e1-fixture-subset.json",

@@ -419,10 +419,14 @@ export const e1WorkspaceManagerMixin = {
     if (!this.e1RotationPreview) return this.previewE1KeyRotation();
     return this.e1Run('Rotate key', async () => {
       const context = this.e1Context();
-      const result = await rotateE1WorkspaceKey({ custody: await this.e1Custody(), transport: context.transport, identity: await this.e1Identity(), workspaceId: context.workspaceId });
+      const identity = await this.e1Identity();
+      const result = await rotateE1WorkspaceKey({ custody: await this.e1Custody(), transport: context.transport, identity, workspaceId: context.workspaceId });
       this.e1RotationPreview = null;
       const notes = ['Key rotated. New items use the new key; people who were removed cannot read them.'];
-      if (result.unshared.length) notes.push(`${result.unshared.length} member(s) have not received the new key yet. It is kept on this device; use Retry sharing new key.`);
+      // A rotation also shares the new key with this account's other devices; that pending grant is not another member.
+      const otherMembers = result.unshared.filter((entry) => entry.recipientPubkey !== identity.pubkeyHex);
+      if (otherMembers.length) notes.push(`${otherMembers.length} member(s) have not received the new key yet. It is kept on this device; use Retry sharing new key.`);
+      if (otherMembers.length !== result.unshared.length) notes.push('Your other devices have not received the new key yet. It is kept on this device; use Retry sharing new key.');
       if (result.unverifiedMembers.length) notes.push(`${result.unverifiedMembers.length} member(s) were not verified by this device and did not receive the new key. A key holder who verified them can use Share current key.`);
       this.e1PanelNotice = notes.join(' ');
       await this.refreshE1WorkspaceStatus();

@@ -541,14 +541,15 @@ describe('review fixes F1-F4', () => {
     const lossy = {
       ...aliceTransport,
       submitPolicy: async (id, body) => {
-        expect(await countPendingE1RollGrants({ custody: alice.custody, workspaceId })).toBe(1);
+        // bob's grant plus the self-device grant to alice's own account.
+        expect(await countPendingE1RollGrants({ custody: alice.custody, workspaceId })).toBe(2);
         await aliceTransport.submitPolicy(id, body);
         throw httpError(504, null);
       },
     };
     await expect(rotateE1WorkspaceKey({ custody: alice.custody, transport: lossy, identity: alice.identity, workspaceId })).rejects.toMatchObject({ code: 'e1_outcome_unconfirmed' });
     const retried = await retryPendingE1Change({ custody: alice.custody, transport: aliceTransport, identity: alice.identity, workspaceId });
-    expect(retried).toMatchObject({ state: 'committed', delivery: { delivered: [bob.identity.pubkeyHex], remaining: [] } });
+    expect(retried).toMatchObject({ state: 'committed', delivery: { delivered: [bob.identity.pubkeyHex, alice.identity.pubkeyHex], remaining: [] } });
     expect(await countPendingE1RollGrants({ custody: alice.custody, workspaceId })).toBe(0);
     expect((await sync(bob)).state).toBe('current');
     expect(await bob.custody.status(workspaceId)).toMatchObject({ active_epoch: '2' });
@@ -559,10 +560,10 @@ describe('review fixes F1-F4', () => {
     const aliceTransport = tower.transportFor(alice.identity.pubkeyHex);
     const flaky = { ...aliceTransport, submitGrant: async () => { throw httpError(503, null); } };
     const rolled = await rotateE1WorkspaceKey({ custody: alice.custody, transport: flaky, identity: alice.identity, workspaceId });
-    expect(rolled.unshared).toEqual([{ recipientPubkey: bob.identity.pubkeyHex, code: null }]);
-    expect(await countPendingE1RollGrants({ custody: alice.custody, workspaceId })).toBe(1);
+    expect(rolled.unshared).toEqual([{ recipientPubkey: bob.identity.pubkeyHex, code: null }, { recipientPubkey: alice.identity.pubkeyHex, code: null }]);
+    expect(await countPendingE1RollGrants({ custody: alice.custody, workspaceId })).toBe(2);
     expect((await sync(bob)).state).toBe('waiting_for_key');
-    expect((await sync(alice)).delivery).toMatchObject({ delivered: [bob.identity.pubkeyHex] });
+    expect((await sync(alice)).delivery).toMatchObject({ delivered: [bob.identity.pubkeyHex, alice.identity.pubkeyHex] });
     expect((await sync(alice)).delivery).toMatchObject({ delivered: [] });
     expect((await sync(bob)).state).toBe('current');
     const rollGrantsToBob = tower.ws.get(workspaceId).grants.filter((event) => {
@@ -577,7 +578,8 @@ describe('review fixes F1-F4', () => {
     const aliceTransport = tower.transportFor(alice.identity.pubkeyHex);
     await rotateE1WorkspaceKey({ custody: alice.custody, transport: { ...aliceTransport, submitGrant: async () => { throw httpError(503, null); } }, identity: alice.identity, workspaceId });
     tower.removeMember(workspaceId, bob.identity.pubkeyHex);
-    expect((await sync(alice)).delivery).toMatchObject({ delivered: [], dropped: [bob.identity.pubkeyHex], remaining: [] });
+    // alice's own self-device grant is still delivered; only the removed member's grant is dropped.
+    expect((await sync(alice)).delivery).toMatchObject({ delivered: [alice.identity.pubkeyHex], dropped: [bob.identity.pubkeyHex], remaining: [] });
     expect(await countPendingE1RollGrants({ custody: alice.custody, workspaceId })).toBe(0);
   });
 

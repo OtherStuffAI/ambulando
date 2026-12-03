@@ -6290,6 +6290,13 @@
       "notes": [
         "When the profile menu shows long sync or download notices, it now stays within the window and scrolls, so actions such as Manage Workspace and Log out remain reachable."
       ]
+    },
+    {
+      "buildNumber": 2813,
+      "label": "New keys reach your other devices",
+      "notes": [
+        "When you rotate an encrypted workspace's key, your other signed-in devices now receive the new key too, so they can keep sending and reading without restoring a backup."
+      ]
     }
   ]
 }
