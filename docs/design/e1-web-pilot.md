@@ -604,7 +604,7 @@ Other hooks:
 - `global-search-input` (command palette), opened with `command-palette-open`;
 - navigation: `manage-workspace-open` (avatar menu and sidebar) → `settings-tab-encryption`;
 - tasks: `task-description-edit` → `task-description-input` (rich editor; commit with `task-save`, never on blur or Enter), and the existing `[data-new-task-input]`;
-- documents: `new-doc-button` → `new-doc-title-input` (Enter or `new-doc-submit`); in an open document `doc-title-input` is the title, `doc-edit-toggle` enters edit mode (from View: the rich editor, under the edit lease) and saves on exit, `doc-body-input` is the rich body (remote autosave after 15 s otherwise);
+- documents: each Docs list row (`.doc-item`) carries its existing record id and row type as `data-doc-row-id` and `data-doc-row-type` (`document`, `directory` or `file`), so a row can be opened by id before its encrypted title decrypts. These are identity only: no `data-record-id` or E1 markers, and verification stays on the open document's header. List titles still decrypt only when the document is opened; `new-doc-button` → `new-doc-title-input` (Enter or `new-doc-submit`); in an open document `doc-title-input` is the title, `doc-edit-toggle` enters edit mode (from View: the rich editor, under the edit lease) and saves on exit, `doc-body-input` is the rich body (remote autosave after 15 s otherwise);
 - `e1-notice` holds the Encryption card's result message.
 
 The pilot build sets `VITE_E1_PILOT=1`; any other value hides the pilot UI.

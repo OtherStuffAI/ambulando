@@ -6219,6 +6219,12 @@
       "notes": [
         "Encrypted tasks no longer stay on Decrypting… after a reload or a quick edit, and a task that can no longer be read never keeps showing its old text."
       ]
+    },
+    {
+      "buildNumber": 2803,
+      "label": "Stable encrypted document list row identity",
+      "notes": [],
+      "noUserVisibleChanges": true
     }
   ]
 }

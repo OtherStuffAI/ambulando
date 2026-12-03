@@ -5456,6 +5456,8 @@
                         <li
                       class="doc-item"
                       role="row"
+                      :data-doc-row-id="row.item.record_id"
+                      :data-doc-row-type="row.type"
                       :class="{
                         'doc-item-folder': row.type === 'directory',
                         'doc-item-selecting': $store.chat.docSelectionMode && row.type === 'document',
