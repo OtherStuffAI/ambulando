@@ -6,6 +6,7 @@
  * and should be spread into the store definition.
  */
 
+import { registerE1PlaintextCache } from './e1/memory-caches.js';
 import { compareIndexedTasks } from './task-index-keys.js';
 import { sortScopesPersonally } from './scope-order.js';
 import {
@@ -295,7 +296,7 @@ export const TASK_BOARD_SORT_MODES = Object.freeze([
 const EMPTY_ARRAY = Object.freeze([]);
 const scopesMapCache = new WeakMap();
 const taskGraphCache = new WeakMap();
-const taskBoardDerivedCache = new WeakMap();
+const taskBoardDerivedCache = registerE1PlaintextCache('task-board-derived', new WeakMap());
 
 function chooseTaskRecord(current, candidate) {
   const currentVersion = Number(current?.version ?? 0);

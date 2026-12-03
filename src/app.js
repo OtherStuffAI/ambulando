@@ -1,3 +1,4 @@
+import { registerE1PlaintextCache } from './e1/memory-caches.js';
 import { genericInboxManagerMixin } from './app-data/inbox-manager.js';
 import { workspaceReportMixin } from './napplets/workspace-report-app.js';
 import { artefactsMixin } from './artefacts.js';
@@ -372,7 +373,7 @@ import {
 import { createWorkroomDetailState, workroomDetailMixin } from './workroom-detail-manager.js';
 import { createRecordTransferState, recordTransferManagerMixin } from './record-transfer-manager.js';
 
-const markdownRenderCaches = new WeakMap();
+const markdownRenderCaches = registerE1PlaintextCache('markdown-render', new WeakMap());
 
 function renderMarkdownCached(store, source, inlineReferences) {
   let cache = markdownRenderCaches.get(store);
@@ -415,6 +416,9 @@ function documentRecordSignature(document = {}) {
     String(document?.content_storage_content_type || ''),
     JSON.stringify(document?.pg_file_metadata || {}),
     String(document?.pg_current_version_id || ''),
+    String(document?.e1_state || ''),
+    String(document?.e1_author_npub || ''),
+    String(document?.e1_revision?.revision_write_uuid || ''),
   ].join('|');
 }
 
@@ -3557,6 +3561,12 @@ export function initApp() {
         : [];
       if (!sameListBySignature(this.documents, nextDocuments, documentRecordSignature)) {
         this.documents = nextDocuments;
+      }
+      // Lock, sign-out or identity purges reach the open editor and the mention index here (the live query).
+      this.clearSelectedDocE1Plaintext?.();
+      const indexed = new Set((this.mentionDocumentIndex || []).map((doc) => doc?.record_id));
+      for (const doc of nextDocuments) {
+        if (indexed.has(doc?.record_id) && (doc.pg_e1 || doc.e1_state) && doc.e1_state !== 'decrypted') this.patchMentionDocumentIndex(doc);
       }
       this.docRichEditorAdapter?.refreshWikiLinks?.();
       this.refreshOpenDocFromLatestDocument({ force: false });
@@ -9657,7 +9667,9 @@ export function initApp() {
       const docId = String(recordId || '').trim();
       if (!docId || !isTowerPgBackendMode()) return Promise.resolve(null);
       const existing = this.documents.find((item) => item.record_id === docId);
-      if (existing?.content_storage_status === 'loaded' && options.force !== true) return Promise.resolve(existing);
+      // An encrypted row counts as loaded only once its revision is decrypted.
+      if (existing?.content_storage_status === 'loaded' && (!existing.pg_e1 || existing.e1_state === 'decrypted')
+        && options.force !== true) return Promise.resolve(existing);
       if (this.docHydrationInFlightById?.[docId]) return this.docHydrationInFlightById[docId];
       const hydration = this.requestTowerSyncFamily?.('document', docId, { force: true })
         .catch((error) => {

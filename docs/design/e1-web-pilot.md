@@ -167,6 +167,35 @@ are Tower PG only.
      unknown or encrypted.
    - The record write seals `{title, body}` and uploads only the container. It
      then signs M and sends no summary, title or metadata.
+   - Edit leases are exclusive (`document_edit_session_v1`) in encrypted and
+     unknown workspaces, even when Tower also advertises
+     `document_concurrent_edit_v1`. Only a resolved standard workspace
+     negotiates concurrent sessions. An E1 update is bound to the previous
+     revision and row version, and Tower checks it with the lease token. The
+     gate accepts only the exclusive marker on acquire. When Tower offers
+     concurrent sessions, the state is resolved before the acquire. If the
+     workspace, actor, origin or editor visit changes meanwhile, nothing is
+     sent.
+   - A document is editor-ready, leasable and persistable only as a verified,
+     decrypted revision. Pending, locked, missing-key, unsupported and
+     verify-failed rows stay read-only, so a notice is never saved as a body.
+   - Opening always fetches and decrypts the body until the row is decrypted.
+     A pending row is never treated as loaded, including by prefetches and the
+     post-acquire fresh read, which opens the container through the verified
+     E1 path.
+   - Local merges keep decrypted fields only for a pending re-delivery of the
+     same signed revision (`metadata.e1.m_event.id`). A changed revision or an
+     explicit locked/failed outcome replaces them, and storage fields are never
+     merged onto an encrypted row. A purge (lock, sign-out, identity change)
+     marks document rows `e1_purged`. That outcome always wins and stays in
+     force for the revision until a new verified decrypt clears it, so the
+     live query can never restore a cleared copy. A decrypted copy is kept
+     only while custody is unlocked for the same reader (`e1_reader`). The
+     purge also clears `e1_author_npub`.
+   - When the open document leaves the decrypted state, its editor buffers,
+     rich editor content, saved snapshot and in-memory draft copy are replaced
+     by the notice, and editing stops. Stored local drafts keep their
+     existing policy.
 5. These are refused before any request:
    - message edits and deletes;
    - comments, files, folders and audio;
@@ -242,7 +271,70 @@ are Tower PG only.
     passphrase for off-device protection, and sign out plus clear site data to
     remove keys from a shared device.
   - Decrypted rows stay in IndexedDB while the same identity is signed in and
-    unlocked, including across restarts. Local drafts are user plaintext and kept.
+    unlocked, including across restarts.
+  - **Encrypted-document drafts are sealed** (`src/e1/document-drafts.js`).
+    - A document draft carries decrypted server content: its body is the server
+      body plus edits, and it has base, review, preserved and recovery copies.
+    - The full draft row is sealed with the existing custody protector:
+      `saveSealed`/`listSealed`/`deleteSealed`, kind `doc_draft`, with AAD
+      binding the identity, workspace and document. Dexie keeps only a
+      content-free stub with ids, status, revision and preserved count.
+    - Every seal is a new record, `<document>:<sealed_ref>`, under the same
+      kind and AAD, so a seal never overwrites another revision. The stub names
+      the exact `sealed_ref` and `draft_revision`, and is published by
+      compare-and-swap. A superseded record is deleted only after its
+      replacement is published.
+      - A legacy migration that loses the row to a newer write removes only
+        its own unpublished record.
+      - Opening verifies the sealed `sealed_ref`, `draft_revision`, document
+        and workspace against the stub. A mismatch never opens, and nothing is
+        deleted.
+      - A draft that does not open for this account (another identity, or a
+        mismatch) is never replaced or discarded by it.
+    - Only the same identity with unlocked custody can open it. While locked,
+      or for another identity, the draft is not offered, and it is never
+      deleted. A draft write while custody is locked is refused rather than
+      stored as plaintext.
+    - Plaintext drafts left by earlier builds are sealed while custody is still
+      unlocked: before lock, before sign-out forgets custody, and on unlocked
+      worker passes. This happens only when the draft's recorded base reader is
+      the current identity. Unattributable drafts are kept as they are, never
+      deleted, and Lock reports them.
+    - Protection is the custody level. The device key is non-extractable but
+      stays on the device, so sealing removes plaintext at rest and binds the
+      draft to the identity behind the app lock. It does not protect against
+      same-origin code with the browser profile.
+    - The purge also refreshes or clears the in-memory mention document index.
+    - Lock does not rely on section live queries; Settings has none for
+      records. Right after the custody lock it does three things:
+      - clears decrypted E1 message, task and document rows held in the app
+        store's memory (`purgeE1PlaintextInMemory`);
+      - resets the mention index;
+      - clears the open editor.
+    - `resetE1PlaintextMemory()` is the single in-memory reset. Lock calls it,
+      and so does a login as another identity; logout clears the presentation
+      cache and the registered caches itself. It clears:
+      - the E1 rows in the store;
+      - the per-channel `chatPresentationCache`;
+      - every store-keyed derived cache registered in `src/e1/memory-caches.js`
+        (`markdown-render`, `chat-derived`, `channel-sidebar-projection`,
+        `task-board-derived`, `autopilot-overview-projection`,
+        `file-browser-rows`);
+      - the decrypted rows inside `TowerSyncService` completed-command results.
+        The idempotency keys stay.
+      - the mention index;
+      - the open editor, including an open draft restore choice. The sealed
+        draft stays stored and is offered again after unlock.
+      - the text preview cache (not an E1 family; cleared as defense in
+        depth).
+    - Caches keyed by row arrays, rows or DOM elements (`taskGraphCache`,
+      `referencesByRow`, composer models) become unreachable once the rows are
+      replaced. Report caches hold server-computed data, which never contains
+      E1 plaintext. User composer drafts follow the user-plaintext policy.
+    - A draft delete removes its exact sealed record inside the same per-key
+      queue, so a following write's new record is never removed.
+  - User-only composer drafts and pending or failed outgoing rows remain user
+    plaintext under the existing policy.
 
 ## Key custody and governance
 

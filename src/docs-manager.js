@@ -247,6 +247,9 @@ function decodeStoredRecoveryContent(bodyResult = {}) {
 }
 
 export function isDocumentContentReadyForEditor(item = {}) {
+  // An encrypted document is complete only as its verified, decrypted revision. Pending, locked,
+  // failed and unverifiable rows hold a state notice, never the body.
+  if (item?.pg_e1 || item?.e1_state) return item.e1_state === 'decrypted' && Boolean(item.e1_revision);
   if (!item?.content_storage_object_id) return true;
   if (item.content_storage_status === 'loaded') return true;
   // Storage-backed collection rows may carry only the inline preview in
@@ -1480,6 +1483,14 @@ export const docsManagerMixin = {
         const row = mapPgDocToLocal({ ...result.doc, canonical_version: result.canonical_version }, {
           workspaceOwnerNpub: context.workspaceOwnerNpub,
         });
+        if (row.pg_e1) {
+          // The body is the signed container: open it through the verified E1 path, never as text.
+          const { decryptE1DocumentForHydration } = await import('./e1/materialize.js');
+          const opened = await decryptE1DocumentForHydration(row, result, { sessionNpub: context.sessionNpub });
+          if (options.isCurrent && !options.isCurrent()) return null;
+          if (options.requireComplete && !isDocumentContentReadyForEditor(opened)) return null;
+          return opened;
+        }
         const model = decodeStoredRecoveryContent(result);
         if (options.requireComplete && !model) return null;
         return model ? { ...row, ...model, content_storage_status: 'loaded' } : row;
@@ -1575,6 +1586,8 @@ export const docsManagerMixin = {
       editor_state_format: contentModel?.editor_state_format ?? null,
       editor_state_version: contentModel?.editor_state_version ?? null,
       needs_head_check: this.docNeedsHeadCheck === true || !isOnlineForPgEdit(),
+      // Encrypted document drafts are sealed (src/e1/document-drafts.js), never stored as plaintext.
+      e1_document: Boolean(item?.pg_e1 || item?.e1_state),
       base_document: this.docSavedSnapshot || this.docLocalDraft?.base_document || (isDocumentContentReadyForEditor(item) ? toRaw(item) : null),
       review_state: this.docReview ? toRaw(this.docReview) : (this.docLocalDraft?.review_state || null),
       review_previous: toRaw(this.docReviewPrevious || this.docLocalDraft?.review_previous || []),
@@ -2325,7 +2338,7 @@ export const docsManagerMixin = {
     const lease = this.docEditLeaseInfo || session?.blockedLease || session?.inspectedLease;
     return isTowerPgBackendMode() && isSyncedPgRecord(item) && isOnlineForPgEdit()
       && !this.docTakeoverInFlight && this.docEditAccessState !== 'acquiring' && session?.documentProtocolSupported === true
-      && session?.documentConcurrentSupported !== true
+      && (session?.documentConcurrentSupported !== true || session?.documentExclusiveOnly === true)
       && Boolean(lease?.id);
   },
 
@@ -2516,9 +2529,34 @@ export const docsManagerMixin = {
     return true;
   },
 
+  /**
+   * An open encrypted document that leaves the decrypted state (lock, sign-out, identity change,
+   * failed or locked open) keeps no plaintext in the editor: buffers, rich editor content, saved
+   * snapshot and the in-memory draft copy are replaced by the row's notice and editing stops.
+   * Stored local drafts are untouched.
+   */
+  clearSelectedDocE1Plaintext() {
+    const item = this.selectedDocument;
+    if (!item || !(item.pg_e1 || item.e1_state) || isDocumentContentReadyForEditor(item)) return false;
+    if (item.record_id !== this.docEditBaseRecordId) return false;
+    const holdsText = this.docEditorBodyLoaded || this.docEditDraftDirty || this.docLocalDraft || this.docRecovery || this.docDraftChoice
+      || this.docEditorContent || (this.docEditorBlocks || []).length > 0 || this.docEditorTitle !== (item.title ?? '');
+    if (!holdsText) return false;
+    this.cancelDocAutosave?.();
+    this.docLocalDraft = null;
+    // An open restore choice holds the opened (sealed) draft; the stored sealed copy is untouched
+    // and the choice is offered again after unlock.
+    this.docDraftChoice = null;
+    this.applySelectedDocAuthoritativeContent(item, { preserveSelection: false });
+    this.docRichEditorAdapter?.setEditable?.(false);
+    if (['editing', 'acquiring', 'offline', 'recovery', 'conflict'].includes(this.docEditAccessState)) this.docEditAccessState = 'ready';
+    return true;
+  },
+
   observeSelectedDocAuthoritativeVersion() {
     const item = this.selectedDocument;
     if (!item || item.record_id !== this.docEditBaseRecordId) return false;
+    if (this.clearSelectedDocE1Plaintext()) return true;
     const currentVersion = Number(item.version || 0);
     const baseVersion = Number(this.docEditBaseRowVersion || 0);
     if (currentVersion < baseVersion) return false;

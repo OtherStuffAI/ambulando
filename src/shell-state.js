@@ -1,3 +1,4 @@
+import { resetE1PlaintextCaches } from './e1/memory-caches.js';
 import { clearPgAuthorityPresentation } from './pg-authority-presentation.js';
 /**
  * Shell state module — owns app-level state that is not section-domain-specific.
@@ -305,6 +306,7 @@ export function detachLoggedOutWorkspace(store) {
   store.localWorkspaceCoreLoadedForKey = '';
   closeWorkspaceDb();
   store.chatPresentationCache?.clear?.();
+  resetE1PlaintextCaches(store);
   store.closeMentionPopover?.();
   for (const key of [
     'channels', 'messages', 'groups', 'documents', 'directories', 'tasks',
@@ -1344,6 +1346,8 @@ export function createShellState(options = {}) {
         const npub = await pubkeyToNpub(storedAuth.pubkey);
         if (this.session?.npub && this.session.npub !== npub) {
           clearActiveWorkspaceKey();
+          // Another identity: nothing the previous one decrypted stays in memory.
+          this.resetE1PlaintextMemory?.();
         }
         this.session = {
           pubkey: storedAuth.pubkey,
@@ -1378,6 +1382,8 @@ export function createShellState(options = {}) {
 
         if (this.session?.npub && this.session.npub !== npub) {
           clearActiveWorkspaceKey();
+          // Another identity: nothing the previous one decrypted stays in memory.
+          this.resetE1PlaintextMemory?.();
         }
         this.session = { pubkey, npub, method };
         setActiveSessionNpub(npub);
@@ -1445,6 +1451,8 @@ export function createShellState(options = {}) {
       this.messages = [];
       this.groups = [];
       this.documents = [];
+      this.mentionDocumentIndex = [];
+      this._mentionDocumentIndexLoaded = false;
       this.directories = [];
       this.fileMessages = [];
       this.fileComments = [];

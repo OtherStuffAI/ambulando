@@ -3530,6 +3530,20 @@ describe('docsManagerMixin canonical row normalization', () => {
     expect(store.docEditBaseRowVersion).toBe(44);
   });
 
+  it('treats an encrypted document as editor-ready only when its revision is verified and decrypted', () => {
+    const contentModel = richDocContentModel('Body');
+    const e1 = { pg_e1: { m_event: { id: 'm-1' } }, content_storage_object_id: null, content_storage_status: 'loaded', ...contentModel };
+    expect(isDocumentContentReadyForEditor({ ...e1, e1_state: 'decrypted', e1_revision: { revision_write_uuid: 'r-1' } })).toBe(true);
+    for (const state of ['pending', 'locked', 'missing_key', 'unsupported', 'verify_failed']) {
+      expect(isDocumentContentReadyForEditor({ ...e1, e1_state: state, e1_revision: null })).toBe(false);
+    }
+    expect(isDocumentContentReadyForEditor({ ...e1, e1_state: 'decrypted', e1_revision: null })).toBe(false);
+    // Quarantined unsigned rows carry a state without E1 metadata.
+    expect(isDocumentContentReadyForEditor({ content_storage_object_id: null, e1_state: 'verify_failed' })).toBe(false);
+    // Standard documents are unchanged: no storage id is still complete.
+    expect(isDocumentContentReadyForEditor({ content_storage_object_id: null, content: 'plain' })).toBe(true);
+  });
+
   it('recognizes explicit local editor models on fresh storage-backed remote rows', () => {
     const contentModel = richDocContentModel('Authoritative local body');
     const base = {
@@ -5116,6 +5130,11 @@ describe('explicit document device takeover', () => {
     store.pgEditLeaseSessions[`document:${record.record_id}`].documentProtocolSupported = false;
     expect(store.canTakeOverSelectedDocEditing()).toBe(false);
     store.pgEditLeaseSessions[`document:${record.record_id}`].documentProtocolSupported = true;
+    // Concurrent sessions have no takeover, unless this workspace resolved to exclusive sessions (encrypted/unknown).
+    store.pgEditLeaseSessions[`document:${record.record_id}`].documentConcurrentSupported = true;
+    expect(store.canTakeOverSelectedDocEditing()).toBe(false);
+    store.pgEditLeaseSessions[`document:${record.record_id}`].documentExclusiveOnly = true;
+    expect(store.canTakeOverSelectedDocEditing()).toBe(true);
     vi.stubGlobal('navigator', { onLine: false });
     try { expect(store.canTakeOverSelectedDocEditing()).toBe(false); }
     finally { vi.unstubAllGlobals(); }

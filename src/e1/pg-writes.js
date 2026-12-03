@@ -88,6 +88,7 @@ export function overlayAcceptedPlaintext(row, mEvent, fields) {
     e1_reader: revision.author_pubkey,
     e1_state: 'decrypted',
     e1_revision: revision,
+    ...(row.pg_record_type === 'doc' ? { e1_purged: false } : {}),
   };
 }
 

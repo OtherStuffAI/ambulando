@@ -2,6 +2,7 @@ import { getWorkspaceDb } from '../db.js';
 import { runE1DecryptPass, quarantineUnsignedE1Rows } from './materialize.js';
 import { getE1KeyStore, isE1PilotEnabled } from './gate.js';
 import { purgeE1Plaintext } from './purge.js';
+import { sealLegacyE1DocumentDrafts } from './document-drafts.js';
 import { persistE1Observations, sessionIdentityHex } from './workspace-mode.js';
 
 // Full-table sweeps run once per custody state, not per bundle: later bundles
@@ -34,6 +35,8 @@ export async function runE1PassAfterMaterialization(store = {}, { env, keyring =
     let quarantined = 0;
     if (sweepKey !== lastSweepKey) {
       // Restart/worker account switch: plaintext decrypted under another reader or behind a lock never stays.
+      // Earlier builds' plaintext drafts of this reader are sealed while unlocked; others stay unmigrated, never deleted.
+      if (unlocked) await sealLegacyE1DocumentDrafts({ db: workspaceDb, keyring }).catch(() => null);
       purged = await purgeE1Plaintext(workspaceDb, unlocked ? { keepReader: identityHex } : {});
       quarantined = expected ? await quarantineUnsignedE1Rows({ db: workspaceDb, workspaceId }) : 0;
       lastSweepKey = sweepKey;

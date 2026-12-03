@@ -1,3 +1,4 @@
+import { deleteSealedDocumentDraft, deleteSupersededSealedDraft, inspectDocumentDraft, isE1DocumentDraft, openDocumentDraft, sealDocumentDraft } from './e1/document-drafts.js';
 import { readPublicationHold, consumeThreadDocDetaches } from './docs/publication-holds.js';
 import { canonicalProfileNpub, profileHex, mergeUsableProfile, usableProfileText } from './profile-identity.js';
 import { yieldToBrowser } from './utils/yield-to-browser.js';
@@ -1103,18 +1104,42 @@ function queueDocumentDraftWrite(db, draftKey, operation) {
   return next;
 }
 
+// Seals `row` as a new record and publishes its stub. A previous sealed stub must open for this
+// identity and revision first: another account's or an unverified draft is kept, never replaced.
+async function publishSealedDocumentDraft(db, draftKey, row, previous) {
+  if (previous?.e1_sealed === true) {
+    const { state } = await inspectDocumentDraft(previous);
+    if (state !== 'opened') throw new Error(`The protected local draft for this document is ${state === 'locked' ? 'locked' : 'unavailable to this account'}; it is kept unchanged.`);
+  }
+  const stub = await sealDocumentDraft(row);
+  const replaced = await db.transaction('rw', db.document_drafts, async () => {
+    const current = await db.document_drafts.get(draftKey);
+    await db.document_drafts.put(stub);
+    return current;
+  });
+  await deleteSupersededSealedDraft(replaced, stub);
+  return stub;
+}
+
 // Accepted/replaced drafts share the existing local draft journal, but never
 // count as the current working draft. Ordinary clear/undo preserves this archive.
 export async function preserveDocumentDraftCopy(draft) {
   const db = _currentWorkspaceDb;
   const key = documentDraftKey(draft?.workspace_id, draft?.document_id);
   if (!db || !key) throw new Error('Local draft storage is unavailable');
-  const copy = sanitizeForStorage({ ...draft, preserved_copies: undefined,
+  const copy = sanitizeForStorage({ ...draft, preserved_copies: undefined, e1_sealed: undefined, preserved_count: undefined,
     preserved_at: new Date().toISOString(), preserved_id: crypto.randomUUID() });
   await queueDocumentDraftWrite(db, key, async () => {
-    const current = await db.document_drafts.get(key);
-    await db.document_drafts.put({ ...(current || draft), draft_key: key,
-      preserved_copies: [...(current?.preserved_copies || []), copy] });
+    const stored = await db.document_drafts.get(key);
+    // Encrypted documents: the whole row, copies included, is sealed; Dexie keeps a stub.
+    if (stored?.e1_sealed === true || isE1DocumentDraft(draft)) {
+      const current = stored?.e1_sealed === true ? await openDocumentDraft(stored) : stored;
+      const next = { ...(current || draft), draft_key: key, preserved_copies: [...(current?.preserved_copies || []), copy] };
+      await publishSealedDocumentDraft(db, key, sanitizeForStorage(next), stored);
+      return;
+    }
+    await db.document_drafts.put({ ...(stored || draft), draft_key: key,
+      preserved_copies: [...(stored?.preserved_copies || []), copy] });
   });
   return copy;
 }
@@ -1125,6 +1150,7 @@ export async function getPreservedDocumentDraftCopies(workspaceId, documentId) {
   if (!db || !key) return [];
   while (documentDraftWrites.has(`${db.name}:${key}`)) await documentDraftWrites.get(`${db.name}:${key}`);
   const row = await withDocumentDraftDb(db, () => db.document_drafts.get(key));
+  if (row?.e1_sealed === true) return (await openDocumentDraft(row))?.preserved_copies || [];
   return row?.preserved_copies || [];
 }
 
@@ -1135,7 +1161,9 @@ export async function getDocumentDraft(workspaceId, documentId) {
   const key = `${db.name}:${draftKey}`;
   while (documentDraftWrites.has(key)) await documentDraftWrites.get(key);
   const row = await withDocumentDraftDb(db, () => db.document_drafts.get(draftKey));
-  return row?.draft_status === 'archive' ? null : row;
+  if (row?.draft_status === 'archive') return null;
+  // A sealed draft opens only for the same identity with unlocked custody.
+  return row?.e1_sealed === true ? openDocumentDraft(row) : row;
 }
 
 export async function upsertDocumentDraft(draft = {}) {
@@ -1155,6 +1183,13 @@ export async function upsertDocumentDraft(draft = {}) {
   if (!db) return row;
   await queueDocumentDraftWrite(db, draftKey, async () => {
     const previous = await db.document_drafts.get(draftKey);
+    if (previous?.e1_sealed === true || isE1DocumentDraft(row)) {
+      // Never plaintext: sealing throws while custody is locked, and nothing is written.
+      const opened = previous?.e1_sealed === true ? await openDocumentDraft(previous) : previous;
+      row.preserved_copies = opened?.preserved_copies || row.preserved_copies || [];
+      await publishSealedDocumentDraft(db, draftKey, row, previous);
+      return;
+    }
     row.preserved_copies = previous?.preserved_copies || row.preserved_copies || [];
     await db.document_drafts.put(row);
   });
@@ -1209,15 +1244,35 @@ export async function deleteDocumentDraft(workspaceId, documentId) {
   const draftKey = documentDraftKey(workspaceId, documentId);
   const db = _currentWorkspaceDb;
   if (!draftKey || !db) return false;
-  return queueDocumentDraftWrite(db, draftKey, () => db.transaction('rw', db.sync_state, db.document_drafts, async () => {
-    if (await readPublicationHold(db, workspaceId, documentId)) return false;
-    const previous = await db.document_drafts.get(draftKey);
-    if (previous?.preserved_copies?.length) {
-      await db.document_drafts.put({ draft_key: draftKey, workspace_id: workspaceId, document_id: documentId,
-        draft_status: 'archive', preserved_copies: previous.preserved_copies, updated_at: new Date().toISOString() });
-    } else await db.document_drafts.delete(draftKey);
-    return true;
-  }));
+  let removedSealed = null;
+  const deleted = await queueDocumentDraftWrite(db, draftKey, async () => {
+    // Another account's or an unverified sealed draft is never discarded by this account.
+    const stored = await db.document_drafts.get(draftKey);
+    if (stored?.e1_sealed === true && stored.draft_status !== 'archive' && (await inspectDocumentDraft(stored)).state !== 'opened') return false;
+    const outcome = await db.transaction('rw', db.sync_state, db.document_drafts, async () => {
+      if (await readPublicationHold(db, workspaceId, documentId)) return false;
+      const previous = await db.document_drafts.get(draftKey);
+      if (previous?.e1_sealed === true && previous.draft_revision !== stored?.draft_revision) return false;
+      if (previous?.e1_sealed === true) {
+        // The preserved copies stay sealed; the archive stub keeps them reachable.
+        if (Number(previous.preserved_count || 0) > 0) {
+          await db.document_drafts.put({ ...previous, draft_status: 'archive', updated_at: new Date().toISOString() });
+        } else {
+          await db.document_drafts.delete(draftKey);
+          removedSealed = previous;
+        }
+      } else if (previous?.preserved_copies?.length) {
+        await db.document_drafts.put({ draft_key: draftKey, workspace_id: workspaceId, document_id: documentId,
+          draft_status: 'archive', preserved_copies: previous.preserved_copies, updated_at: new Date().toISOString() });
+      } else await db.document_drafts.delete(draftKey);
+      return true;
+    });
+    // Still inside this key's queue, after the Dexie transaction: remove exactly the record the
+    // deleted stub named (the sealed store is a separate database). A later write seals a new record.
+    if (removedSealed) await deleteSealedDocumentDraft(workspaceId, documentId, removedSealed.sealed_ref).catch(() => false);
+    return outcome;
+  });
+  return deleted;
 }
 
 // ---------------------------------------------------------------------------

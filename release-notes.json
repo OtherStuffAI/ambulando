@@ -6167,6 +6167,14 @@
       "label": "Encrypted workspace pilot verification markers",
       "notes": [],
       "noUserVisibleChanges": true
+    },
+    {
+      "buildNumber": 2796,
+      "label": "Edit documents in encrypted pilot workspaces",
+      "notes": [
+        "Documents in encrypted pilot workspaces can be edited again instead of stopping at \"Edit access unavailable\".",
+        "An encrypted document opens for editing only after it is decrypted and verified; until then it stays read-only, and reopening it after a reload loads it again."
+      ]
     }
   ]
 }

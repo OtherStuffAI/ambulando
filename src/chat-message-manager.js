@@ -1,3 +1,4 @@
+import { registerE1PlaintextCache } from './e1/memory-caches.js';
 import { persistNewThreadDraft, clearNewThreadDraft, restoreNewThreadDraft, prepareNewThreadDraftClear, flushNewThreadDrafts } from './new-thread-drafts.js';
 import { inlineCounterState } from './text-attachments.js';
 import { withCanvasChatOrigin } from './canvas/chat-references.js';
@@ -108,7 +109,7 @@ import {
   standaloneChatFileAttachments,
 } from './chat-attachments.js';
 
-const chatDerivedCache = new WeakMap();
+const chatDerivedCache = registerE1PlaintextCache('chat-derived', new WeakMap());
 const THREAD_REPLY_PREVIEW_WORD_LIMIT = 50;
 const RESPONSE_ACTIVITY_WORDS = ['Thinking', 'Implementing', 'Writing'];
 const RESPONSE_ACTIVITY_SUFFIXES = ['.', '.+', '.*', '..+', '..*', '...', '+', '*'];

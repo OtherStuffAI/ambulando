@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { nip19 } from 'nostr-tools';
 import {
   acquirePgEditLeaseForRecord,
   DOCUMENT_EDIT_PROTOCOL,
@@ -428,9 +429,24 @@ describe('document lease connection identity', () => {
   });
 });
 
+const ACTOR_NPUB = nip19.npubEncode('11'.repeat(32));
+// A resolved standard workspace: Tower's PG capability list without workspace_e1_v1.
+function standardStore(seed = {}) {
+  const target = store({ session: { npub: ACTOR_NPUB }, ...seed });
+  target.currentWorkspace = { ...target.currentWorkspace, capabilities: ['pg_workspace_sync'] };
+  return target;
+}
+function encryptedStore(seed = {}) {
+  const target = store({ session: { npub: ACTOR_NPUB }, ...seed });
+  target.currentWorkspace = { ...target.currentWorkspace, workspaceId: `workspace-e1-${crypto.randomUUID()}`,
+    capabilities: ['pg_workspace_sync', 'workspace_e1_v1'], e1: { mode: 'encrypted_active' } };
+  return target;
+}
+
 describe('concurrent document capability negotiation', () => {
   const record = { record_id: 'concurrent-document', pg_backend: true, sync_status: 'synced' };
   const protocol = 'document_concurrent_edit_v1';
+  const store = standardStore;
 
   it('selects advertised concurrent sessions and validates matching acquire and renew echoes', async () => {
     const api = await import('../src/api.js');
@@ -508,4 +524,92 @@ it('preserves a concurrent editor and refuses acquisition after capability inspe
   await expect(acquirePgEditLeaseForRecord(target, record, 'document')).rejects.toMatchObject({ code: 'document_edit_protocol_mismatch' });
   expect(api.acquireTowerPgEditLease.mock.calls.length).toBe(before);
   expect(target.pgEditLeaseSessions['document:sticky-inspection'].editorSessionId).toBe('same-visit');
+});
+
+describe('document lease protocol by workspace encryption state', () => {
+  const protocol = 'document_concurrent_edit_v1';
+  const twoProtocols = { lease: null, document_edit_protocol: DOCUMENT_EDIT_PROTOCOL, document_edit_protocols: [DOCUMENT_EDIT_PROTOCOL, protocol] };
+  const echo = async (_workspace, body) => ({ document_edit_protocol: body.document_edit_protocol,
+    lease: { id: `lease-${body.entity_id}`, lease_token: `token-${body.entity_id}`, editor_session_id: body.editor_session_id } });
+  const record = (id) => ({ record_id: id, pg_backend: true, sync_status: 'synced' });
+
+  it.each([
+    ['encrypted', () => encryptedStore()],
+    ['unknown (no identity)', () => store()],
+    ['unknown (silent workspace)', () => store({ session: { npub: ACTOR_NPUB } })],
+  ])('an %s workspace acquires an exclusive session although Tower advertises concurrent editing', async (_label, make) => {
+    const api = await import('../src/api.js');
+    api.getTowerPgEditLease.mockResolvedValueOnce(twoProtocols);
+    api.acquireTowerPgEditLease.mockImplementationOnce(echo);
+    const target = make();
+    const id = `exclusive-${crypto.randomUUID()}`;
+    await acquirePgEditLeaseForRecord(target, record(id), 'document');
+    expect(api.acquireTowerPgEditLease.mock.lastCall[1]).toMatchObject({ entity_id: id, document_edit_protocol: DOCUMENT_EDIT_PROTOCOL, editor_session_id: expect.any(String) });
+    expect(target.pgEditLeaseSessions[`document:${id}`]).toMatchObject({ documentConcurrentSupported: true, documentExclusiveOnly: true,
+      documentProtocol: DOCUMENT_EDIT_PROTOCOL, acquireState: 'held' });
+  });
+
+  it('a standard workspace still negotiates concurrent sessions', async () => {
+    const api = await import('../src/api.js');
+    api.getTowerPgEditLease.mockResolvedValueOnce(twoProtocols);
+    api.acquireTowerPgEditLease.mockImplementationOnce(echo);
+    const target = standardStore();
+    await acquirePgEditLeaseForRecord(target, record('standard-doc'), 'document');
+    expect(api.acquireTowerPgEditLease.mock.lastCall[1].document_edit_protocol).toBe(protocol);
+    expect(target.pgEditLeaseSessions['document:standard-doc']).toMatchObject({ documentExclusiveOnly: false, documentProtocol: protocol });
+  });
+
+  it('fails closed to an exclusive session when the local encryption state cannot be read', async () => {
+    const api = await import('../src/api.js');
+    const { getE1KeyStore } = await import('../src/e1/gate.js');
+    const spy = vi.spyOn(getE1KeyStore(), 'expectsEncryption').mockRejectedValueOnce(new Error('idb unavailable'));
+    try {
+      api.getTowerPgEditLease.mockResolvedValueOnce(twoProtocols);
+      api.acquireTowerPgEditLease.mockImplementationOnce(echo);
+      await acquirePgEditLeaseForRecord(standardStore(), record('unreadable-state'), 'document');
+      expect(api.acquireTowerPgEditLease.mock.lastCall[1].document_edit_protocol).toBe(DOCUMENT_EDIT_PROTOCOL);
+    } finally { spy.mockRestore(); }
+  });
+
+  it.each([
+    ['actor', (target) => { target.session = { npub: nip19.npubEncode('22'.repeat(32)) }; }],
+    ['workspace', (target) => { target.currentWorkspace = { ...target.currentWorkspace, workspaceId: 'workspace-2' }; }],
+    ['origin', (target) => { target.currentWorkspace = { ...target.currentWorkspace, directHttpsUrl: 'https://second-tower.example' }; }],
+    ['editor visit', (target, id) => setPgEditLeaseSession(target, 'document', id, { editorSessionId: 'replacement-visit' })],
+  ])('a %s change while resolving the encryption state never acquires', async (_label, change) => {
+    const api = await import('../src/api.js');
+    const { getE1KeyStore } = await import('../src/e1/gate.js');
+    let finish;
+    const spy = vi.spyOn(getE1KeyStore(), 'expectsEncryption').mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    try {
+      api.getTowerPgEditLease.mockResolvedValueOnce(twoProtocols);
+      const target = standardStore();
+      const id = `stale-${crypto.randomUUID()}`;
+      const before = api.acquireTowerPgEditLease.mock.calls.length;
+      const acquiring = acquirePgEditLeaseForRecord(target, record(id), 'document');
+      const rejected = expect(acquiring).rejects.toMatchObject({ code: 'editor_visit_changed' });
+      await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+      change(target, id);
+      finish(false);
+      await rejected;
+      expect(api.acquireTowerPgEditLease.mock.calls.length).toBe(before);
+    } finally { spy.mockRestore(); }
+  });
+
+  it('an encrypted workspace keeps exclusive takeover; a standard concurrent workspace still refuses it', async () => {
+    const api = await import('../src/api.js');
+    const seed = (target, id) => setPgEditLeaseSession(target, 'document', id, { editorSessionId: 'previous-session',
+      documentProtocolSupported: true, documentConcurrentSupported: true, inspectionState: 'ready' });
+    const encrypted = encryptedStore();
+    seed(encrypted, 'takeover-e1');
+    api.acquireTowerPgEditLease.mockImplementationOnce(echo);
+    await acquirePgEditLeaseForRecord(encrypted, record('takeover-e1'), 'document', { takeover: true, expectedLeaseId: 'observed' });
+    expect(api.acquireTowerPgEditLease.mock.lastCall[1]).toMatchObject({ takeover: true, expected_lease_id: 'observed', document_edit_protocol: DOCUMENT_EDIT_PROTOCOL });
+    const standard = standardStore();
+    seed(standard, 'takeover-standard');
+    const before = api.acquireTowerPgEditLease.mock.calls.length;
+    await expect(acquirePgEditLeaseForRecord(standard, record('takeover-standard'), 'document', { takeover: true, expectedLeaseId: 'observed' }))
+      .rejects.toThrow('does not use takeover');
+    expect(api.acquireTowerPgEditLease.mock.calls.length).toBe(before);
+  });
 });

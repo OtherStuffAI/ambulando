@@ -1,3 +1,4 @@
+import { resetE1PlaintextCaches } from './memory-caches.js';
 import { nip19 } from 'nostr-tools';
 import { getE1IdentityProvider } from '../auth/nostr.js';
 import {
@@ -35,7 +36,7 @@ import {
   rotateE1WorkspaceKey,
   syncE1WorkspaceAccess,
 } from './governance.js';
-import { lockE1Custody } from './purge.js';
+import { lockE1Custody, purgeE1PlaintextInMemory, purgeE1PlaintextValue } from './purge.js';
 import { createTowerE1Transport } from './transport.js';
 import { E1_WORKSPACE_STATES, resolveWorkspaceE1State, sessionIdentityHex } from './workspace-mode.js';
 import { npubToCanonicalHex, randomUuidV4 } from './sdk.js';
@@ -445,19 +446,43 @@ export const e1WorkspaceManagerMixin = {
     });
   },
 
+  /**
+   * Clears decrypted E1 text held in memory for this store: rows (purgeE1PlaintextInMemory), the
+   * channel presentation cache, registered store-keyed derived caches (memory-caches.js), the
+   * mention index and the open editor. Used by Lock and on an identity change.
+   */
+  resetE1PlaintextMemory() {
+    purgeE1PlaintextInMemory(this);
+    this.chatPresentationCache?.clear?.();
+    resetE1PlaintextCaches(this);
+    // Accepted write results kept for command idempotency hold the accepted plaintext row.
+    this._towerSyncService?.purgeCompletedResults?.(purgeE1PlaintextValue);
+    // Text attachment previews (not an E1 family; cleared as defense in depth).
+    this._textPreviewCache?.clear?.();
+    this._mentionDocumentIndexLoaded = false;
+    this._mentionDocumentIndexLoadedAt = 0;
+    this.clearSelectedDocE1Plaintext?.();
+  },
+
   /** Lock: keys leave memory in every tab and decrypted local copies are cleared. */
   async lockE1Workspaces() {
     return this.e1Run('Lock', async () => {
       const custody = await this.e1Custody();
       const db = hasWorkspaceDb() ? createWorkspaceDb(getCurrentWorkspaceDbKey()) : null;
+      let drafts = null;
       try {
-        if (db) await lockE1Custody({ keyring: custody, db });
+        if (db) await lockE1Custody({ keyring: custody, db, reportDrafts: (result) => { drafts = result; } });
         else await custody.lock();
       } finally {
         db?.close?.();
+        // Memory too, immediately (no live query needed): rows, caches, mention index, open editor.
+        this.resetE1PlaintextMemory();
       }
       await this.refreshE1WorkspaceStatus();
-      this.e1PanelNotice = 'Encrypted workspaces are locked on this device.';
+      // Unattributable earlier-build drafts are kept as they are and never claimed cleared.
+      this.e1PanelNotice = drafts?.unmigrated || drafts?.failed
+        ? `Encrypted workspaces are locked on this device. ${drafts.unmigrated || 'Some'} unsaved document draft(s) from an earlier version could not be protected and remain on this device.`
+        : 'Encrypted workspaces are locked on this device.';
       return true;
     });
   },

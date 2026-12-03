@@ -52,6 +52,11 @@ unconfirmed token is released. Canonical PATCH continues to use the existing
 lease token, row version, body hash and version identity. No authorization or
 version check is bypassed.
 
+Encrypted and unknown (E1) workspaces always acquire exclusive
+`document_edit_session_v1` sessions, with takeover available. Only a workspace
+resolved as standard selects the concurrent marker; see
+`docs/design/e1-web-pilot.md`.
+
 Concurrent sessions neither revoke peer sessions nor create an authority-barrier
 version on acquire. Takeover is unavailable in this mode. Older Towers keep
 exclusive `document_edit_session_v1` editing; fallback is never described as

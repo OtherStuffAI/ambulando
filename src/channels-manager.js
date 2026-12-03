@@ -1,3 +1,4 @@
+import { registerE1PlaintextCache } from './e1/memory-caches.js';
 import { readableIdentityLabel } from './profile-identity.js';
 import { channelMoveMixin } from './channel-move-ui.js';
 /**
@@ -109,7 +110,7 @@ import {
 const FULL_NPUB_PATTERN = /^npub1[023456789acdefghjklmnpqrstuvwxyz]{50,}$/i;
 const SYSTEM_SCOPE_IDS = new Set(['__all__', '__recent__', '__unscoped__']);
 const mentionRosterRequests = new WeakMap();
-const sidebarProjectionCache = new WeakMap();
+const sidebarProjectionCache = registerE1PlaintextCache('channel-sidebar-projection', new WeakMap());
 
 function memoizedSidebarProjection(store, key, references, build) {
   let cache = sidebarProjectionCache.get(store);

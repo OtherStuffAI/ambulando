@@ -1,3 +1,4 @@
+import { registerE1PlaintextCache } from './e1/memory-caches.js';
 import { filterDeckAttention } from './attention-types.js';
 import { resolveTowerPgWorkspaceContext } from './pg-workspace-context.js';
 import { standaloneDeckFiles } from './personal-attention.js';
@@ -47,7 +48,7 @@ const DECK_COMPLETED_TASK_STATES = new Set(['done', 'complete', 'completed']);
 const TASK_FAMILY = recordFamilyHash('task');
 const DOCUMENT_FAMILY = recordFamilyHash('document');
 const MAX_TIMEOUT_MS = 2_147_483_647;
-const overviewProjectionCache = new WeakMap();
+const overviewProjectionCache = registerE1PlaintextCache('autopilot-overview-projection', new WeakMap());
 
 function normalizeString(value) {
   return String(value || '').trim();

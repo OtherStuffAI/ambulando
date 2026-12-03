@@ -253,6 +253,14 @@ export class TowerSyncService {
     this.emitState();
   }
 
+  /** Rewrites completed command results in place (idempotency keys stay; e.g. E1 plaintext purge). */
+  purgeCompletedResults(transform) {
+    for (const [key, result] of this.completedCommands) {
+      const next = transform(result);
+      if (next !== result) this.completedCommands.set(key, next);
+    }
+  }
+
   snapshot() {
     return { ...this.instrumentation, inFlightRequests: this.inFlight.size };
   }

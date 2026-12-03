@@ -1,3 +1,4 @@
+import { registerE1PlaintextCache } from './e1/memory-caches.js';
 import { mergeChatStorageAttachments } from './chat-attachments.js';
 import { fileBlossomMixin } from './file-blossom.js';
 import {
@@ -22,7 +23,7 @@ import { mapPgDocToLocal, mapPgFileToLocalDocument, resolveTowerPgWorkspaceConte
 const UNSCOPED_TASK_BOARD_ID = '__unscoped__';
 const STORAGE_REF_RE = /storage:\/\/([A-Za-z0-9-]+)/g;
 const MARKDOWN_STORAGE_REF_RE = /(!?)\[([^\]]*)\]\(storage:\/\/([A-Za-z0-9-]+)(?:\s+["'][^"']*["'])?\)/g;
-const fileBrowserRowsCache = new WeakMap();
+const fileBrowserRowsCache = registerE1PlaintextCache('file-browser-rows', new WeakMap());
 
 function sameReferences(previous = [], next = []) {
   return previous.length === next.length

@@ -42,7 +42,9 @@ export async function releasePublicationHold(db, workspaceId, documentId, genera
     const draft = await db.document_drafts.get(key);
     if (hold?.generation !== generation || (draft?.draft_status !== 'archive' && draft?.draft_revision !== draftRevision)) return false;
     if (draft && draft.draft_status !== 'archive') {
-      if (draft.preserved_copies?.length) await db.document_drafts.put({ draft_key: key, workspace_id: workspaceId,
+      // A sealed (encrypted document) stub keeps its sealed copies; the stub is archived in place.
+      if (draft.e1_sealed === true && Number(draft.preserved_count || 0) > 0) await db.document_drafts.put({ ...draft, draft_status: 'archive' });
+      else if (draft.e1_sealed !== true && draft.preserved_copies?.length) await db.document_drafts.put({ draft_key: key, workspace_id: workspaceId,
         document_id: documentId, draft_status: 'archive', preserved_copies: draft.preserved_copies });
       else await db.document_drafts.delete(key);
     }

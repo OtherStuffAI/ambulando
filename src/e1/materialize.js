@@ -127,6 +127,7 @@ export function applyE1Payload(kind, row, opened, { readerHex = '' } = {}) {
     title: payload.title.trim() || 'Untitled document',
     content_storage_status: 'loaded',
     content_storage_error: null,
+    e1_purged: false,
     pg_metadata: { ...payload.metadata, mentions: payload.mentions },
   };
 }

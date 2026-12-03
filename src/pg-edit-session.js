@@ -5,6 +5,7 @@ import {
   renewTowerPgEditLease,
 } from './api.js';
 import { resolveTowerPgWorkspaceContext } from './pg-read-hydrator.js';
+import { E1_WORKSPACE_STATES, resolveWorkspaceE1State } from './e1/workspace-mode.js';
 
 export const DOCUMENT_EDIT_PROTOCOL = 'document_edit_session_v1';
 export const DOCUMENT_CONCURRENT_EDIT_PROTOCOL = 'document_concurrent_edit_v1';
@@ -206,9 +207,22 @@ export async function acquirePgEditLeaseForRecord(store, record, entityType, opt
     && (existing?.documentConcurrentSupported !== true || existing?.inspectionState !== 'ready')) {
     throw Object.assign(new Error('Concurrent editing could not be reconfirmed. Your draft is preserved; reconnect before saving.'), { code: 'document_edit_protocol_mismatch' });
   }
-  const protocol = isDocument && !options.takeover && existing?.documentConcurrentSupported
+  // Concurrent sessions are only negotiated in a resolved standard workspace. Encrypted and unknown
+  // workspaces use exclusive sessions: E1 document updates are bound to the previous revision.
+  let documentConcurrent = false;
+  if (isDocument && existing?.documentConcurrentSupported === true) {
+    const resolvingEditorSessionId = existing?.editorSessionId;
+    const resolved = await resolveWorkspaceE1State(context).catch(() => ({ state: E1_WORKSPACE_STATES.UNKNOWN }));
+    if (documentSessionContextKey(store) !== contextKey
+      || getPgEditLeaseSession(store, entityType, recordId)?.editorSessionId !== resolvingEditorSessionId) {
+      throw Object.assign(new Error('The editor changed while checking the workspace encryption state.'), { code: 'editor_visit_changed' });
+    }
+    documentConcurrent = resolved.state === E1_WORKSPACE_STATES.STANDARD;
+    existing = setPgEditLeaseSession(store, entityType, recordId, { documentExclusiveOnly: !documentConcurrent });
+  }
+  const protocol = isDocument && !options.takeover && documentConcurrent
     ? DOCUMENT_CONCURRENT_EDIT_PROTOCOL : DOCUMENT_EDIT_PROTOCOL;
-  if (options.takeover && existing?.documentConcurrentSupported) {
+  if (options.takeover && documentConcurrent) {
     throw new Error('Concurrent document editing does not use takeover. Your local draft is preserved.');
   }
   const editorSessionId = isDocument ? (options.takeover && !existing?.takeoverPending ? crypto.randomUUID() : existing?.editorSessionId || crypto.randomUUID()) : null;
