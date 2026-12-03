@@ -1,6 +1,7 @@
 import { APP_NPUB } from './app-identity.js';
 import { buildAgentConnectPackage } from './agent-connect.js';
 import { isTowerPgBackendMode } from './backend-mode.js';
+import { isE1WorkspaceEncryptedSync } from './e1/workspace-mode.js';
 import { restoreWorkspaceSelection } from './workspaces.js';
 import {
   ONBOARDING_ACTION_DELETED,
@@ -149,6 +150,9 @@ export const onboardingAnnouncementsManagerMixin = {
     reason = 'added_to_workspace_or_group',
   } = {}) {
     if (!isTowerPgBackendMode() || !workspace?.pgBackendMode) return null;
+    // Encrypted workspaces publish no onboarding announcement (kind 33357) or revocation: people are admitted and removed
+    // through the encrypted invite and confirmation flow, and a public event would link the member to this app.
+    if (isE1WorkspaceEncryptedSync({ workspaceId: workspace.workspaceId, workspace })) return null;
     const cleanRecipient = trimText(recipientNpub);
     const retryInput = { recipientNpub: cleanRecipient, workspace, grantId, reason };
     const existing = (this.pgOnboardingAnnouncementStatuses || []).find((entry) => entry.key === statusKey(retryInput));
@@ -214,6 +218,7 @@ export const onboardingAnnouncementsManagerMixin = {
     action = ONBOARDING_ACTION_DELETED,
   } = {}) {
     if (!isTowerPgBackendMode() || !workspace?.pgBackendMode) return null;
+    if (isE1WorkspaceEncryptedSync({ workspaceId: workspace.workspaceId, workspace })) return null;
     const cleanRecipient = trimText(recipientNpub);
     if (!this.session?.npub || !this.session?.pubkey || !cleanRecipient?.startsWith('npub1')) return null;
     try {

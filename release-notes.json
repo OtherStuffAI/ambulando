@@ -6232,6 +6232,14 @@
       "notes": [
         "In an encrypted workspace, Check access is unavailable for the first moments while the workspace is still loading, instead of failing with a sync error."
       ]
+    },
+    {
+      "buildNumber": 2805,
+      "label": "Encrypted task edits keep their title",
+      "notes": [
+        "Saving an encrypted task right after creating it no longer risks replacing its title with \"Decrypting…\"; editing waits until the task has finished decrypting and keeps your changes.",
+        "In an encrypted workspace, admins can add existing members, including agents, to groups."
+      ]
     }
   ]
 }

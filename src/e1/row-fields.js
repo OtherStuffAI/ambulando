@@ -1,5 +1,6 @@
 import { E1_ROW_STATES, e1RowStateNotice } from './errors.js';
 import { isE1WorkspaceExpectedSync, noteE1RowObserved } from './workspace-mode.js';
+import { sameLogicalValue } from '../utils/state-helpers.js';
 
 // Fail-closed marking for encrypted rows. Every Tower mapper passes its output
 // through `markE1Row`, so no call site can surface the server placeholder or
@@ -123,4 +124,29 @@ export function hideUnqualifiedE1Row(kind, row) {
     e1_state: E1_ROW_STATES.UNSUPPORTED,
     e1_unqualified: true,
   };
+}
+
+/** Whether a row's text is verified content that may be edited and re-encrypted: never a state notice. */
+export function isE1RowEditable(row) {
+  return !row?.pg_e1 || (row.e1_state === E1_ROW_STATES.DECRYPTED && Boolean(row.e1_revision));
+}
+
+// Fields the decrypt pass writes onto a task (materialize.js applyE1Payload).
+const DECRYPTED_TASK_FIELDS = Object.freeze([
+  'title', 'description', 'priority', 'pg_metadata', 'board_order', 'parent_task_id', 'scheduled_for', 'tags',
+  'predecessor_task_ids', 'flow_id', 'flow_run_id', 'flow_step', 'source_links', 'references', 'deliverable_links',
+  'e1_state', 'e1_revision', 'e1_reader', 'e1_author_npub', 'pg_created_by_actor_npub',
+]);
+
+/**
+ * A re-delivered task revision that this reader already verified and decrypted keeps its decrypted
+ * fields. Only an identical E1 envelope qualifies; any difference stays pending for the pass to verify.
+ */
+export function keepVerifiedE1Task(prior, mapped, readerHex) {
+  if (!readerHex || prior?.e1_state !== E1_ROW_STATES.DECRYPTED || prior.e1_reader !== readerHex || !prior.e1_revision) return mapped;
+  if (mapped?.e1_state !== E1_ROW_STATES.PENDING || !mapped.pg_e1 || !prior.pg_e1) return mapped;
+  // The whole envelope (signed M including its signature and tags, digest, container) and the route identity.
+  if (!sameLogicalValue(prior.pg_e1, mapped.pg_e1) || prior.pg_e1_claimed_author_npub !== mapped.pg_e1_claimed_author_npub) return mapped;
+  if (['record_id', 'pg_workspace_id', 'pg_channel_id', 'scope_id'].some((key) => (prior[key] || '') !== (mapped[key] || ''))) return mapped;
+  return { ...mapped, ...Object.fromEntries(DECRYPTED_TASK_FIELDS.filter((key) => key in prior).map((key) => [key, prior[key]])) };
 }

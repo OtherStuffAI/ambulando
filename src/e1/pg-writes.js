@@ -16,6 +16,7 @@ import {
 } from './content.js';
 import { E1Refusal, missingEpochKey, unsupportedCapability } from './errors.js';
 import { PAYLOAD_CODECS, assertClearFieldsOnly } from './payloads.js';
+import { isE1RowEditable } from './row-fields.js';
 import { nip19 } from 'nostr-tools';
 import { E1_ERROR_CODES, verifyInstructionEvent, verifyWriteManifestEvent } from './sdk.js';
 
@@ -304,8 +305,13 @@ export async function createE1Task({ context, channel, task, threadId, metadata,
 
 export async function updateE1Task({ store, context, task, previousTask, metadata, mentions, rowVersion, state, keyring, signer, requestOptions, deps = {} }) {
   const recordUuid = requireUuidV4(task.record_id, 'This task');
-  const previousRevisionId = text(previousTask?.e1_revision?.revision_write_uuid || task.e1_revision?.revision_write_uuid);
-  if (!previousRevisionId) throw new E1Refusal(E1_ERROR_CODES.STALE_EPOCH, 'Refresh this task before editing it. Your edit has been kept.');
+  // Every task mutation re-encrypts the whole task, so both the base and the row it was built from must be
+  // the same verified decrypted revision: a pending copy's notice text is never sealed as content.
+  const previousRevisionId = text(previousTask?.e1_revision?.revision_write_uuid);
+  if (!isE1RowEditable(previousTask) || !isE1RowEditable(task) || !previousRevisionId
+    || text(task.e1_revision?.revision_write_uuid) !== previousRevisionId) {
+    throw new E1Refusal(E1_ERROR_CODES.STALE_EPOCH, 'Refresh this task before editing it. Your edit has been kept.');
+  }
   const channelId = text(task.pg_channel_id || task.channel_id);
   const payload = taskPayloadFromLocal(task, { metadata, mentions });
   const sealed = await withRefusals(context.workspaceId, () => sealE1Write({

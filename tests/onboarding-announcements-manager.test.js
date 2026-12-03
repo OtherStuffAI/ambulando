@@ -3,9 +3,17 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const {
   publishOnboardingAnnouncementMock,
   queryOnboardingAnnouncementCandidatesMock,
+  workspaceE1State,
 } = vi.hoisted(() => ({
   publishOnboardingAnnouncementMock: vi.fn(),
   queryOnboardingAnnouncementCandidatesMock: vi.fn(),
+  workspaceE1State: { encrypted: false },
+}));
+
+// Whether the workspace is known encrypted (expectation cache or server statement); standard unless a test says otherwise.
+vi.mock('../src/e1/workspace-mode.js', async () => ({
+  ...(await vi.importActual('../src/e1/workspace-mode.js')),
+  isE1WorkspaceEncryptedSync: vi.fn(() => workspaceE1State.encrypted),
 }));
 
 vi.mock('../src/backend-mode.js', () => ({
@@ -87,6 +95,16 @@ describe('onboarding announcements manager', () => {
   beforeEach(() => {
     vi.resetModules();
     vi.clearAllMocks();
+    workspaceE1State.encrypted = false;
+  });
+
+  it('an encrypted workspace publishes no onboarding announcement or revocation', async () => {
+    workspaceE1State.encrypted = true;
+    const store = await bindStore();
+    expect(await store.publishPgOnboardingAnnouncementForGrant({ recipientNpub: 'npub1recipient', grantId: 'grant-1' })).toBeNull();
+    expect(await store.publishPgOnboardingAnnouncementRevocation({ recipientNpub: 'npub1recipient', grantId: 'grant-1' })).toBeNull();
+    expect(publishOnboardingAnnouncementMock).not.toHaveBeenCalled();
+    expect(store.pgOnboardingAnnouncementStatuses).toEqual([]);
   });
 
   async function bindStore(overrides = {}) {

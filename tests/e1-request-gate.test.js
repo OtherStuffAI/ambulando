@@ -217,6 +217,56 @@ describe('central E1 request gate: unknown or encrypted workspaces send nothing 
   });
 });
 
+describe('encrypted workspaces: adding a member to a group carries identity fields only', () => {
+  const GROUP = crypto.randomUUID();
+  const member = () => makeSigner().npub;
+  const add = (body, { workspaceId = WS, groupId = GROUP } = {}) => api.addTowerPgWorkspaceGroupMember(workspaceId, groupId, body, { baseUrl: BASE });
+
+  it('the UI body (member npub) and the enrolment form (ensure_workspace_member + kind) are sent unchanged', async () => {
+    wireE1RequestGateToStore(storeFor(E1_ENCRYPTED));
+    const npub = member();
+    await add({ member_npub: npub });
+    await add({ member_npub: npub, ensure_workspace_member: true, kind: 'agent' });
+    expect(net.fetch).toHaveBeenCalledTimes(2);
+    expect(net.fetch.mock.calls.map(([url, init]) => [new URL(String(url)).pathname, init.method, JSON.parse(init.body)])).toEqual([
+      [`/api/v4/flightdeck-pg/workspaces/${WS}/groups/${GROUP}/members`, 'POST', { member_npub: npub }],
+      [`/api/v4/flightdeck-pg/workspaces/${WS}/groups/${GROUP}/members`, 'POST', { member_npub: npub, ensure_workspace_member: true, kind: 'agent' }],
+    ]);
+  });
+
+  it('anything else is refused before signing or sending', async () => {
+    wireE1RequestGateToStore(storeFor(E1_ENCRYPTED));
+    const npub = member();
+    for (const body of [
+      { member_npub: npub, display_name: CANARY },
+      { member_npub: npub, label: CANARY },
+      { member_npub: npub, role: 'admin' },
+      { member_npub: npub, kind: 'agent' },
+      { member_npub: npub, ensure_workspace_member: 'yes' },
+      { member_npub: npub, ensure_workspace_member: true, kind: 'owner' },
+      { member_npub: CANARY },
+      { actor_id: crypto.randomUUID() },
+      {},
+    ]) await expectNothingLeft(() => add(body));
+    await expectNothingLeft(() => add({ member_npub: npub }, { groupId: CANARY }));
+    await expectNothingLeft(() => api.removeTowerPgWorkspaceGroupMember(WS, GROUP, crypto.randomUUID(), { baseUrl: BASE }));
+    await expectNothingLeft(() => api.createTowerPgWorkspaceGroup(WS, { name: CANARY, kind: 'custom' }, { baseUrl: BASE }));
+    await expectNothingLeft(() => api.addTowerPgWorkspaceChildGroup(WS, GROUP, { child_group_id: crypto.randomUUID() }, { baseUrl: BASE }));
+    await expectNothingLeft(() => api.createTowerPgChannelGrant(WS, CHANNEL, { group_id: GROUP, permission: 'write' }, { baseUrl: BASE }));
+  });
+
+  it('the rule follows the workspace the URL names: another known encrypted workspace gets the same check', async () => {
+    const other = crypto.randomUUID();
+    const store = storeFor({});
+    store.knownWorkspaces = [{ workspaceId: other, workspaceKey: 'ws-key-2', directHttpsUrl: BASE, pgBackendMode: true, ...E1_ENCRYPTED }];
+    wireE1RequestGateToStore(store);
+    await expectNothingLeft(() => add({ member_npub: member(), display_name: CANARY }, { workspaceId: other }));
+    await add({ member_npub: member() }, { workspaceId: other });
+    expect(net.fetch).toHaveBeenCalledTimes(1);
+    expect(new URL(String(net.fetch.mock.calls[0][0])).pathname).toBe(`/api/v4/flightdeck-pg/workspaces/${other}/groups/${GROUP}/members`);
+  });
+});
+
 describe('standard workspaces keep every existing request path', () => {
   for (const [name, run] of ENTRYPOINTS.filter(([entry]) => !/upload|complete|legacy storage/.test(entry))) {
     it(`legacy-standard (capabilities without E1): ${name} is sent unchanged`, async () => {

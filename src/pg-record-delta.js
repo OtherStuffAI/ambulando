@@ -17,6 +17,9 @@ import { isDmChannel } from './dm-scope.js';
 import { preserveHydratedDocumentContent } from './document-selection.js';
 import { getWorkspaceDb, reconcilePgMessageIdentity } from './db.js';
 import { sameLogicalValue } from './utils/state-helpers.js';
+import { keepVerifiedE1Task } from './e1/row-fields.js';
+import { sessionIdentityHex } from './e1/workspace-mode.js';
+import { getE1KeyStore } from './e1/gate.js';
 import {
   resolveTowerPgWorkspaceContext, towerPgSyncCursorKey,
   mapPgScopeToLocal, mapPgChannelToLocal, mapPgThreadToLocal, mapPgMessageToLocal,
@@ -220,6 +223,13 @@ export async function getPgAttentionProjection(store) {
     avatarSyncConflictCount: assetConflicts.length,
     avatarSyncConflicts: assetConflicts.slice(0, 20),
   };
+}
+
+// The signed-in reader, only while its E1 custody is unlocked (a lock or identity switch keeps nothing).
+function unlockedE1SessionReader(store) {
+  const keys = getE1KeyStore();
+  const reader = keys.isUnlocked?.() ? String(keys.currentIdentity?.() || '') : '';
+  return reader && reader === sessionIdentityHex(store?.session?.npub) ? reader : '';
 }
 
 export async function applyPgRecordChanges(store, page, options = {}) {
@@ -534,6 +544,8 @@ async function applyRecordPage(store, page, options = {}) {
         const pendingCommands = await hasCommands(clientId);
         if (optimistic && !pendingCommands) await table.delete(clientId);
       }
+      // Re-delivering a task revision this reader already decrypted must not show it as pending again.
+      if (raw.family === 'task') mapped = keepVerifiedE1Task(prior, mapped, unlockedE1SessionReader(store));
       if (!sameLogicalValue(prior, { ...prior, ...mapped })) { await table.put(mapped); applied++; }
       if (raw.family === 'message') await reconcilePgMessageIdentity(db, mapped, clientId);
       if (raw.family === 'message' && canonical.thread_id && !mapped.parent_message_id) {

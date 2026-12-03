@@ -80,7 +80,17 @@ unknown:
   id. A structural body must be absent or a plain JSON object; text, bytes,
   FormData, URLSearchParams and blobs are refused before signing. The operations are:
   - edit-lease acquire, renew and release;
-  - view-state writes.
+  - view-state writes;
+  - membership administration: add a workspace member (`member_npub`, `kind`, `role` `member`), removal preview and
+    confirmed removal;
+  - adding a member to a group (`POST …/groups/<uuid>/members`). The body is `member_npub` only, or `member_npub`,
+    `ensure_workspace_member: true` and `kind` (`human` or `agent`). Tower enforces `workspace.manage`. Group create,
+    rename, nesting, member removal and channel grants stay unsupported.
+
+  Encrypted workspaces publish no onboarding announcement (kind 33357) or revocation after these member changes. People
+  are admitted and removed through the encrypted invite and confirmation flow, and a public event would link the member
+  to the app. The skip uses the synchronous known-encrypted check, so a workspace whose state is not yet known still
+  publishes as before.
 
   NStack blocks the clear task state route in encrypted workspaces, so it is not
   structural here; task state travels in the E1 `PATCH`.
@@ -272,6 +282,25 @@ are Tower PG only.
   pass runs.
 - Tasks use the same rule: the task presentation signature includes `e1_state`,
   the verified revision and `e1_author_npub`.
+- A record-sync page that re-delivers a task revision this reader has already decrypted keeps the decrypted
+  fields instead of writing a pending copy, while custody is unlocked. It must be byte-identical: the whole E1
+  envelope (the signed M with its signature and tags, the digest and the container), the claimed author, and the
+  record, workspace, channel and scope. Anything else still goes pending for the pass to verify. Typed reads still
+  write a pending copy, and the pass decrypts it.
+- A pending copy's title is the state notice, so it is never task content:
+  - Every encrypted task mutation goes through `updateE1Task`, which refuses unless the base and the row the change
+    was built from are both decrypted at the same verified revision.
+  - Edit does not start from a row that is not decrypted, and an open edit is not replaced by a pending copy.
+  - Save refuses while the edit or the stored row is not decrypted, or when the stored revision has changed since
+    the edit began. The draft stays open.
+  - A task the user titled "Decrypting…" is ordinary content: the rules check the verified state, not the text.
+  - An editor save of an encrypted task is one write: a state change and field changes are sealed together in one
+    revision, and unsupported changes (assignment) are refused before anything is sent.
+  - If the write is refused before Tower accepts it (for example a stale base, a rejected envelope, or custody
+    unavailable while sealing), the stored row returns to its base. The open edit keeps exactly what the user typed,
+    in memory only, and stays dirty for an explicit retry. Nothing is retried automatically.
+  - Without these rules, an own create followed by the record-sync page of the same revision could seal
+    "Decrypting…" as the task's real title (M1-21).
 - The worker E1 pass runs after each materialised bundle. A main-thread write
   that leaves an encrypted message, task or document pending also requests the
   pass, so the row does not wait for the next sync. Examples are a typed read,
@@ -349,6 +378,20 @@ are Tower PG only.
       stays on the device, so sealing removes plaintext at rest and binds the
       draft to the identity behind the app lock. It does not protect against
       same-origin code with the browser profile.
+  - **Encrypted-task detail drafts are sealed** (`src/e1/task-drafts.js`).
+    - The draft payload (title, description and the other private fields, with its base version and revision) is sealed
+      with the same custody protector, kind `task_draft`, AAD bound to identity, workspace and `<task>:<sealed_ref>`.
+      `sync_state` (`pg_task_detail_draft:v1:<task>`) keeps only a stub: task, workspace, `sealed_ref`, base revision,
+      saved time.
+    - A draft is restored only for the unlocked identity that sealed it, for the same task and workspace, and only when
+      the task is decrypted at the draft's base revision. Otherwise it is not applied.
+    - While custody is locked, or if sealing fails, nothing is stored. The open edit stays in memory and is not shown as
+      saved. A draft made while locked does not survive close, reload or lock.
+    - Plaintext task drafts of encrypted tasks left by earlier builds are never restored or sealed: they are deleted.
+      An old draft has no authenticated owner, and the task's current reader proves nothing about who typed it (it may
+      be another identity's text). They are deleted before lock, before sign-out forgets custody, and on every worker
+      sweep (startup, identity or lock change). Unsaved text in such a draft is lost; that is the stated legacy limit.
+    - Standard-workspace task drafts are unchanged.
     - The purge also refreshes or clears the in-memory mention document index.
     - Lock does not rely on section live queries; Settings has none for
       records. Right after the custody lock it does three things:

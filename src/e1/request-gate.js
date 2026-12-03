@@ -164,6 +164,13 @@ const STRUCTURAL_WORKSPACE_ROUTES = Object.freeze([
     member_npub: FIELD.npub, kind: FIELD.enumOf(['human', 'agent']), role: FIELD.constant('member'),
   }, { required: ['member_npub'] })),
   route('POST', `/members/${SEG}/removal-preview`, schemaBody({}), [FIELD.uuid]),
+  // Adding an existing (or, with ensure_workspace_member, a new) member to a group: identity fields only. Tower enforces
+  // workspace.manage. Group create, rename, nesting, removal and channel grants stay unsupported.
+  route('POST', `/groups/${SEG}/members`, (body) => {
+    schemaBody({ member_npub: FIELD.npub, ensure_workspace_member: FIELD.bool, kind: FIELD.enumOf(['human', 'agent']) },
+      { required: ['member_npub'] })(body);
+    if (body.kind !== undefined && body.ensure_workspace_member !== true) throw refusal('Structural field kind needs ensure_workspace_member');
+  }, [FIELD.uuid]),
   // Record-sync device checkpoints: without these an encrypted workspace cannot sync at all.
   route('POST', `/record-sync/clients/${SEG}`, recordSyncBody(NO_BODY), [CLIENT_ID]),
   route('DELETE', `/record-sync/clients/${SEG}`, recordSyncBody(NO_BODY), [CLIENT_ID]),

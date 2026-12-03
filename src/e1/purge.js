@@ -4,6 +4,7 @@ import { getE1KeyStore } from './gate.js';
 import { sessionIdentityHex } from './workspace-mode.js';
 import { e1NoticeFields } from './row-fields.js';
 import { sealLegacyE1DocumentDrafts } from './document-drafts.js';
+import { purgeLegacyE1TaskDrafts } from './task-drafts.js';
 
 // Local plaintext custody (M2). Decrypted E1 text lives in the normal workspace
 // Dexie rows so views and local search work. On lock, logout or identity change
@@ -150,10 +151,12 @@ export async function purgeE1Plaintext(db, { keepReader = '' } = {}) {
  * Lock: persists the custody lock (all tabs/workers), zeroes cached keys and
  * purges decrypted rows from the open workspace DB.
  */
-export async function lockE1Custody({ keyring, db, reportDrafts = null }) {
+export async function lockE1Custody({ keyring, db, reportDrafts = null, expectedWorkspaceId = '' }) {
   // Plaintext encrypted-document drafts from earlier builds are sealed while custody is still unlocked.
   const drafts = await sealLegacyE1DocumentDrafts({ db, keyring }).catch(() => ({ sealed: 0, unmigrated: 0, failed: true }));
   reportDrafts?.(drafts);
+  // Plaintext encrypted-task drafts from earlier builds have no provable owner: they are removed, never sealed.
+  await purgeLegacyE1TaskDrafts({ db, expectedWorkspaceId }).catch(() => null);
   await keyring.lock();
   return purgeE1Plaintext(db);
 }
@@ -173,6 +176,8 @@ async function purgeE1PlaintextForSignOut({ keyring, identityHex, workspaces = [
       try {
         // Seal earlier builds' plaintext encrypted-document drafts before custody is forgotten.
         await sealLegacyE1DocumentDrafts({ db, keyring }).catch(() => null);
+        // Plaintext encrypted-task drafts from earlier builds are removed, never sealed.
+        await purgeLegacyE1TaskDrafts({ db, expectedWorkspaceId: workspace.workspaceId }).catch(() => null);
         purged += await purgeE1Plaintext(db);
       } finally {
         db.close?.();

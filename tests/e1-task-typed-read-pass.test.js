@@ -210,7 +210,7 @@ function towerTasks() {
   return tower;
 }
 
-async function encryptedTaskBoard() {
+async function encryptedTaskBoard(title = `Task ${CANARY}`) {
   await setup({ encrypted: true });
   bridgeWorker();
   const tower = towerTasks();
@@ -220,7 +220,7 @@ async function encryptedTaskBoard() {
   store.stopWorkspaceLiveQueries = sectionLiveQueryMixin.stopWorkspaceLiveQueries;
   store.startWorkspaceLiveQueries();
   await settle();
-  store.newTaskTitle = `Task ${CANARY}`;
+  store.newTaskTitle = title;
   expect(await store.addTask({ scopeId: SCOPE, channelId: CHANNEL })).toBeTruthy();
   await settle();
   return tower;
@@ -417,5 +417,577 @@ describe('Encrypted tasks follow the worker E1 pass after main-thread typed read
     const { e1NoticeFields } = await import('../src/e1/row-fields.js');
     await getWorkspaceDb().tasks.put({ ...row, ...e1NoticeFields('task', 'verify_failed'), board_order: row.board_order, e1_state: 'verify_failed', e1_revision: null, e1_reader: null, e1_author_npub: null });
     expect(await untilTask(id, notReadable('verify_failed'))).toEqual(Array(3).fill(notReadable('verify_failed')));
+  });
+});
+
+// A pending copy of an encrypted task carries the state notice as its title. An edit opened or kept on that copy must
+// never sign the notice as the task's real title (M1-21: own create, then the record-sync page of the same revision).
+describe('Encrypted task edits never take a pending copy as content', () => {
+  const sameRevision = (row) => ({ family: 'task', id: row.id, operation: 'upsert', version: String(row.row_version),
+    workspace_id: WS, scope_id: SCOPE, channel_id: CHANNEL, row });
+  const redeliver = (row) => applyPgRecordChanges(store, { ...fixture.one_message_delta, changes: [sameRevision(row)], next_cursor: 'd', has_more: false });
+  const patches = () => net.fetch.mock.calls.filter(([url, init]) => init?.method === 'PATCH' && String(url).includes('/tasks/')).length;
+
+  // Holds every E1 open in the worker pass until released, so a pending copy stays pending.
+  function holdPass() {
+    const keyring = getE1KeyStore();
+    const openContent = keyring.openContent;
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    keyring.openContent = async function held(...args) { await gate; return openContent.apply(this, args); };
+    return () => { keyring.openContent = openContent; release(); };
+  }
+
+  async function openEditableTask() {
+    const tower = await encryptedTaskBoard();
+    store.openTaskDetail(tower.current.id);
+    await settle();
+    return tower;
+  }
+
+  it('a record-sync page re-delivering the revision already decrypted keeps it decrypted', { timeout: 40000 }, async () => {
+    const tower = await encryptedTaskBoard();
+    const id = tower.current.id;
+    const release = holdPass();
+    try {
+      await redeliver(tower.current);
+      expect(await taskCopies(id)).toEqual(Array(3).fill(decryptedAt(tower.current)));
+    } finally { release(); }
+  });
+
+  // Same record and (except where changed) same M id: anything but the exact verified envelope is not preserved.
+  const flip = (value) => `${value.slice(0, -4)}${value.slice(-4) === 'AAAA' ? 'BBBB' : 'AAAA'}`;
+  const variants = {
+    'altered M signature': (e1) => ({ ...e1, m_event: { ...e1.m_event, sig: flip(e1.m_event.sig) } }),
+    'altered M tags': (e1) => ({ ...e1, m_event: { ...e1.m_event, tags: [...e1.m_event.tags, ['x', 'tampered']] } }),
+    'altered container': (e1) => ({ ...e1, container_b64url: flip(e1.container_b64url) }),
+    'altered digest': (e1) => ({ ...e1, content_digest: flip(e1.content_digest) }),
+    'a new M': (e1) => ({ ...e1, revision_write_uuid: crypto.randomUUID(), m_event: { ...e1.m_event, id: 'e'.repeat(64) } }),
+  };
+  for (const [name, change] of Object.entries(variants)) {
+    it(`a re-delivery with ${name} is not preserved and goes pending for the pass to verify`, { timeout: 40000 }, async () => {
+      const tower = await encryptedTaskBoard();
+      const release = holdPass();
+      try {
+        await redeliver({ ...tower.current, metadata: { e1: change(tower.current.metadata.e1) } });
+        const row = await getWorkspaceDb().tasks.get(tower.current.id);
+        expect(row.e1_state).toBe('pending');
+        expect(row.title.includes(CANARY)).toBe(false);
+      } finally { release(); }
+    });
+  }
+
+  it('a re-delivery claiming another author is not preserved', { timeout: 40000 }, async () => {
+    const tower = await encryptedTaskBoard();
+    const release = holdPass();
+    try {
+      await redeliver({ ...tower.current, created_by_actor_npub: nip19.npubEncode(getPublicKey(generateSecretKey())) });
+      expect((await getWorkspaceDb().tasks.get(tower.current.id)).e1_state).toBe('pending');
+    } finally { release(); }
+  });
+
+  it('the shared task write seam refuses a pending row over a decrypted base: nothing is sealed or sent', { timeout: 40000 }, async () => {
+    const tower = await encryptedTaskBoard();
+    const id = tower.current.id;
+    const decrypted = await getWorkspaceDb().tasks.get(id);
+    const { mapPgTaskToLocal } = await import('../src/pg-read-hydrator.js');
+    const pendingCopy = mapPgTaskToLocal(tower.current, { workspaceOwnerNpub: npub });
+    expect(pendingCopy.e1_state).toBe('pending');
+    const { updateTowerPgTaskFromLocal } = await import('../src/pg-write-adapter.js');
+    const before = patches();
+    await expect(updateTowerPgTaskFromLocal(store, { ...pendingCopy, state: 'done' }, decrypted, { state: 'done' })).rejects.toThrow(/Refresh this task/);
+    await expect(updateTowerPgTaskFromLocal(store, { ...pendingCopy, title: pendingCopy.title }, decrypted, { title: pendingCopy.title })).rejects.toThrow(/Refresh this task/);
+    expect(patches()).toBe(before);
+  });
+
+  it('a state change from a pending copy sends nothing', { timeout: 40000 }, async () => {
+    const tower = await encryptedTaskBoard();
+    const release = holdPass();
+    try {
+      const { hydrateTowerPgChannelTasks } = await import('../src/pg-read-hydrator.js');
+      await hydrateTowerPgChannelTasks(store, CHANNEL);
+      await settle();
+      const before = patches();
+      await store.applyTaskPatch(tower.current.id, { state: 'done' }, { rollbackOnFailure: true });
+      await settle();
+      expect(patches()).toBe(before);
+    } finally { release(); }
+  });
+
+  it('a task the user named "Decrypting…" is edited and saved normally', { timeout: 40000 }, async () => {
+    const tower = await encryptedTaskBoard('Decrypting…');
+    store.openTaskDetail(tower.current.id);
+    await settle();
+    expect(await store.enterTaskDetailEditMode()).toBe(true);
+    store.editingTask.description = 'Edited body';
+    store.handleEditingTaskDraftChanged();
+    const before = patches();
+    await store.saveEditingTask();
+    await settle();
+    expect(patches()).toBe(before + 1);
+    const row = await getWorkspaceDb().tasks.get(tower.current.id);
+    expect(row).toMatchObject({ title: 'Decrypting…', description: 'Edited body', e1_state: 'decrypted' });
+    expect(row.e1_revision.revision_write_uuid).toBe(tower.current.metadata.e1.revision_write_uuid);
+  });
+
+  const patchBodies = () => net.fetch.mock.calls.filter(([url, init]) => init?.method === 'PATCH' && String(url).includes('/tasks/'))
+    .map(([, init]) => JSON.parse(init.body));
+
+  // One editor save that changes the state and a field. Tower's row version may be ahead of the local copy
+  // (for example after a clear-field change elsewhere), so the accepted version differs from the local one.
+  async function saveStateAndDescription(tower, { towerAhead = false, assign = false, title = null } = {}) {
+    store.openTaskDetail(tower.current.id);
+    await settle();
+    expect(await store.enterTaskDetailEditMode()).toBe(true);
+    if (towerAhead) tower.current = { ...tower.current, row_version: tower.current.row_version + 1 };
+    store.editingTask.state = 'ready';
+    store.editingTask.description = 'Edited body';
+    if (title) store.editingTask.title = title;
+    if (assign) store.editingTask = store.withTaskAssigneeNpubs(store.editingTask, [npub]);
+    store.handleEditingTaskDraftChanged();
+    const before = patchBodies().length;
+    await store.saveEditingTask();
+    await settle();
+    return patchBodies().slice(before);
+  }
+
+  for (const [label, options] of [['', {}], [' (Tower row version ahead)', { towerAhead: true }], [' with a title change', { title: `Renamed ${CANARY}` }]]) {
+    it(`state and description saved together are one encrypted revision${label}`, { timeout: 40000 }, async () => {
+      const tower = await encryptedTaskBoard();
+      const sent = await saveStateAndDescription(tower, options);
+      expect(sent).toHaveLength(1);
+      expect(sent[0].state).toBe('ready');
+      expect(store.error || '').toBe('');
+      expect(tower.revisions).toHaveLength(2);
+      const row = await getWorkspaceDb().tasks.get(tower.current.id);
+      expect(row).toMatchObject({ title: options.title || `Task ${CANARY}`, description: 'Edited body', state: 'ready', e1_state: 'decrypted', sync_status: 'synced' });
+      expect(row.e1_revision.revision_write_uuid).toBe(tower.current.metadata.e1.revision_write_uuid);
+      expect(store.taskDraftDirty).toBe(false);
+    });
+  }
+
+  it('a save with no change sends nothing', { timeout: 40000 }, async () => {
+    const tower = await encryptedTaskBoard();
+    store.openTaskDetail(tower.current.id);
+    await settle();
+    expect(await store.enterTaskDetailEditMode()).toBe(true);
+    const before = patchBodies().length;
+    await store.saveEditingTask();
+    await settle();
+    expect(patchBodies().length).toBe(before);
+    expect(tower.revisions).toHaveLength(1);
+  });
+
+  it('state with an unsupported assignment change is refused before anything is sent', { timeout: 40000 }, async () => {
+    const tower = await encryptedTaskBoard();
+    const sent = await saveStateAndDescription(tower, { assign: true });
+    expect(sent).toHaveLength(0);
+    expect(store.error).toMatch(/Assigning encrypted tasks/);
+    // Nothing was written or committed, and the draft stays open.
+    const row = await getWorkspaceDb().tasks.get(tower.current.id);
+    expect(row).toMatchObject({ state: 'new', sync_status: 'synced' });
+    expect(row.e1_revision.revision_write_uuid).toBe(tower.current.metadata.e1.revision_write_uuid);
+    expect(tower.revisions).toHaveLength(1);
+    expect(store.editingTask).toMatchObject({ state: 'ready', description: 'Edited body' });
+    expect(store.taskDraftDirty).toBe(true);
+  });
+
+  it('another signed-in identity: a re-delivery of the decrypted revision is not preserved', { timeout: 40000 }, async () => {
+    const tower = await encryptedTaskBoard();
+    store.session = { npub: nip19.npubEncode(getPublicKey(generateSecretKey())), method: 'extension' };
+    const release = holdPass();
+    try {
+      await redeliver(tower.current);
+      const row = await getWorkspaceDb().tasks.get(tower.current.id);
+      expect(row.e1_state).toBe('pending');
+      expect(row.title.includes(CANARY)).toBe(false);
+    } finally { release(); }
+  });
+
+  it('locked custody: a re-delivery of the decrypted revision is not preserved', { timeout: 40000 }, async () => {
+    const tower = await encryptedTaskBoard();
+    await store.lockE1Workspaces();
+    await settle();
+    await redeliver(tower.current);
+    const row = await getWorkspaceDb().tasks.get(tower.current.id);
+    expect(row.e1_state).not.toBe('decrypted');
+    expect(row.title.includes(CANARY)).toBe(false);
+  });
+
+  // A refusal raised inside the encrypted write, after Save's own checks passed. Each fails once, then a retry is allowed.
+  const insideWriteFailures = {
+    'Tower refuses a stale base (409)': () => failNextTaskPatch(409, { error: 'stale_row_version', code: 'stale_row_version' }),
+    'Tower rejects the write (422)': () => failNextTaskPatch(422, { error: 'invalid', code: 'invalid_e1_envelope' }),
+    'sealing is refused (custody unavailable)': () => {
+      const keyring = getE1KeyStore();
+      const sealContent = keyring.sealContent;
+      keyring.sealContent = async function refused() { keyring.sealContent = sealContent; throw Object.assign(new Error('locked'), { code: 'keyring_locked' }); };
+    },
+  };
+  function failNextTaskPatch(status, body) {
+    const base = net.fetch.getMockImplementation();
+    net.fetch.mockImplementation(async (url, init = {}) => {
+      if (init.method === 'PATCH' && String(url).includes('/tasks/')) {
+        net.fetch.mockImplementation(base);
+        return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+      }
+      return base(url, init);
+    });
+  }
+
+  for (const [name, failOnce] of Object.entries(insideWriteFailures)) {
+    it(`${name}: nothing is accepted, the stored row stays the base and the typed edit stays open for a retry`, { timeout: 40000 }, async () => {
+      const tower = await encryptedTaskBoard();
+      const id = tower.current.id;
+      store.openTaskDetail(id);
+      await settle();
+      expect(await store.enterTaskDetailEditMode()).toBe(true);
+      store.editingTask.title = `Renamed ${CANARY}`;
+      store.editingTask.description = 'Edited body';
+      store.handleEditingTaskDraftChanged();
+      failOnce();
+      await store.saveEditingTask();
+      await settle();
+      expect(store.error).toBeTruthy();
+      expect(tower.revisions).toHaveLength(1);
+      const base = await getWorkspaceDb().tasks.get(id);
+      expect(base).toMatchObject({ title: `Task ${CANARY}`, description: '', e1_state: 'decrypted' });
+      expect(base.e1_revision.revision_write_uuid).toBe(tower.current.metadata.e1.revision_write_uuid);
+      expect(store.editingTask).toMatchObject({ title: `Renamed ${CANARY}`, description: 'Edited body' });
+      expect(store.taskDraftDirty).toBe(true);
+      expect(store.taskDraftRemoteChanged).toBe(false);
+      expect(store.isTaskDetailEditing()).toBe(true);
+
+      await store.saveEditingTask();
+      await settle();
+      expect(tower.revisions).toHaveLength(2);
+      const saved = await getWorkspaceDb().tasks.get(id);
+      expect(saved).toMatchObject({ title: `Renamed ${CANARY}`, description: 'Edited body', e1_state: 'decrypted', sync_status: 'synced' });
+      expect(saved.e1_revision.revision_write_uuid).toBe(tower.current.metadata.e1.revision_write_uuid);
+      expect(store.taskDraftDirty).toBe(false);
+    });
+  }
+
+  it('a newer revision arriving during an edit: the save refuses and keeps the draft', { timeout: 40000 }, async () => {
+    const tower = await openEditableTask();
+    const id = tower.current.id;
+    expect(await store.enterTaskDetailEditMode()).toBe(true);
+    store.editingTask.description = 'Edited body';
+    store.handleEditingTaskDraftChanged();
+    const row = await getWorkspaceDb().tasks.get(id);
+    await getWorkspaceDb().tasks.put({ ...row, version: row.version + 1, e1_revision: { ...row.e1_revision, revision_write_uuid: crypto.randomUUID() } });
+    await settle();
+    const before = patches();
+    await store.saveEditingTask();
+    expect(patches()).toBe(before);
+    expect(store.error).toMatch(/changed while you were editing/);
+    expect(store.editingTask.description).toBe('Edited body');
+  });
+
+  it('own create, then the record-sync page of the same revision while editing: the save keeps the real title', { timeout: 40000 }, async () => {
+    const tower = await openEditableTask();
+    const id = tower.current.id;
+    const release = holdPass();
+    try {
+      await redeliver(tower.current);
+      await settle();
+      expect(await store.enterTaskDetailEditMode()).toBe(true);
+      store.editingTask.description = 'Edited body';
+      store.handleEditingTaskDraftChanged();
+    } finally { release(); }
+    await settle();
+    await store.saveEditingTask();
+    await settle();
+    const row = await getWorkspaceDb().tasks.get(id);
+    expect(row.title).toBe(`Task ${CANARY}`);
+    expect(row.description).toBe('Edited body');
+    expect(row.e1_revision.revision_write_uuid).toBe(tower.current.metadata.e1.revision_write_uuid);
+  });
+
+  it('a typed read turns the stored row pending during an open edit: the edit keeps verified text and saves the real title', { timeout: 40000 }, async () => {
+    const tower = await openEditableTask();
+    const id = tower.current.id;
+    expect(await store.enterTaskDetailEditMode()).toBe(true);
+    const release = holdPass();
+    let before;
+    try {
+      const { hydrateTowerPgChannelTasks } = await import('../src/pg-read-hydrator.js');
+      await hydrateTowerPgChannelTasks(store, CHANNEL);
+      await settle();
+      expect((await getWorkspaceDb().tasks.get(id)).e1_state).toBe('pending');
+      expect(store.editingTask.title).toBe(`Task ${CANARY}`);
+      store.editingTask.description = 'Edited body';
+      store.handleEditingTaskDraftChanged();
+      before = patches();
+      await store.saveEditingTask();
+      expect(patches()).toBe(before);
+      expect(store.error).toMatch(/still decrypting/);
+    } finally { release(); }
+    await settle();
+    await store.saveEditingTask();
+    await settle();
+    expect(patches()).toBe(before + 1);
+    const row = await getWorkspaceDb().tasks.get(id);
+    expect(row.title).toBe(`Task ${CANARY}`);
+    expect(row.description).toBe('Edited body');
+  });
+
+  it('edit cannot start from a pending copy', { timeout: 40000 }, async () => {
+    const tower = await openEditableTask();
+    const release = holdPass();
+    try {
+      const { hydrateTowerPgChannelTasks } = await import('../src/pg-read-hydrator.js');
+      await hydrateTowerPgChannelTasks(store, CHANNEL);
+      await settle();
+      expect(await store.enterTaskDetailEditMode()).toBe(false);
+      expect(store.error).toMatch(/still decrypting/);
+    } finally { release(); }
+    expect(await untilTask(tower.current.id, decryptedAt(tower.current))).toEqual(Array(3).fill(decryptedAt(tower.current)));
+    expect(await store.enterTaskDetailEditMode()).toBe(true);
+  });
+});
+
+// Encrypted task detail drafts are stored only sealed for the unlocked identity; no task text stays at rest as plaintext
+// after lock, sign-out or a later startup sweep, and a draft never opens for another identity, task or revision.
+describe('Encrypted task drafts are sealed, never plaintext at rest', () => {
+  const SECRET = 'draft-secret-7c1d-never-at-rest';
+  const draftKey = (id) => `pg_task_detail_draft:v1:${id}`;
+  const atRest = async () => JSON.stringify(await getWorkspaceDb().sync_state.toArray());
+  const sealedDrafts = () => getE1KeyStore().listSealed('task_draft', WS);
+
+  async function editingDraft() {
+    const tower = await encryptedTaskBoard();
+    store.openTaskDetail(tower.current.id);
+    await settle();
+    expect(await store.enterTaskDetailEditMode()).toBe(true);
+    store.editingTask.title = `Draft ${CANARY}`;
+    store.editingTask.description = SECRET;
+    store.refreshTaskDraftDirtyState();
+    return tower;
+  }
+  async function plantLegacyDraft(id) {
+    await getWorkspaceDb().sync_state.put({ key: draftKey(id), value: { record_id: id, base_version: 1, saved_at: new Date().toISOString(),
+      draft: { title: `Legacy ${CANARY}`, description: SECRET } } });
+    expect(await atRest()).toContain(SECRET);
+  }
+
+  it('autosave seals the draft: sync_state holds a content-free stub', { timeout: 40000 }, async () => {
+    const tower = await editingDraft();
+    expect(await store.persistTaskLocalDraft()).toBe(true);
+    const stub = (await getWorkspaceDb().sync_state.get(draftKey(tower.current.id))).value;
+    expect(stub).toMatchObject({ e1_sealed: true, record_id: tower.current.id, workspace_id: WS,
+      base_revision_uuid: tower.current.metadata.e1.revision_write_uuid });
+    const rest = await atRest();
+    expect(rest.includes(SECRET) || rest.includes(CANARY)).toBe(false);
+    expect((await sealedDrafts()).map((entry) => entry.value.draft.description)).toEqual([SECRET]);
+  });
+
+  it('close and reopen restores the sealed draft for the same identity; saving clears it', { timeout: 40000 }, async () => {
+    const tower = await editingDraft();
+    store.handleEditingTaskDraftChanged();
+    await store.closeTaskDetail();
+    expect((await atRest()).includes(SECRET)).toBe(false);
+    store.openTaskDetail(tower.current.id);
+    await settle();
+    expect(store.editingTask).toMatchObject({ title: `Draft ${CANARY}`, description: SECRET });
+    expect(store.taskDraftDirty).toBe(true);
+    expect(await store.enterTaskDetailEditMode()).toBe(true);
+    store.editingTask.title = `Draft ${CANARY}`;
+    store.editingTask.description = SECRET;
+    store.handleEditingTaskDraftChanged();
+    await store.saveEditingTask();
+    await settle();
+    expect(await getWorkspaceDb().sync_state.get(draftKey(tower.current.id))).toBeUndefined();
+    expect(await sealedDrafts()).toEqual([]);
+  });
+
+  it('lock leaves no draft text at rest; the same identity unlocking can restore it', { timeout: 40000 }, async () => {
+    const tower = await editingDraft();
+    await store.persistTaskLocalDraft();
+    await store.lockE1Workspaces();
+    const rest = await atRest();
+    expect(rest.includes(SECRET) || rest.includes(CANARY)).toBe(false);
+    await getE1KeyStore().unlock(net.identity.pubkeyHex);
+    const { openTaskDraft } = await import('../src/e1/task-drafts.js');
+    const stub = (await getWorkspaceDb().sync_state.get(draftKey(tower.current.id))).value;
+    expect((await openTaskDraft(stub))?.draft?.description).toBe(SECRET);
+  });
+
+  it('another identity cannot open the sealed draft', { timeout: 40000 }, async () => {
+    const tower = await editingDraft();
+    await store.persistTaskLocalDraft();
+    const stub = (await getWorkspaceDb().sync_state.get(draftKey(tower.current.id))).value;
+    expect(stub.e1_sealed).toBe(true);
+    const keyring = getE1KeyStore();
+    await keyring.lock();
+    await keyring.unlock(getPublicKey(generateSecretKey()));
+    const { openTaskDraft } = await import('../src/e1/task-drafts.js');
+    expect(await openTaskDraft(stub)).toBeNull();
+  });
+
+  it('a stub naming another task or revision never opens or restores the draft', { timeout: 40000 }, async () => {
+    const tower = await editingDraft();
+    await store.persistTaskLocalDraft();
+    const stub = (await getWorkspaceDb().sync_state.get(draftKey(tower.current.id))).value;
+    const { openTaskDraft } = await import('../src/e1/task-drafts.js');
+    expect(await openTaskDraft({ ...stub, record_id: crypto.randomUUID() })).toBeNull();
+    expect(await openTaskDraft({ ...stub, base_revision_uuid: crypto.randomUUID() })).toBeNull();
+    expect(await openTaskDraft({ ...stub, workspace_id: crypto.randomUUID() })).toBeNull();
+    // The open edit is not replaced by a draft of another revision.
+    await getWorkspaceDb().sync_state.put({ key: draftKey(tower.current.id), value: { ...stub, base_revision_uuid: crypto.randomUUID() } });
+    await store.closeTaskDetail();
+    await getWorkspaceDb().sync_state.put({ key: draftKey(tower.current.id), value: { ...stub, base_revision_uuid: crypto.randomUUID() } });
+    store.openTaskDetail(tower.current.id);
+    await settle();
+    expect(store.editingTask.title).toBe(`Task ${CANARY}`);
+  });
+
+  // The seal is held in flight; `change` runs meanwhile. A late completion publishes nothing and leaves no record.
+  const lateChanges = {
+    'a workspace selection change': () => { store._workspaceSelectionGeneration = Number(store._workspaceSelectionGeneration || 0) + 1; },
+    'another signed-in identity': () => { store.session = { npub: nip19.npubEncode(getPublicKey(generateSecretKey())), method: 'extension' }; },
+    'a lock': () => getE1KeyStore().lock(),
+  };
+  for (const [name, change] of Object.entries(lateChanges)) {
+    it(`a seal that completes after ${name} publishes no stub and keeps no sealed record`, { timeout: 40000 }, async () => {
+      const tower = await editingDraft();
+      const keyring = getE1KeyStore();
+      const saveSealed = keyring.saveSealed;
+      let release;
+      const gate = new Promise((resolve) => { release = resolve; });
+      let entered;
+      const inFlight = new Promise((resolve) => { entered = resolve; });
+      keyring.saveSealed = async function held(...args) { entered(); await gate; return saveSealed.apply(this, args); };
+      try {
+        const persisting = store.persistTaskLocalDraft();
+        await inFlight;
+        await change();
+        release();
+        expect(await persisting).toBe(false);
+      } finally {
+        keyring.saveSealed = saveSealed;
+        release();
+      }
+      expect(await getWorkspaceDb().sync_state.get(draftKey(tower.current.id))).toBeUndefined();
+      expect((await atRest()).includes(SECRET)).toBe(false);
+      if (keyring.isUnlocked()) expect(await sealedDrafts()).toEqual([]);
+    });
+  }
+
+  it('a stub naming another workspace is not restored even when its sealed record opens', { timeout: 40000 }, async () => {
+    const tower = await editingDraft();
+    const other = crypto.randomUUID();
+    const { sealTaskDraft, openTaskDraft } = await import('../src/e1/task-drafts.js');
+    const stub = await sealTaskDraft({ record_id: tower.current.id, workspace_id: other, base_revision_uuid: tower.current.metadata.e1.revision_write_uuid,
+      saved_at: new Date().toISOString(), draft: { title: `Foreign ${CANARY}`, description: SECRET } });
+    expect((await openTaskDraft(stub))?.draft?.description).toBe(SECRET);
+    await store.closeTaskDetail();
+    await getWorkspaceDb().sync_state.put({ key: draftKey(tower.current.id), value: stub });
+    store.openTaskDetail(tower.current.id);
+    await settle();
+    expect(store.editingTask).toMatchObject({ title: `Task ${CANARY}`, description: '' });
+    expect(store.taskDraftDirty).toBe(false);
+  });
+
+  it('an autosave that completes after another task opened does not mark that editor saved', { timeout: 40000 }, async () => {
+    await editingDraft();
+    const keyring = getE1KeyStore();
+    const saveSealed = keyring.saveSealed;
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    let entered;
+    const inFlight = new Promise((resolve) => { entered = resolve; });
+    keyring.saveSealed = async function held(...args) { entered(); await gate; return saveSealed.apply(this, args); };
+    try {
+      const persisting = store.persistTaskLocalDraft();
+      await inFlight;
+      store.editingTask = { ...store.editingTask, record_id: crypto.randomUUID() };
+      store.taskDraftSaveState = 'pending';
+      release();
+      await persisting;
+    } finally {
+      keyring.saveSealed = saveSealed;
+      release();
+    }
+    expect(store.taskDraftSaveState).toBe('pending');
+  });
+
+  it('locked custody: autosave stores nothing and the open edit stays in memory', { timeout: 40000 }, async () => {
+    const tower = await editingDraft();
+    await getE1KeyStore().lock();
+    expect(await store.persistTaskLocalDraft()).toBe(false);
+    expect(await getWorkspaceDb().sync_state.get(draftKey(tower.current.id))).toBeUndefined();
+    expect(store.editingTask).toMatchObject({ title: `Draft ${CANARY}`, description: SECRET });
+    expect(store.taskDraftSaveState).toBe('');
+  });
+
+  // An old plaintext draft carries no authenticated owner: the task's current reader (A) proves nothing about who typed it
+  // (it may be B's text from an earlier session on this device). It is deleted, never sealed to A or restored.
+  const countSeals = () => {
+    const keyring = getE1KeyStore();
+    const saveSealed = keyring.saveSealed;
+    const seals = [];
+    keyring.saveSealed = async function counted(kind, ...args) { seals.push(kind); return saveSealed.call(this, kind, ...args); };
+    return { seals: () => seals.filter((kind) => kind === 'task_draft'), restore: () => { keyring.saveSealed = saveSealed; } };
+  };
+
+  it('an earlier plaintext draft of a task this reader decrypted is deleted at lock, never sealed to this reader', { timeout: 40000 }, async () => {
+    const tower = await encryptedTaskBoard();
+    expect((await getWorkspaceDb().tasks.get(tower.current.id)).e1_reader).toBe(net.identity.pubkeyHex);
+    await plantLegacyDraft(tower.current.id);
+    const counter = countSeals();
+    try {
+      await store.lockE1Workspaces();
+    } finally { counter.restore(); }
+    expect(counter.seals()).toEqual([]);
+    expect(await getWorkspaceDb().sync_state.get(draftKey(tower.current.id))).toBeUndefined();
+    expect((await atRest()).includes(SECRET)).toBe(false);
+  });
+
+  it('another identity\'s earlier draft is never adopted: the unlocked startup sweep deletes it and opening restores nothing', { timeout: 40000 }, async () => {
+    const tower = await encryptedTaskBoard();
+    await plantLegacyDraft(tower.current.id);
+    store.openTaskDetail(tower.current.id);
+    await settle();
+    expect(store.editingTask.description).toBe('');
+    expect(store.taskDraftDirty).toBe(false);
+    const counter = countSeals();
+    try {
+      const { runE1PassAfterMaterialization, resetE1WorkerPassForTests } = await import('../src/e1/worker-pass.js');
+      resetE1WorkerPassForTests();
+      await runE1PassAfterMaterialization({ session: { npub }, currentWorkspace: { workspaceId: WS } }, { db: getWorkspaceDb() });
+    } finally { counter.restore(); }
+    expect(counter.seals()).toEqual([]);
+    expect(await getWorkspaceDb().sync_state.get(draftKey(tower.current.id))).toBeUndefined();
+    expect(await sealedDrafts()).toEqual([]);
+  });
+
+  it('an earlier plaintext draft for a task with no local row is removed at lock', { timeout: 40000 }, async () => {
+    await encryptedTaskBoard();
+    const orphan = crypto.randomUUID();
+    await plantLegacyDraft(orphan);
+    await store.lockE1Workspaces();
+    expect(await getWorkspaceDb().sync_state.get(draftKey(orphan))).toBeUndefined();
+    expect((await atRest()).includes(SECRET)).toBe(false);
+  });
+
+  it('sign-out leaves no earlier plaintext task draft', { timeout: 40000 }, async () => {
+    const tower = await encryptedTaskBoard();
+    await plantLegacyDraft(tower.current.id);
+    const { purgeE1PlaintextForStoreSignOut } = await import('../src/e1/purge.js');
+    const { createWorkspaceDb } = await import('../src/db.js');
+    await purgeE1PlaintextForStoreSignOut(store, { openDb: (key) => createWorkspaceDb(key) });
+    expect((await atRest()).includes(SECRET)).toBe(false);
+  });
+
+  it('the startup sweep removes an earlier plaintext task draft while custody is locked', { timeout: 40000 }, async () => {
+    const tower = await encryptedTaskBoard();
+    await plantLegacyDraft(tower.current.id);
+    await getE1KeyStore().lock();
+    const { runE1PassAfterMaterialization, resetE1WorkerPassForTests } = await import('../src/e1/worker-pass.js');
+    resetE1WorkerPassForTests();
+    await runE1PassAfterMaterialization({ session: { npub }, currentWorkspace: { workspaceId: WS } }, { db: getWorkspaceDb() });
+    expect(await getWorkspaceDb().sync_state.get(draftKey(tower.current.id))).toBeUndefined();
+    expect((await atRest()).includes(SECRET)).toBe(false);
   });
 });

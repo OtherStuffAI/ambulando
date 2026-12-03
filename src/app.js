@@ -82,6 +82,10 @@ import { syncManagerMixin } from './sync-manager.js';
 import { peopleProfilesManagerMixin } from './people-profiles-manager.js';
 import { connectSettingsManagerMixin } from './connect-settings-manager.js';
 import { e1WorkspaceManagerMixin } from './e1/e1-workspace-manager.js';
+import { isE1RowEditable } from './e1/row-fields.js';
+import { unsupportedCapability } from './e1/errors.js';
+import { deleteSealedTaskDraft, isE1TaskDraftTarget, openTaskDraft, sealTaskDraft, taskDetailDraftKey } from './e1/task-drafts.js';
+import { getE1KeyStore } from './e1/gate.js';
 import { nstackManagerMixin } from './nstack-manager.js';
 import { normalizedAutopilotLaunchUrl } from './autopilot-agents.js';
 import { fetchDocumentAgentSessions } from './document-agent-sessions.js';
@@ -253,6 +257,7 @@ import {
   getSyncState,
   setSyncState,
   deleteSyncState,
+  getWorkspaceDb,
   getChannelById,
   getAddressBookPeople,
   isWorkspaceDbOpenForKey,
@@ -423,6 +428,8 @@ function documentRecordSignature(document = {}) {
   ].join('|');
 }
 
+const E1_TASK_NOT_READY_MESSAGE = 'This task is still decrypting. Try again in a moment; your changes are kept.';
+const E1_TASK_CHANGED_MESSAGE = 'This task changed while you were editing. Your changes are kept; close and reopen it to continue.';
 const NUMBER_FORMATTER = new Intl.NumberFormat();
 const RECENT_ACTOR_MENTION_RESOLVERS = new WeakMap();
 const MENTION_PEOPLE_CACHE = new WeakMap();
@@ -431,7 +438,6 @@ const MENTION_COMPOSER_ELEMENTS = new WeakMap();
 const MENTION_DOCUMENT_INDEX_MAX_AGE_MS = 30_000;
 const PG_TASK_WRITE_QUEUE_SYNC_STATE_KEY = 'pg_task_write_queue:v1';
 const PG_TASK_WRITE_BATCH_SIZE = 6;
-const PG_TASK_DETAIL_DRAFT_PREFIX = 'pg_task_detail_draft:v1:';
 const PG_TASK_DETAIL_DRAFT_AUTOSAVE_MS = 700;
 const MAX_STATUS_RECENT_CHANGES = 50;
 const STATUS_RECORD_TYPE_LABELS = Object.freeze({
@@ -459,11 +465,6 @@ const STATUS_RECORD_TYPE_ORDER = Object.freeze([
 const scopedReportsCache = new WeakMap();
 const reportTimeseriesCache = new WeakMap();
 const reportTableColumnsCache = new WeakMap();
-
-function taskDetailDraftKey(recordId) {
-  const clean = String(recordId || '').trim();
-  return clean ? `${PG_TASK_DETAIL_DRAFT_PREFIX}${clean}` : '';
-}
 
 function normalizeTaskDraftPayload(task = {}) {
   if (!task?.record_id) return null;
@@ -6101,16 +6102,59 @@ export function initApp() {
       }
       const key = taskDetailDraftKey(this.editingTask.record_id);
       if (!key) return false;
-      await setSyncState(key, {
+      const entry = {
         record_id: this.editingTask.record_id,
         base_version: this.taskEditOriginal?.version ?? null,
         base_updated_at: this.taskEditOriginal?.updated_at || null,
         saved_at: new Date().toISOString(),
         draft: normalizeTaskDraftPayload(this.editingTask),
-      });
+      };
+      if (isE1TaskDraftTarget(this.taskEditOriginal || this.editingTask)) return this.persistSealedTaskDraft(key, entry);
+      await setSyncState(key, entry);
       this.taskDraftSaveState = 'local';
       this.taskDraftSavedAt = new Date().toISOString();
       return true;
+    },
+
+    // An encrypted task's draft is stored only sealed for the unlocked identity (src/e1/task-drafts.js). While
+    // locked, or if sealing fails, nothing is stored: the open edit stays in memory and is not reported as saved.
+    async persistSealedTaskDraft(key, entry) {
+      const base = this.taskEditOriginal || this.editingTask;
+      const baseRevision = String(base?.e1_revision?.revision_write_uuid || '');
+      // The workspace database, workspace selection and unlocked reader are pinned before any await. A seal that
+      // completes after a switch, sign-out, identity change or lock publishes nothing and removes its own record.
+      const db = getWorkspaceDb();
+      const context = this.taskDraftContextKey();
+      const current = () => this.taskDraftContextKey() === context && getWorkspaceDb() === db;
+      // Save state belongs to the editor that started this save; another task opened meanwhile is not marked saved.
+      const sameEditor = () => current() && this.editingTask?.record_id === entry.record_id;
+      const previous = (await db.sync_state.get(key))?.value ?? null;
+      let stub = null;
+      if (current() && isE1RowEditable(base) && isE1RowEditable(this.editingTask) && baseRevision && base.pg_workspace_id) {
+        stub = await sealTaskDraft({ ...entry, workspace_id: base.pg_workspace_id, base_revision_uuid: baseRevision }).catch(() => null);
+      }
+      if (stub && !current()) {
+        await deleteSealedTaskDraft(stub).catch(() => false);
+        return false;
+      }
+      if (!stub) {
+        // Never leave an earlier plaintext draft behind for an encrypted task.
+        if (previous && previous.e1_sealed !== true && current()) await db.sync_state.delete(key);
+        if (sameEditor()) this.taskDraftSaveState = '';
+        return false;
+      }
+      await db.sync_state.put({ key, value: stub });
+      if (previous?.e1_sealed === true && previous.sealed_ref !== stub.sealed_ref && current()) await deleteSealedTaskDraft(previous).catch(() => false);
+      if (!sameEditor()) return true;
+      this.taskDraftSaveState = 'local';
+      this.taskDraftSavedAt = entry.saved_at;
+      return true;
+    },
+
+    taskDraftContextKey() {
+      const keyring = getE1KeyStore();
+      const reader = keyring.isUnlocked?.() ? String(keyring.currentIdentity?.() || '') : '';
+      return JSON.stringify([this.currentWorkspaceKey || '', this.session?.npub || '', Number(this._workspaceSelectionGeneration || 0), reader]);
     },
 
     async clearTaskLocalDraft(recordId = null) {
@@ -6120,7 +6164,9 @@ export function initApp() {
         clearTimeout(this.taskDraftAutosaveTimer);
         this.taskDraftAutosaveTimer = null;
       }
+      const stored = await getSyncState(key);
       await deleteSyncState(key);
+      if (stored?.e1_sealed === true) await deleteSealedTaskDraft(stored).catch(() => false);
       if (!recordId || recordId === this.editingTask?.record_id) {
         this.taskDraftDirty = false;
         this.taskDraftSaveState = '';
@@ -6136,8 +6182,26 @@ export function initApp() {
       const key = taskDetailDraftKey(recordId);
       if (!key) return false;
       const stored = await getSyncState(key);
-      if (!stored?.draft || this.activeTaskId !== recordId || this.editingTask?.record_id !== recordId) return false;
-      const draft = stored.draft;
+      if (!stored || this.activeTaskId !== recordId || this.editingTask?.record_id !== recordId) return false;
+      let draft = stored.draft;
+      let savedAt = stored.saved_at || '';
+      if (stored.e1_sealed === true || isE1TaskDraftTarget(this.editingTask)) {
+        // Encrypted: only a sealed draft this identity opens, for this task, workspace and the revision being edited.
+        // An earlier plaintext draft is never restored (the custody sweep seals or removes it).
+        if (stored.e1_sealed !== true || !isE1RowEditable(this.editingTask)
+          || stored.workspace_id !== this.editingTask.pg_workspace_id
+          || stored.base_revision_uuid !== this.editingTask.e1_revision?.revision_write_uuid) return false;
+        const context = this.taskDraftContextKey();
+        const baseRevision = stored.base_revision_uuid;
+        const opened = await openTaskDraft(stored);
+        // Applied only if nothing moved while it opened: same workspace, reader, task and verified base revision.
+        if (!opened?.draft || this.taskDraftContextKey() !== context || this.activeTaskId !== recordId
+          || this.editingTask?.record_id !== recordId || !isE1RowEditable(this.editingTask)
+          || this.editingTask.e1_revision?.revision_write_uuid !== baseRevision) return false;
+        draft = opened.draft;
+        savedAt = opened.saved_at || '';
+      }
+      if (!draft) return false;
       this.editingTask = this.withTaskAssigneeNpubs({
         ...this.editingTask,
         ...draft,
@@ -6146,15 +6210,21 @@ export function initApp() {
       }, Array.isArray(draft.assigned_to_npubs) ? draft.assigned_to_npubs : []);
       this.taskDraftDirty = true;
       this.taskDraftSaveState = 'local';
-      this.taskDraftSavedAt = stored.saved_at || '';
+      this.taskDraftSavedAt = savedAt;
       this.destroyTaskRichDescriptionEditor();
       return true;
     },
 
     replaceEditingTaskFromRecord(task = null, options = {}) {
       if (!task?.record_id || this.editingTask?.record_id !== task.record_id) return false;
+      // An open edit never takes an encrypted state notice as its content; the decrypted row replaces it later.
+      if (!options.force && this.isTaskDetailEditing() && isE1RowEditable(this.editingTask) && !isE1RowEditable(task)) return false;
       if (!options.force && this.refreshTaskDraftDirtyState()) {
-        this.taskDraftRemoteChanged = true;
+        // Encrypted content changes only with a new signed revision: a row at the edit's own base revision (this
+        // save's optimistic copy or its rollback after a refusal) is not a remote change.
+        const sameE1Base = Boolean(task.pg_e1 && task.e1_revision?.revision_write_uuid)
+          && task.e1_revision.revision_write_uuid === this.taskEditOriginal?.e1_revision?.revision_write_uuid;
+        if (!sameE1Base) this.taskDraftRemoteChanged = true;
         return false;
       }
       this.editingTask = toRaw(task);
@@ -6955,6 +7025,10 @@ export function initApp() {
         && pendingTaskWrites.length === 0
         ? markTaskEditSyncedAfterAcceptedFlush(task, pendingWrites, taskFamilyHash('task')) || task
         : task;
+      if (!isE1RowEditable(taskForEdit)) {
+        this.error = E1_TASK_NOT_READY_MESSAGE;
+        return false;
+      }
       if (taskForEdit !== task) {
         await upsertTask(taskForEdit);
         this.tasks = this.tasks.map(t => t.record_id === taskForEdit.record_id ? taskForEdit : t);
@@ -7043,6 +7117,16 @@ export function initApp() {
       }
       const task = this.tasks.find(t => t.record_id === this.editingTask.record_id);
       if (!task) return;
+      // The edit's content must be verified text of the stored revision: a state notice is never re-encrypted
+      // as the task, and an edit of an older revision is not sealed over a newer one. The draft stays open.
+      if (!isE1RowEditable(this.editingTask) || !isE1RowEditable(task)) {
+        this.error = E1_TASK_NOT_READY_MESSAGE;
+        return;
+      }
+      if (task.pg_e1 && this.editingTask.e1_revision?.revision_write_uuid !== task.e1_revision?.revision_write_uuid) {
+        this.error = E1_TASK_CHANGED_MESSAGE;
+        return;
+      }
       const pendingWritesBeforeSave = await getPendingWrites();
       if (isTaskBlockedByPendingSave(task, pendingWritesBeforeSave, taskFamilyHash('task'))) {
         this.error = 'This task has a pending save. Sync before saving it again.';
@@ -7149,6 +7233,17 @@ export function initApp() {
           actorNpub: this.currentViewerNpub || this.session?.npub,
         });
       }
+      // Encrypted tasks have no assignment write: refuse before any local write or command so the draft stays open.
+      if (isTowerPgBackendMode() && taskForSave.pg_e1
+        && JSON.stringify(this.getTaskAssigneeNpubs(updated)) !== JSON.stringify(this.getTaskAssigneeNpubs(taskForSave))) {
+        this.error = unsupportedCapability('Assigning encrypted tasks').message;
+        return;
+      }
+      // An encrypted save that fails before Tower accepts it keeps the user's exact edit open (in memory only).
+      const e1EditBeforeSave = isTowerPgBackendMode() && taskForSave.pg_e1
+        ? { draft: toRaw(this.editingTask), original: toRaw(this.taskEditOriginal), remoteChanged: this.taskDraftRemoteChanged }
+        : null;
+      let e1Accepted = false;
 
       this.taskDetailSaving = true;
       try {
@@ -7201,15 +7296,23 @@ export function initApp() {
           if (JSON.stringify(updated.source_links || []) !== JSON.stringify(taskForSave.source_links || [])) scalarPatch.source_links = updated.source_links || [];
           if (JSON.stringify(updated.references || []) !== JSON.stringify(taskForSave.references || [])) scalarPatch.references = updated.references || [];
           if (JSON.stringify(updated.deliverable_links || []) !== JSON.stringify(taskForSave.deliverable_links || [])) scalarPatch.deliverable_links = updated.deliverable_links || [];
-          if (stateChanged) {
-            acceptedTask = await updateTowerPgTaskFromLocal(this, updated, taskForSave, { state: updated.state });
-          }
-          if (Object.keys(scalarPatch).length > 0 || !stateChanged) {
-            acceptedTask = await updateTowerPgTaskFromLocal(this, {
-              ...updated,
-              record_id: acceptedTask.record_id,
-              version: acceptedTask.version,
-            }, acceptedTask, scalarPatch);
+          if (taskForSave.pg_e1) {
+            // An encrypted task re-encrypts all of its fields in one signed revision, so state and field
+            // changes are one write (validated, including unsupported fields, before anything is sent).
+            const e1Patch = { ...scalarPatch, ...(stateChanged ? { state: updated.state } : {}) };
+            if (Object.keys(e1Patch).length > 0) acceptedTask = await updateTowerPgTaskFromLocal(this, updated, taskForSave, e1Patch);
+            e1Accepted = true;
+          } else {
+            if (stateChanged) {
+              acceptedTask = await updateTowerPgTaskFromLocal(this, updated, taskForSave, { state: updated.state });
+            }
+            if (Object.keys(scalarPatch).length > 0 || !stateChanged) {
+              acceptedTask = await updateTowerPgTaskFromLocal(this, {
+                ...updated,
+                record_id: acceptedTask.record_id,
+                version: acceptedTask.version,
+              }, acceptedTask, scalarPatch);
+            }
           }
           await upsertTask(acceptedTask);
           this.tasks = this.tasks.map(t => t.record_id === updated.record_id ? acceptedTask : t);
@@ -7288,6 +7391,15 @@ export function initApp() {
         await this.refreshTasks();
       } catch (error) {
         this.error = error?.message || 'Failed to save task.';
+        // The write rolled the stored row back to its base; the open edit returns to exactly what the user had.
+        if (e1EditBeforeSave && !e1Accepted && this.editingTask?.record_id === e1EditBeforeSave.draft.record_id) {
+          this.editingTask = e1EditBeforeSave.draft;
+          this.taskEditOriginal = e1EditBeforeSave.original;
+          this.taskDraftRemoteChanged = e1EditBeforeSave.remoteChanged;
+          this.taskDetailMode = 'edit';
+          this.taskDescriptionEditing = true;
+          this.refreshTaskDraftDirtyState();
+        }
       } finally {
         this.taskDetailSaving = false;
       }

@@ -39,7 +39,7 @@ import {
 } from './governance.js';
 import { lockE1Custody, purgeE1PlaintextInMemory, purgeE1PlaintextValue } from './purge.js';
 import { createTowerE1Transport } from './transport.js';
-import { E1_WORKSPACE_STATES, resolveWorkspaceE1State, sessionIdentityHex } from './workspace-mode.js';
+import { E1_WORKSPACE_STATES, isE1WorkspaceExpectedSync, resolveWorkspaceE1State, sessionIdentityHex } from './workspace-mode.js';
 import { npubToCanonicalHex, randomUuidV4 } from './sdk.js';
 
 // Existing-app UI for the encrypted workspace pilot: create from Connect,
@@ -480,7 +480,9 @@ export const e1WorkspaceManagerMixin = {
       const db = hasWorkspaceDb() ? createWorkspaceDb(getCurrentWorkspaceDbKey()) : null;
       let drafts = null;
       try {
-        if (db) await lockE1Custody({ keyring: custody, db, reportDrafts: (result) => { drafts = result; } });
+        const workspaceId = String(this.currentWorkspace?.workspaceId || '');
+        if (db) await lockE1Custody({ keyring: custody, db, reportDrafts: (result) => { drafts = result; },
+          expectedWorkspaceId: isE1WorkspaceExpectedSync(workspaceId) ? workspaceId : '' });
         else await custody.lock();
       } finally {
         db?.close?.();
