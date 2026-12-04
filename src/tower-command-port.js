@@ -367,7 +367,9 @@ export function prepareTowerWorkspaceCommand(store, name, input = {}) {
     'message.create': () => input.options === undefined
       ? pgWrites.createTowerPgMessageFromLocal(store, input.message)
       : pgWrites.createTowerPgMessageFromLocal(store, input.message, input.options),
-    'message.update': () => pgWrites.updateTowerPgMessageFromLocal(store, input.message, input.patch),
+    'message.update': () => input.options === undefined
+      ? pgWrites.updateTowerPgMessageFromLocal(store, input.message, input.patch)
+      : pgWrites.updateTowerPgMessageFromLocal(store, input.message, input.patch, input.options),
     'message.delete': () => pgWrites.deleteTowerPgMessageFromLocal(store, input.message),
     'thread.delete': () => pgWrites.deleteTowerPgThreadFromLocal(store, input.parentMessage),
     'thread.archive': () => pgWrites.archiveTowerPgThreadFromLocal(store, input.parentMessage, input.archived),

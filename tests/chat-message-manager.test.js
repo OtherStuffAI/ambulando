@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import './setup.js';
 
 // Mock Alpine.js — it requires a browser `window` at import time
@@ -26,6 +26,11 @@ vi.mock('../src/pg-write-adapter.js', () => ({
   branchTowerPgThreadFromMessage: vi.fn(),
 }));
 
+vi.mock('../src/message-edit-submission.js', async (importOriginal) => ({
+  ...(await importOriginal()),
+  readTowerPgMessageForLocal: vi.fn(),
+}));
+
 vi.mock('../src/api.js', async (importOriginal) => ({
   ...(await importOriginal()),
   completeStorageObject: vi.fn(),
@@ -39,6 +44,7 @@ import { chatMessageManagerMixin } from '../src/chat-message-manager.js';
 import { createChatThreadFlowDispatchState } from '../src/chat-thread-flow-dispatch.js';
 import { createChatGetItDoneState } from '../src/chat-get-it-done.js';
 import { branchTowerPgThreadFromMessage, createTowerPgMessageFromLocal, updateTowerPgMessageFromLocal, updateTowerPgThreadTitleFromLocal } from '../src/pg-write-adapter.js';
+import { messageEditStateKey, readTowerPgMessageForLocal } from '../src/message-edit-submission.js';
 import {
   archiveTowerPgThreadFromLocal,
   deleteTowerPgMessageFromLocal,
@@ -62,6 +68,7 @@ beforeEach(() => {
   isTowerPgBackendMode.mockReturnValue(false);
   createTowerPgMessageFromLocal.mockReset();
   updateTowerPgMessageFromLocal.mockReset();
+  readTowerPgMessageForLocal.mockReset();
   archiveTowerPgThreadFromLocal.mockReset();
   deleteTowerPgMessageFromLocal.mockReset();
   deleteTowerPgThreadFromLocal.mockReset();
@@ -4283,35 +4290,47 @@ describe('chat message actions menu', () => {
       expect(updateTowerPgMessageFromLocal).toHaveBeenCalledWith(store, expect.objectContaining({ record_id: 'msg-1', version: 2 }), {
         body: accepted.body,
         mentions: [{ type: 'agent', npub: 'npub1testagent', label: 'Test Agent' }],
-      });
+      }, { context: expect.objectContaining({ sessionNpub: 'npub1operator-a' }) });
       expect(store.messages[0]).toMatchObject({ body: accepted.body, version: 3, sync_status: 'synced' });
       expect(store.messageInput).toBe('draft');
       expect(store.messageEdit.recordId).toBe('');
+      expect(await messageDb.getSyncState(messageEditStateKey('msg-1'))).toBeNull();
     } finally {
       await deleteWorkspaceDb(workspaceDbKey);
     }
   });
 
-  it('commits deferred editing text and retains body and mentions for retry after an offline save', async () => {
+  it('commits deferred editing text and retains body and mentions for recovery after an offline save', async () => {
+    const workspaceDbKey = 'chat-message-manager-edit-offline';
+    openWorkspaceDb(workspaceDbKey);
+    await clearRuntimeData();
     isTowerPgBackendMode.mockReturnValue(true);
     updateTowerPgMessageFromLocal.mockRejectedValue(new Error('Offline'));
+    readTowerPgMessageForLocal.mockRejectedValue(new TypeError('Failed to fetch'));
     const message = { record_id: 'msg-1', channel_id: 'channel-1', body: 'Original',
       sender_npub: 'npub1operator-a', pg_backend: true, sync_status: 'synced', record_state: 'active', version: 2,
       attachments: [{ storage_object_id: 'keep-file' }] };
+    await upsertMessage(message);
     const body = 'Revised @[Test Agent](mention:agent:npub1testagent)';
     const mentions = [{ type: 'agent', npub: 'npub1testagent', label: 'Test Agent' }];
-    const store = createStore({ session: { npub: 'npub1operator-a' }, messages: [message], selectedChannelId: 'channel-1',
-      activeThreadId: 'msg-1', threadInput: 'stale', setMessageSyncStatus: vi.fn(),
-      commitMentionComposerDraft: vi.fn(function() { this.threadInput = body; this.selectedAgentMentionsByComposer.thread = mentions; }),
-      messageEdit: { recordId: 'msg-1', context: 'thread', submitting: false, draftBeforeEdit: 'unsent' },
-    });
-    await store.saveMessageEdit();
-    expect(updateTowerPgMessageFromLocal).toHaveBeenCalledWith(store, expect.objectContaining({ attachments: message.attachments }), { body, mentions });
-    expect(store.messageEdit).toMatchObject({ recordId: 'msg-1', submitting: false, error: 'Offline' });
-    expect(store.threadInput).toBe(body);
-    expect(store.selectedAgentMentionsByComposer.thread).toEqual(mentions);
-    expect(message.attachments).toEqual([{ storage_object_id: 'keep-file' }]);
-    expect(store.setMessageSyncStatus).toHaveBeenLastCalledWith('msg-1', 'synced');
+    try {
+      const store = createStore({ session: { npub: 'npub1operator-a' }, messages: [{ ...message }], selectedChannelId: 'channel-1',
+        activeThreadId: 'msg-1', threadInput: 'stale',
+        commitMentionComposerDraft: vi.fn(function() { this.threadInput = body; this.selectedAgentMentionsByComposer.thread = mentions; }),
+        messageEdit: { recordId: 'msg-1', context: 'thread', submitting: false, draftBeforeEdit: 'unsent' },
+      });
+      await store.saveMessageEdit();
+      expect(updateTowerPgMessageFromLocal).toHaveBeenCalledWith(store, expect.objectContaining({ attachments: message.attachments }), { body, mentions }, expect.any(Object));
+      expect(store.messageEdit).toMatchObject({ recordId: 'msg-1', submitting: false });
+      expect(store.messageEdit.error).toContain('not confirmed');
+      expect(store.threadInput).toBe(body);
+      expect(store.selectedAgentMentionsByComposer.thread).toEqual(mentions);
+      expect(message.attachments).toEqual([{ storage_object_id: 'keep-file' }]);
+      expect(store.messages[0].sync_status).toBe('synced');
+      expect(await messageDb.getSyncState(messageEditStateKey('msg-1'))).toMatchObject({ status: 'uncertain', body, mentions, baseRowVersion: 2 });
+    } finally {
+      await deleteWorkspaceDb(workspaceDbKey);
+    }
   });
 
   it('keeps an over-limit edit open without sending or changing its accepted body', async () => {
@@ -4329,7 +4348,10 @@ describe('chat message actions menu', () => {
     expect(message.body).toBe('Original');
   });
 
-  it('keeps the edited draft open and reports an optimistic conflict', async () => {
+  it('reconciles a 409 by read and reports a real concurrent edit as a conflict with the edit retained', async () => {
+    const workspaceDbKey = 'chat-message-manager-edit-conflict';
+    openWorkspaceDb(workspaceDbKey);
+    await clearRuntimeData();
     isTowerPgBackendMode.mockReturnValue(true);
     updateTowerPgMessageFromLocal.mockRejectedValue(Object.assign(new Error('stale'), {
       status: 409,
@@ -4339,27 +4361,209 @@ describe('chat message actions menu', () => {
       record_id: 'msg-1', channel_id: 'channel-1', parent_message_id: null, body: 'Original',
       sender_npub: 'npub1operator-a', pg_backend: true, sync_status: 'synced', record_state: 'active', version: 2,
     };
-    const setMessageSyncStatus = vi.fn().mockImplementation((_id, status) => {
-      message.sync_status = status;
-    });
+    readTowerPgMessageForLocal.mockResolvedValue({ ...message, body: 'Someone else', version: 4 });
     const refreshMessages = vi.fn().mockResolvedValue(undefined);
-    const { fn, store } = bindMethod('saveMessageEdit', {
-      session: { npub: 'npub1operator-a' }, messages: [message], selectedChannelId: 'channel-1',
-      messageInput: 'Conflicting revision', setMessageSyncStatus, refreshMessages,
-      messageEdit: {
-        recordId: 'msg-1', context: 'message', channelId: 'channel-1', threadRootId: '', originalBody: 'Original',
-        draftBeforeEdit: '', mentionsBeforeEdit: [], submitting: false, error: '',
-      },
+    try {
+      const { fn, store } = bindMethod('saveMessageEdit', {
+        session: { npub: 'npub1operator-a' }, messages: [{ ...message }], selectedChannelId: 'channel-1',
+        messageInput: 'Conflicting revision', refreshMessages,
+        messageEdit: {
+          recordId: 'msg-1', context: 'message', channelId: 'channel-1', threadRootId: '', originalBody: 'Original',
+          draftBeforeEdit: '', mentionsBeforeEdit: [], submitting: false, error: '',
+        },
+      });
+
+      await fn();
+      await Promise.resolve();
+
+      expect(readTowerPgMessageForLocal).toHaveBeenCalledTimes(1);
+      expect(updateTowerPgMessageFromLocal).toHaveBeenCalledTimes(1);
+      expect(store.messageEdit.recordId).toBe('msg-1');
+      expect(store.messageEdit.submitting).toBe(false);
+      expect(store.messageEdit.error).toContain('changed elsewhere');
+      expect(store.messages[0]).toMatchObject({ body: 'Someone else', version: 4, sync_status: 'synced' });
+      expect(refreshMessages).toHaveBeenCalled();
+      expect(await messageDb.getSyncState(messageEditStateKey('msg-1'))).toMatchObject({ status: 'conflict', body: 'Conflicting revision' });
+    } finally {
+      await deleteWorkspaceDb(workspaceDbKey);
+    }
+  });
+
+  describe('held message edit submission', () => {
+    const workspaceDbKey = 'chat-message-manager-edit-held';
+    const original = {
+      record_id: 'msg-1', channel_id: 'channel-1', parent_message_id: null, body: 'Original',
+      sender_npub: 'npub1operator-a', pg_backend: true, sync_status: 'synced', record_state: 'active', version: 2,
+      created_at: '2026-07-24T00:00:00.000Z', updated_at: '2026-07-24T00:00:00.000Z',
+    };
+    const body = 'Revised @[Test Agent](mention:agent:npub1testagent)';
+    const mentions = [{ type: 'agent', npub: 'npub1testagent', label: 'Test Agent' }];
+
+    function deferred() {
+      let resolve; let reject;
+      const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+      return { promise, resolve, reject };
+    }
+
+    async function startHeldEdit(overrides = {}) {
+      openWorkspaceDb(workspaceDbKey);
+      await clearRuntimeData();
+      isTowerPgBackendMode.mockReturnValue(true);
+      await upsertMessage(original);
+      const held = deferred();
+      updateTowerPgMessageFromLocal.mockImplementation(() => held.promise);
+      const store = createStore({
+        session: { npub: 'npub1operator-a' }, messages: [{ ...original }, { record_id: 'other-root', channel_id: 'channel-2', body: 'Other', sender_npub: 'npub1operator-a', pg_backend: true, sync_status: 'synced', record_state: 'active', version: 1 }],
+        selectedChannelId: 'channel-1', activeThreadId: 'msg-1', currentWorkspaceKey: 'workspace', threadInput: 'origin reply draft',
+        ...overrides,
+      });
+      store.startMessageEdit('msg-1');
+      store.threadInput = body;
+      store.selectedAgentMentionsByComposer = { ...store.selectedAgentMentionsByComposer, thread: mentions };
+      const saving = store.saveMessageEdit();
+      await vi.waitFor(() => expect(updateTowerPgMessageFromLocal).toHaveBeenCalledTimes(1));
+      return { store, held, saving };
+    }
+
+    afterEach(async () => {
+      await deleteWorkspaceDb(workspaceDbKey);
     });
 
-    await fn();
-    await Promise.resolve();
+    it('persists the pending edit before the PATCH and lets Cancel, thread close and navigation proceed', async () => {
+      const { store, held, saving } = await startHeldEdit();
+      expect(store.messageEdit.submitting).toBe(true);
+      expect(await messageDb.getSyncState(messageEditStateKey('msg-1'))).toMatchObject({ status: 'pending', body, mentions, baseRowVersion: 2, revision: 1 });
+      expect(store.messages[0].sync_status).toBe('pending');
 
-    expect(store.messageEdit.recordId).toBe('msg-1');
-    expect(store.messageEdit.submitting).toBe(false);
-    expect(store.messageEdit.error).toContain('changed elsewhere');
-    expect(setMessageSyncStatus).toHaveBeenLastCalledWith('msg-1', 'synced');
-    expect(refreshMessages).toHaveBeenCalled();
+      expect(store.cancelMessageEdit()).toBe(true);
+      expect(store.messageEdit.recordId).toBe('');
+      expect(store.threadInput).toBe('origin reply draft');
+      store.closeThread({ syncRoute: false });
+      expect(store.activeThreadId).toBe(null);
+      store.openThread('other-root');
+      expect(store.activeThreadId).toBe('other-root');
+      store.threadInput = 'destination draft';
+
+      held.resolve({ ...original, body, version: 3, pg_metadata: { mentions } });
+      await saving;
+      expect(store.threadInput).toBe('destination draft');
+      expect(store.messageEdit.recordId).toBe('');
+      expect(store.messages.find(row => row.record_id === 'msg-1')).toMatchObject({ body, version: 3, sync_status: 'synced' });
+      expect(await messageDb.getSyncState(messageEditStateKey('msg-1'))).toBeNull();
+    });
+
+    it('does not let a late completion cancel or alter a newer edit of another message', async () => {
+      const { store, held, saving } = await startHeldEdit();
+      const second = { ...original, record_id: 'msg-2', body: 'Second', version: 5 };
+      store.messages = [...store.messages, second];
+      store.startMessageEdit('msg-2');
+      expect(store.messageEdit.recordId).toBe('msg-2');
+      store.threadInput = 'Second revised';
+
+      held.resolve({ ...original, body, version: 3, pg_metadata: { mentions } });
+      await saving;
+      expect(store.messageEdit.recordId).toBe('msg-2');
+      expect(store.threadInput).toBe('Second revised');
+    });
+
+    it('marks a lost response accepted by read, without a duplicate PATCH or a false conflict', async () => {
+      const { store, held, saving } = await startHeldEdit();
+      readTowerPgMessageForLocal.mockResolvedValue({ ...original, body, version: 3, pg_metadata: { mentions } });
+      held.reject(new TypeError('Failed to fetch'));
+      await saving;
+      expect(updateTowerPgMessageFromLocal).toHaveBeenCalledTimes(1);
+      expect(store.messageEdit.recordId).toBe('');
+      expect(store.messageEdit.error || '').toBe('');
+      expect(store.messages[0]).toMatchObject({ body, version: 3, sync_status: 'synced' });
+      expect(await messageDb.getSyncState(messageEditStateKey('msg-1'))).toBeNull();
+    });
+
+    it('does not accept a read whose body matches but whose mentions differ', async () => {
+      const { store, held, saving } = await startHeldEdit();
+      readTowerPgMessageForLocal.mockResolvedValue({ ...original, body, version: 3, pg_metadata: { mentions: [] } });
+      held.reject(Object.assign(new Error('Bad gateway'), { status: 502 }));
+      await saving;
+      expect(store.messageEdit.recordId).toBe('msg-1');
+      expect(store.messageEdit.error).toContain('changed elsewhere');
+      expect(await messageDb.getSyncState(messageEditStateKey('msg-1'))).toMatchObject({ status: 'conflict', body, mentions });
+    });
+
+    it('retries the identical payload once when the read shows the base revision unchanged', async () => {
+      const { store, held, saving } = await startHeldEdit();
+      readTowerPgMessageForLocal.mockResolvedValue({ ...original });
+      held.reject(Object.assign(new Error('Service unavailable'), { status: 503 }));
+      updateTowerPgMessageFromLocal.mockImplementationOnce(async () => ({ ...original, body, version: 3, pg_metadata: { mentions } }));
+      await saving;
+      const calls = updateTowerPgMessageFromLocal.mock.calls;
+      expect(calls).toHaveLength(2);
+      expect(calls[1][1]).toMatchObject({ record_id: 'msg-1', version: 2 });
+      expect(calls[1][2]).toEqual(calls[0][2]);
+      expect(store.messageEdit.recordId).toBe('');
+      expect(store.messages[0]).toMatchObject({ body, version: 3 });
+    });
+
+    it('keeps a detached failed edit recoverable on its own message without injecting it into another composer', async () => {
+      const { store, held, saving } = await startHeldEdit();
+      store.cancelMessageEdit();
+      store.openThread('other-root');
+      store.threadInput = 'destination draft';
+      held.reject(Object.assign(new Error('Forbidden'), { status: 403 }));
+      await saving;
+      expect(store.threadInput).toBe('destination draft');
+      expect(store.messageEditStatusLabel('msg-1')).toBe('Edit not saved');
+      expect(store.messageEditRecovery('msg-1')).toMatchObject({ body, mentions, status: 'failed' });
+      expect(store.messages[0].sync_status).toBe('synced');
+
+      store.openThread('msg-1');
+      await store.reviewMessageEditRecovery('msg-1');
+      expect(store.messageEdit.recordId).toBe('msg-1');
+      expect(store.threadInput).toBe(body);
+      expect(store.selectedAgentMentionsByComposer.thread).toEqual(mentions);
+      const recoveryToken = store.messageEdit.recoveryToken;
+      expect(recoveryToken).toBeTruthy();
+      store.cancelMessageEdit({ discardRecovery: true });
+      await vi.waitFor(async () => expect(await messageDb.getSyncState(messageEditStateKey('msg-1'))).toBeNull());
+    });
+
+    it('writes a completion after a workspace switch only to the captured partition', async () => {
+      const { store, held, saving } = await startHeldEdit();
+      store.cancelMessageEdit();
+      const otherKey = 'chat-message-manager-edit-held-other';
+      openWorkspaceDb(otherKey);
+      try {
+        await clearRuntimeData();
+        held.resolve({ ...original, body, version: 3, pg_metadata: { mentions } });
+        await saving;
+        expect(await getMessageById('msg-1')).toBeFalsy();
+        expect(store.messages[0]).toMatchObject({ body: 'Original', version: 2 });
+      } finally {
+        await deleteWorkspaceDb(otherKey);
+      }
+      openWorkspaceDb(workspaceDbKey);
+      expect(await getMessageById('msg-1')).toMatchObject({ body, version: 3, sync_status: 'synced' });
+    });
+
+    it('reconciles an interrupted pending edit by read on resume, without writing', async () => {
+      const { store, saving } = await startHeldEdit();
+      void saving;
+      updateTowerPgMessageFromLocal.mockReset();
+      readTowerPgMessageForLocal.mockResolvedValue({ ...original, body, version: 3, pg_metadata: { mentions } });
+      const reloaded = createStore({ session: { npub: 'npub1operator-a' }, messages: [{ ...original, sync_status: 'pending' }], currentWorkspaceKey: 'workspace' });
+      expect(await reloaded.resumePendingMessageEdits()).toBe(1);
+      expect(updateTowerPgMessageFromLocal).not.toHaveBeenCalled();
+      expect(reloaded.messages[0]).toMatchObject({ body, version: 3, sync_status: 'synced' });
+      expect(await messageDb.getSyncState(messageEditStateKey('msg-1'))).toBeNull();
+    });
+
+    it('keeps an interrupted edit recoverable on resume when the base is unchanged instead of re-signing', async () => {
+      await startHeldEdit();
+      updateTowerPgMessageFromLocal.mockReset();
+      readTowerPgMessageForLocal.mockResolvedValue({ ...original });
+      const reloaded = createStore({ session: { npub: 'npub1operator-a' }, messages: [{ ...original, sync_status: 'pending' }], currentWorkspaceKey: 'workspace' });
+      await reloaded.resumePendingMessageEdits();
+      expect(updateTowerPgMessageFromLocal).not.toHaveBeenCalled();
+      expect(reloaded.messageEditRecovery('msg-1')).toMatchObject({ status: 'failed', body });
+    });
   });
 
   it('shows edited metadata only when updated_at materially follows created_at', () => {

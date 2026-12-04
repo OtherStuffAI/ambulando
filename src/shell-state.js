@@ -802,6 +802,8 @@ export function createShellState(options = {}) {
         const actor = this.session?.npub;
         const isCurrent = () => this.currentWorkspaceKey === workspaceKey
           && this._workspaceSelectionGeneration === generation && this.session?.npub === actor;
+        // Retained message edits are local and shown before Tower verification.
+        void Promise.resolve(this.loadMessageEditRecoveries?.()).catch(() => {});
         void Promise.resolve().then(async () => {
           if (!isCurrent()) return;
           if (actor && this.ensurePgWorkspaceAvailable) {
@@ -810,6 +812,7 @@ export function createShellState(options = {}) {
           }
           await this.ensureTowerPgControlPlaneHydrated?.({ force: true, syncRoute: false });
           if (isCurrent()) await this.resumePgTaskWriteQueue?.();
+          if (isCurrent()) await this.resumePendingMessageEdits?.();
         })
           .catch(error => flightDeckLog('warn', 'workspace', 'background control-plane refresh failed; using downloaded chats', {
             error: error?.message || String(error),

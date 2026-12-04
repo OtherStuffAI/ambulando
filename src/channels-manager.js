@@ -3414,10 +3414,6 @@ export const channelsManagerMixin = {
     }
     const navigationTiming = beginNavigationTiming(this, 'channel', channelId);
     const changingChannel = channelId !== String(this.selectedChannelId || '').trim();
-    if (changingChannel && this.messageEdit?.submitting) {
-      this.error = 'Wait for the message edit to finish saving.';
-      return;
-    }
     if (changingChannel) {
       this.saveCurrentChatPresentation();
       this.saveChatComposerDraft?.('message');

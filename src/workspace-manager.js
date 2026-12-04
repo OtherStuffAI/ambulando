@@ -1601,6 +1601,7 @@ export const workspaceManagerMixin = {
         this.pgNavigationGeneration = null;
         this.pgNavigationWorkspaceKey = '';
         this.localWorkspaceCoreLoadedForKey = '';
+        this.messageEditRecoveries = {};
       }
 
       if (isTowerPgBackendMode() && typeof this.ensureWorkspaceSessionKey === 'function') {
@@ -1614,6 +1615,9 @@ export const workspaceManagerMixin = {
         this.localWorkspaceCoreLoadedForKey = nextWorkspaceKey;
       }
       this.startWorkspaceLiveQueries();
+      // Retained message edits belong to this partition; interrupted ones are
+      // reconciled by read in the background.
+      void Promise.resolve(this.resumePendingMessageEdits?.()).catch(() => {});
       if (shouldOpenWorkspaceHome) {
         this.navSection = 'status';
         this.selectedBoardId = WORKSPACE_ALL_BOARD_ID;

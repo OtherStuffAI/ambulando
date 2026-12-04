@@ -4528,7 +4528,7 @@
                       <span class="chat-post-sender" x-text="$store.chat.getSenderName(msg.sender_npub)"></span>
                       <span class="chat-archived-badge" x-show="$store.chat.isChatThreadArchived(msg.record_id)" x-cloak>Archived</span>
                       <span class="chat-post-time" x-text="$store.chat.formatRelativeTime(msg.updated_at)"></span>
-                      <span class="chat-edited-indicator" x-show="$store.chat.isMessageEdited(msg)" x-cloak>edited</span>
+                      <span class="chat-edited-indicator" x-show="$store.chat.isMessageEdited(msg)" x-cloak>edited</span><template x-if="$store.chat.messageEditStatusLabel(msg.record_id)"><span class="chat-edit-recovery" role="status"><span x-text="$store.chat.messageEditStatusLabel(msg.record_id)"></span><template x-if="$store.chat.messageEditRecovery(msg.record_id)"><span class="chat-edit-recovery-actions"><button type="button" @click.stop="$store.chat.reviewMessageEditRecovery(msg.record_id)">Review</button><button type="button" @click.stop="$store.chat.discardMessageEditRecovery(msg.record_id)">Discard</button></span></template></span></template>
                     </div>
                     <div
                       class="chat-post-content"
@@ -4802,7 +4802,7 @@
                           <span class="chat-sender" x-text="$store.chat.getSenderName($store.chat.getThreadParentMessage()?.sender_npub)"></span>
                           <span class="chat-archived-badge" x-show="$store.chat.isChatThreadArchived($store.chat.getThreadParentMessage()?.record_id)" x-cloak>Archived</span>
                           <span class="chat-time" x-text="new Date($store.chat.getThreadParentMessage()?.updated_at || '').toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })"></span>
-                          <span class="chat-edited-indicator" x-show="$store.chat.isMessageEdited($store.chat.getThreadParentMessage())" x-cloak>edited</span>
+                          <span class="chat-edited-indicator" x-show="$store.chat.isMessageEdited($store.chat.getThreadParentMessage())" x-cloak>edited</span><template x-if="$store.chat.messageEditStatusLabel($store.chat.getThreadParentMessage()?.record_id)"><span class="chat-edit-recovery" role="status"><span x-text="$store.chat.messageEditStatusLabel($store.chat.getThreadParentMessage()?.record_id)"></span><template x-if="$store.chat.messageEditRecovery($store.chat.getThreadParentMessage()?.record_id)"><span class="chat-edit-recovery-actions"><button type="button" @click.stop="$store.chat.reviewMessageEditRecovery($store.chat.getThreadParentMessage()?.record_id)">Review</button><button type="button" @click.stop="$store.chat.discardMessageEditRecovery($store.chat.getThreadParentMessage()?.record_id)">Discard</button></span></template></span></template>
                         </div>
                         <div class="chat-msg-actions-menu" @keydown.enter.stop @keydown.space.stop @keydown.escape.stop.prevent="$store.chat.closeMessageActionsMenu(); $el.querySelector('.chat-msg-actions-toggle').focus()" @click.outside="$store.chat.isMessageActionsMenuOpen($store.chat.getThreadParentMessage()?.record_id) && $store.chat.closeMessageActionsMenu()">
                           <button type="button" class="chat-msg-actions-toggle" title="Message actions" aria-label="Message actions" :aria-expanded="$store.chat.isMessageActionsMenuOpen($store.chat.getThreadParentMessage()?.record_id).toString()" @click.stop="$store.chat.toggleMessageActionsMenu($store.chat.getThreadParentMessage()?.record_id)">
@@ -4914,7 +4914,7 @@
                           <span class="chat-sender" x-text="$store.chat.getSenderName(reply.sender_npub)"></span>
                           <span class="chat-time" x-text="new Date(reply.updated_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })"></span>
                           <span class="chat-archived-badge" x-show="reply.read_only" x-cloak>Inherited · read-only</span>
-                          <span class="chat-edited-indicator" x-show="$store.chat.isMessageEdited(reply)" x-cloak>edited</span>
+                          <span class="chat-edited-indicator" x-show="$store.chat.isMessageEdited(reply)" x-cloak>edited</span><template x-if="$store.chat.messageEditStatusLabel(reply.record_id)"><span class="chat-edit-recovery" role="status"><span x-text="$store.chat.messageEditStatusLabel(reply.record_id)"></span><template x-if="$store.chat.messageEditRecovery(reply.record_id)"><span class="chat-edit-recovery-actions"><button type="button" @click.stop="$store.chat.reviewMessageEditRecovery(reply.record_id)">Review</button><button type="button" @click.stop="$store.chat.discardMessageEditRecovery(reply.record_id)">Discard</button></span></template></span></template>
                         </div>
                         <div class="chat-msg-actions-menu" @keydown.enter.stop @keydown.space.stop @keydown.escape.stop.prevent="$store.chat.closeMessageActionsMenu(); $el.querySelector('.chat-msg-actions-toggle').focus()" @click.outside="$store.chat.isMessageActionsMenuOpen(reply.record_id) && $store.chat.closeMessageActionsMenu()">
                           <button type="button" class="chat-msg-actions-toggle" title="Message actions" aria-label="Message actions" :aria-expanded="$store.chat.isMessageActionsMenuOpen(reply.record_id).toString()" @click.stop="$store.chat.toggleMessageActionsMenu(reply.record_id)">
@@ -5048,7 +5048,7 @@
               <div class="thread-input-bar" x-sol-composer-focus>
                 <div class="chat-editing-banner" x-show="$store.chat.isEditingMessage('thread')" x-cloak>
                   <div><strong>Editing message</strong><span x-show="$store.chat.messageEdit.error" x-text="$store.chat.messageEdit.error"></span></div>
-                  <button type="button" @click="$store.chat.cancelMessageEdit()" :disabled="$store.chat.messageEdit.submitting">Cancel</button>
+                  <button type="button" @click="$store.chat.cancelMessageEdit({ discardRecovery: true })" :title="$store.chat.messageEdit.submitting ? 'Close the editor; saving continues in the background' : 'Cancel editing'" x-text="$store.chat.messageEdit.submitting ? 'Close' : 'Cancel'">Cancel</button>
                 </div>
                 <div class="recent-mention-chips composer-shortcuts-row" x-show="$store.chat.getRecentMentionChips('thread').length || (!$store.chat.isEditingMessage('thread') && $store.chat.threadFileDrafts.some(d => d.kind === 'image'))" x-cloak aria-label="Composer shortcuts and pending image attachments">
                   <template x-for="person in $store.chat.getRecentMentionChips('thread')" :key="person.id">

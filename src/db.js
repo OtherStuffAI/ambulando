@@ -2147,6 +2147,10 @@ export async function setSyncState(key, value) {
   return wsDb().sync_state.put({ key, value });
 }
 
+export async function listSyncStateByPrefix(prefix) {
+  return wsDb().sync_state.where('key').startsWith(String(prefix)).toArray();
+}
+
 export async function runWorkspaceSyncTransaction(callback) {
   const db = wsDb();
   return db.transaction('rw', [

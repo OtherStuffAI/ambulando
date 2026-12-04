@@ -933,6 +933,7 @@ export function initApp() {
       submitting: false,
       error: '',
     },
+    messageEditRecoveries: {},
     showArchivedChatThreads: false,
     chatThreadArchiveSubmittingId: '',
     chatThreadArchiveSubmittingAction: '',

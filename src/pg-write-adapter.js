@@ -822,8 +822,10 @@ export async function updateTowerPgThreadTitleFromLocal(store, threadRow, title)
   };
 }
 
-export async function updateTowerPgMessageFromLocal(store, message, { body, mentions = [] } = {}) {
-  const context = resolveTowerPgWorkspaceContext(store);
+// A detached edit passes the context captured at submit; it must never
+// resolve whichever workspace happens to be selected when it is retried.
+export async function updateTowerPgMessageFromLocal(store, message, { body, mentions = [] } = {}, { context: capturedContext } = {}) {
+  const context = capturedContext || resolveTowerPgWorkspaceContext(store);
   const messageId = trimText(message?.record_id);
   const channelId = trimText(message?.channel_id);
   const threadId = trimText(message?.pg_thread_id || message?.thread_id);

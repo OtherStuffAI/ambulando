@@ -10539,6 +10539,24 @@ html.wingman-iphone-webview .chat-channel-tab-scroll * {
   color: var(--muted-foreground);
 }
 
+.chat-edit-recovery {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.68rem;
+  color: var(--muted-foreground);
+}
+
+.chat-edit-recovery-actions button {
+  font: inherit;
+  padding: 0 0.3rem;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--foreground);
+  cursor: pointer;
+}
+
 .chat-input-bar,
 .thread-input-bar {
   flex-wrap: wrap;

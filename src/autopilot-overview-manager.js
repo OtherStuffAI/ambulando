@@ -1320,7 +1320,6 @@ export const autopilotOverviewManagerMixin = {
   },
 
   closeDeckThread(options = {}) {
-    if (this.messageEdit?.context === 'thread' && this.messageEdit.submitting) return false;
     const returnContext = this.deckThreadReturnContext;
     const canGoBack = options.fromRoute !== true
       && typeof window !== 'undefined'

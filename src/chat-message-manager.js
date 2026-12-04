@@ -71,6 +71,18 @@ import {
   updateTowerPgThreadTitleFromLocal,
 } from './tower-command-intents.js';
 import { mapPgMessageToLocal, mapPgThreadToLocal, resolveTowerPgWorkspaceContext, towerPgSyncCursorKey } from './pg-read-hydrator.js';
+import { flightDeckLog } from './logging.js';
+import {
+  createMessageEditSubmission,
+  discardPendingMessageEdit,
+  isRecoverableMessageEdit,
+  listPendingMessageEdits,
+  persistPendingMessageEdit,
+  readTowerPgMessageForLocal,
+  runMessageEditSubmission,
+  settlePendingMessageEdit,
+  submissionRequestContext,
+} from './message-edit-submission.js';
 import { resolvePgThreadId } from './pg-record-context.js';
 import { buildSectionUrl, parseRouteLocation } from './route-helpers.js';
 import {
@@ -243,6 +255,13 @@ function attachTargetAudioNotesToMessages(messages = [], audioNotes = []) {
       attachments: [...existingAttachments, ...missingAttachments],
     };
   });
+}
+
+function messageEditOutcomeNotice({ outcome, error }) {
+  if (outcome === 'accepted') return '';
+  if (outcome === 'conflict') return 'This message changed elsewhere. Review the latest version, then save your retained edit again or discard it.';
+  if (outcome === 'uncertain') return 'Edit not confirmed. It is kept on this device and will be checked before any retry.';
+  return error?.message || 'Failed to save message edit.';
 }
 
 function scheduleUiNextTick(callback) {
@@ -1968,10 +1987,8 @@ export const chatMessageManagerMixin = {
   },
 
   openThread(recordId, options = {}) {
-    if (this.messageEdit?.recordId && recordId !== this.messageEdit.threadRootId) {
-      if (this.messageEdit.submitting) return false;
-      this.cancelMessageEdit();
-    }
+    // A submitting edit detaches and keeps saving; navigation is never held.
+    if (this.messageEdit?.recordId && recordId !== this.messageEdit.threadRootId) this.cancelMessageEdit();
     this.prioritizeTowerPgForeground?.(`thread-open:${String(recordId || '').trim()}`);
     if (recordId !== this.activeThreadId) this.closeIdentityCard?.();
     if (options.saveDraft !== false) this.saveChatComposerDraft?.('thread');
@@ -2090,7 +2107,6 @@ export const chatMessageManagerMixin = {
   },
 
   closeThread(options = {}) {
-    if (this.messageEdit?.context === 'thread' && this.messageEdit.submitting) return false;
     this.closeIdentityCard?.();
     this.stopReadAloud?.();
     this.stopThreadLiveActivity?.();
@@ -3406,7 +3422,7 @@ export const chatMessageManagerMixin = {
 
   startMessageEdit(recordId) {
     const message = this.getChatMessageById(recordId);
-    if (!this.canEditMessage(message) || this.messageEdit?.submitting) return;
+    if (!this.canEditMessage(message)) return;
     if (this.messageEdit?.recordId) this.cancelMessageEdit();
 
     const context = 'thread';
@@ -3453,9 +3469,15 @@ export const chatMessageManagerMixin = {
     });
   },
 
+  // Cancel never aborts a submitting PATCH that may already be accepted: the
+  // submission detaches, keeps its durable record and settles by its token.
+  // Only an explicit discard drops a retained, unsaved edit.
   cancelMessageEdit(options = {}) {
     const edit = this.messageEdit;
-    if (!edit?.recordId || edit.submitting) return false;
+    if (!edit?.recordId) return false;
+    if (options.discardRecovery === true && !edit.submitting && edit.recoveryToken) {
+      void this.discardMessageEditRecovery(edit.recordId, edit.recoveryToken);
+    }
     this.clearCurrentChatComposerDraft?.(edit.context);
     const restoreDraft = options.restoreDraft !== false;
     const savedDraft = edit.draftKeyBeforeEdit ? this.chatComposerDrafts?.[edit.draftKeyBeforeEdit] : null;
@@ -3517,30 +3539,186 @@ export const chatMessageManagerMixin = {
       };
       return;
     }
-    this.messageEdit = { ...edit, submitting: true, error: '' };
-    this.error = null;
-    await this.setMessageSyncStatus(message.record_id, 'pending');
-    try {
-      const accepted = await updateTowerPgMessageFromLocal(this, message, { body, mentions });
-      await upsertMessage(accepted);
-      this.patchMessageLocal(accepted);
-      this.messageEdit = { ...this.messageEdit, submitting: false };
-      this.cancelMessageEdit();
-      this.scheduleComposerAutosize(edit.context);
-    } catch (error) {
-      await this.setMessageSyncStatus(message.record_id, 'synced');
-      const conflict = error?.status === 409 || error?.code === 'stale_row_version';
-      this.messageEdit = {
-        ...this.messageEdit,
-        submitting: false,
-        error: conflict
-          ? 'This message changed elsewhere. Cancel, review the latest version, and try again.'
-          : (error?.message || 'Failed to save message edit.'),
-      };
-      if (conflict) {
-        Promise.resolve(this.refreshMessages?.()).catch(() => {});
-      }
+    // Capture the full boundary synchronously, before any await.
+    const workspaceDbKey = getCurrentWorkspaceDbKey();
+    if (!workspaceDbKey) {
+      this.messageEdit = { ...edit, error: 'The workspace is not ready. Reopen the message to edit it.' };
+      return;
     }
+    const submission = createMessageEditSubmission({
+      context: resolveTowerPgWorkspaceContext(this), workspaceDbKey, message, body, mentions, edit,
+    });
+    this.messageEdit = { ...edit, submitting: true, error: '', token: submission.token };
+    this.error = null;
+    await this.submitMessageEdit(submission, message);
+  },
+
+  isMessageEditWorkspaceCurrent(submission) {
+    if (getCurrentWorkspaceDbKey() !== submission.workspaceDbKey) return false;
+    const current = resolveTowerPgWorkspaceContext(this);
+    return ['workspaceId', 'baseUrl', 'appNpub', 'sessionNpub'].every(key => current[key] === submission[key]);
+  },
+
+  // Runs detached from the visible editor. Completion touches only id-keyed
+  // rows in the captured partition, and the editor only while it still holds
+  // this submission's token.
+  async submitMessageEdit(submission, message, { reconcileFirst = false, retryUnchanged = true } = {}) {
+    const ownsEditor = () => this.messageEdit?.token === submission.token;
+    const isCurrent = () => this.isMessageEditWorkspaceCurrent(submission);
+    const patchVisible = (patch) => {
+      if (!isCurrent() || !(this.messages || []).some(row => row.record_id === submission.recordId)) return;
+      this.patchMessageLocal({ ...patch, record_id: submission.recordId });
+    };
+    try {
+      const stored = await persistPendingMessageEdit(submission);
+      patchVisible({ sync_status: 'pending' });
+      if (isCurrent()) this.trackMessageEditRecovery(stored);
+    } catch (error) {
+      if (ownsEditor()) {
+        this.messageEdit = { ...this.messageEdit, submitting: false, token: '',
+          error: `This edit could not be kept on this device: ${error?.message || String(error)}` };
+      }
+      return false;
+    }
+    const requestContext = submissionRequestContext(submission);
+    const baseMessage = { ...message, version: submission.baseRowVersion };
+    let writes = 0;
+    const result = await runMessageEditSubmission(submission, {
+      reconcileFirst,
+      retryUnchanged,
+      write: async () => {
+        // The identical retry runs only through the captured workspace's own
+        // command service; otherwise the edit stays recoverable.
+        if (writes++ > 0 && !isCurrent()) throw Object.assign(new Error('The workspace changed before the edit could be retried.'), { status: 409, code: 'workspace_changed' });
+        return updateTowerPgMessageFromLocal(this, baseMessage, {
+          body: submission.body,
+          mentions: submission.mentions.map(mention => ({ ...mention })),
+        }, { context: requestContext });
+      },
+      read: () => readTowerPgMessageForLocal(requestContext, baseMessage),
+    });
+    const notice = messageEditOutcomeNotice(result);
+    let settled = null;
+    try {
+      settled = await settlePendingMessageEdit(submission, { outcome: result.outcome, row: result.row, error: notice });
+    } catch (error) {
+      flightDeckLog('warn', 'chat', 'message edit settlement failed; retained for recovery', { error: error?.message || String(error) });
+    }
+    if (result.row) patchVisible({ ...result.row, sync_status: 'synced' });
+    else patchVisible({ sync_status: 'synced' });
+    if (isCurrent() && settled?.owned !== false) {
+      if (result.outcome === 'accepted') this.forgetMessageEditRecovery(submission.recordId, submission.token);
+      else this.updateMessageEditRecovery(submission.recordId, submission.token, { status: result.outcome, error: notice });
+    }
+    if (!ownsEditor()) return result.outcome === 'accepted';
+    if (result.outcome === 'accepted') {
+      this.messageEdit = { ...this.messageEdit, submitting: false, token: '' };
+      this.cancelMessageEdit();
+      this.scheduleComposerAutosize(submission.context);
+      return true;
+    }
+    this.messageEdit = { ...this.messageEdit, submitting: false, token: '', recoveryToken: submission.token, error: notice };
+    if (result.outcome === 'conflict') Promise.resolve(this.refreshMessages?.()).catch(() => {});
+    return false;
+  },
+
+  trackMessageEditRecovery(stored) {
+    if (!stored?.recordId) return;
+    this.messageEditRecoveries = { ...(this.messageEditRecoveries || {}), [stored.recordId]: stored };
+  },
+
+  updateMessageEditRecovery(recordId, token, patch) {
+    const current = this.messageEditRecoveries?.[recordId];
+    if (!current || current.token !== token) return;
+    this.trackMessageEditRecovery({ ...current, ...patch });
+  },
+
+  forgetMessageEditRecovery(recordId, token = '') {
+    const current = this.messageEditRecoveries?.[recordId];
+    if (!current || (token && current.token !== token)) return;
+    const { [recordId]: _removed, ...rest } = this.messageEditRecoveries;
+    this.messageEditRecoveries = rest;
+  },
+
+  // A retained edit is offered on its own message only, never injected into a
+  // different composer.
+  messageEditRecovery(recordId) {
+    const recovery = this.messageEditRecoveries?.[String(recordId || '').trim()];
+    if (!isRecoverableMessageEdit(recovery)) return null;
+    if (this.messageEdit?.recordId === recovery.recordId) return null;
+    return recovery;
+  },
+
+  messageEditStatusLabel(recordId) {
+    const record = this.messageEditRecoveries?.[String(recordId || '').trim()];
+    if (!record?.token || this.messageEdit?.recordId === record.recordId) return '';
+    if (record.status === 'pending') return 'Saving edit in background…';
+    if (record.status === 'conflict') return 'Edit not saved · changed elsewhere';
+    if (record.status === 'uncertain') return 'Edit not confirmed';
+    if (record.status === 'failed') return 'Edit not saved';
+    return '';
+  },
+
+  async loadMessageEditRecoveries() {
+    const workspaceDbKey = getCurrentWorkspaceDbKey();
+    if (!workspaceDbKey) return [];
+    const records = await listPendingMessageEdits(workspaceDbKey);
+    if (getCurrentWorkspaceDbKey() !== workspaceDbKey) return [];
+    this.messageEditRecoveries = Object.fromEntries(records.map(record => [record.recordId, record]));
+    return records;
+  },
+
+  // A record still marked pending was interrupted by a reload or closed tab.
+  // Its outcome is unknown, so it is reconciled by read before anything else.
+  async resumePendingMessageEdits() {
+    const workspaceDbKey = getCurrentWorkspaceDbKey();
+    if (!workspaceDbKey || !isTowerPgBackendMode()) return 0;
+    const records = await this.loadMessageEditRecoveries();
+    const context = resolveTowerPgWorkspaceContext(this);
+    let resumed = 0;
+    for (const record of records) {
+      if (record.status !== 'pending' && record.status !== 'uncertain') continue;
+      if (getCurrentWorkspaceDbKey() !== workspaceDbKey) break;
+      if (['workspaceId', 'baseUrl', 'appNpub', 'sessionNpub'].some(key => record[key] !== context[key])) continue;
+      const message = (this.messages || []).find(row => row.record_id === record.recordId)
+        || await getMessageById(record.recordId);
+      if (!message) continue;
+      const submission = Object.freeze({ ...record, workspaceDbKey });
+      // Never re-sign without the user: an unchanged base becomes a recoverable edit.
+      await this.submitMessageEdit(submission, message, { reconcileFirst: true, retryUnchanged: false });
+      resumed += 1;
+    }
+    return resumed;
+  },
+
+  async reviewMessageEditRecovery(recordId) {
+    const recovery = this.messageEditRecovery(recordId);
+    if (!recovery) return false;
+    const message = this.getChatMessageById(recovery.recordId);
+    if (!this.canEditMessage(message)) {
+      this.error = 'This message can no longer be edited.';
+      return false;
+    }
+    this.startMessageEdit(recovery.recordId);
+    if (this.messageEdit?.recordId !== recovery.recordId) return false;
+    const modelKey = this.messageEdit.context === 'thread' ? 'threadInput' : 'messageInput';
+    this[modelKey] = recovery.body;
+    this.selectedAgentMentionsByComposer = {
+      ...(this.selectedAgentMentionsByComposer || {}),
+      [this.messageEdit.context]: recovery.mentions.map(mention => ({ ...mention })),
+    };
+    this.messageEdit = { ...this.messageEdit, recoveryToken: recovery.token, error: recovery.error || '' };
+    this.scheduleComposerAutosize(this.messageEdit.context);
+    return true;
+  },
+
+  async discardMessageEditRecovery(recordId, token = '') {
+    const recovery = this.messageEditRecoveries?.[recordId];
+    const workspaceDbKey = getCurrentWorkspaceDbKey();
+    if (!workspaceDbKey) return false;
+    const removed = await discardPendingMessageEdit(workspaceDbKey, recordId, token || recovery?.token);
+    if (getCurrentWorkspaceDbKey() === workspaceDbKey) this.forgetMessageEditRecovery(recordId, token || recovery?.token);
+    return removed;
   },
 
   isMessageEdited(message) {
