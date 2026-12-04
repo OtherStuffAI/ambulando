@@ -127,6 +127,10 @@ export class CanvasBoardRuntime {
 
   async listVersions(fileId) {
     const payload = await this.api.getTowerPgFileVersions(this.context.workspaceId, fileId, this.options());
+    return this.normalizeVersionList(payload, fileId);
+  }
+
+  normalizeVersionList(payload, fileId) {
     if (text(payload?.file_id) && text(payload.file_id) !== text(fileId)) throw new Error('Invalid board version response');
     const versions = (Array.isArray(payload?.versions) ? payload.versions : []).map(normalizeBoardVersion).filter(Boolean)
       .sort((a, b) => b.version_number - a.version_number);

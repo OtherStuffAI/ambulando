@@ -26,7 +26,7 @@ const sessions = new WeakMap();
 let unloadInstalled = false;
 let activeStore = null;
 const text = value => String(value ?? '').trim();
-const empty = () => ({ id: '', title: '', kind: '', consent: false, napplet: false, approvalNotice: '', updateAvailable: false, updating: false, status: 'loading', error: '', can_write: false, html: null, source: '', editing: false, dirty: false, base: '', versions: [], viewing: '', limitations: [], flow: null, diagram: '', node: '', edge: '', legacyUrl: '', board: { versions: [] } });
+const empty = () => ({ id: '', title: '', kind: '', consent: false, napplet: false, approvalNotice: '', updateAvailable: false, updating: false, status: 'loading', error: '', can_write: false, html: null, source: '', editing: false, dirty: false, base: '', versions: [], viewing: '', limitations: [], flow: null, diagram: '', node: '', edge: '', legacyUrl: '', board: { versions: [] }, recovery: false });
 const htmlDraftKey = session => `artefact-html-draft:${session.partition}:${session.id}`;
 const digest = async bytes => [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map(b => b.toString(16).padStart(2, '0')).join('');
 
@@ -100,19 +100,38 @@ export const artefactsMixin = {
       this.artefact = { ...this.artefact, title: appMode ? (appId === 'workspace-report' ? 'Workspace Report' : 'Daily Metrics') : file.display_name, can_write: file.can_write === true || payload.can_write === true, base: latest.id, versions, status: 'ready' };
       if (this.artefact.kind === 'excalidraw') {
         session.board = new BoardController(session.runtime, id, { confirmDiscard: message => window.confirm(message), onState: (_id, state) => { if (this.artefactCurrent(session)) this.artefact.board = state; } });
-        await session.board.loadVersions();
+        // Reuse this open's authorized version list instead of a second GET.
+        session.board.applyVersionList(session.runtime.normalizeVersionList(history, id));
         await session.board.sync({ can_write: this.artefact.can_write, current_version_id: latest.id, current_version_number: latest.version_number, sha256: latest.sha256_hex, title: file.display_name });
       } else {
+        session.headVersionId = latest.id;
+        // This open's File and version reads have authorized the draft: show it
+        // as source text now, before the saved content arrives. Its original
+        // base is kept as the only merge base.
+        const draft = !appMode && this.artefact.can_write ? await session.runtime.db.sync_state.get(htmlDraftKey(session)) : null;
+        if (!this.artefactCurrent(session)) return false;
+        if (draft) this.restoreArtefactDraft(session, draft);
         if (this.artefact.kind === 'system-flow') await this.loadArtefactFlow(latest.id);
         else await this.loadArtefactHtml(latest.id);
-        const draft = await session.runtime.db.sync_state.get(htmlDraftKey(session));
-        if (!appMode && this.artefactCurrent(session) && draft && this.artefact.can_write) {
-          Object.assign(this.artefact, { source: draft.source, base: draft.base, dirty: true, editing: true });
-          if (this.artefact.kind === 'system-flow') this.artefact.flow = readSystemFlow(draft.source);
-        }
       }
       return true;
     } catch (error) { if (this.artefactCurrent(session)) this.artefact.error = error?.message || 'Artefact unavailable.'; return false; }
+  },
+  restoreArtefactDraft(session, draft) {
+    session.recovery = true;
+    Object.assign(this.artefact, { source: String(draft.source ?? ''), base: draft.base, dirty: true, editing: true, recovery: true });
+    if (this.artefact.kind !== 'system-flow') return;
+    try {
+      const flow = readSystemFlow(this.artefact.source);
+      Object.assign(this.artefact, { flow, diagram: flow.rootDiagramId || 'root', node: '', edge: '' });
+    } catch (error) {
+      this.artefact.error = `The unsaved flow draft is not valid yet; its source is kept. ${error.message}`;
+    }
+  },
+  // A recovered draft owns the editable source until the user discards it;
+  // loading saved content never overwrites it.
+  artefactRecoveryOwnsSource(session, versionId) {
+    return Boolean(session?.recovery) && versionId === session.headVersionId;
   },
   async closeArtefact({ force = false, preserve = true } = {}) {
     const session = sessions.get(this);
@@ -160,7 +179,8 @@ export const artefactsMixin = {
   async loadArtefactFlow(versionId) {
     const session = sessions.get(this);
     if (!session || !this.artefactCurrent(session)) return;
-    this.artefact.status = 'loading';
+    const recovered = this.artefactRecoveryOwnsSource(session, versionId);
+    if (!recovered) this.artefact.status = 'loading';
     try {
       const version = this.artefact.versions.find(v => v.id === versionId);
       if (!version || version.content_type !== FLOW_CONTENT_TYPE || version.size_bytes > FLOW_MAX_BYTES) throw Error('Invalid System Flow version.');
@@ -169,8 +189,21 @@ export const artefactsMixin = {
       if (result.bytes.byteLength !== version.size_bytes || await digest(result.bytes) !== version.sha256_hex) throw Error('System Flow integrity check failed.');
       if (!this.artefactCurrent(session)) return;
       const source = new TextDecoder('utf-8', { fatal: true }).decode(result.bytes), flow = readSystemFlow(source);
-      Object.assign(this.artefact, { source, flow, diagram: flow.rootDiagramId || 'root', node: '', edge: '', dirty: false, viewing: versionId === this.artefact.base ? '' : versionId, status: 'ready' });
-    } catch (error) { if (this.artefactCurrent(session)) { if ([401,403,404].includes(error.status)) return this.revokeArtefact(session); this.artefact.error = error.message; this.artefact.flow = null; } }
+      if (this.artefactRecoveryOwnsSource(session, versionId)) {
+        // Only an unparseable recovered draft borrows the saved diagram for display.
+        if (!this.artefact.flow) Object.assign(this.artefact, { flow, diagram: flow.rootDiagramId || 'root' });
+        this.artefact.status = 'ready';
+        return;
+      }
+      Object.assign(this.artefact, { source, flow, diagram: flow.rootDiagramId || 'root', node: '', edge: '', dirty: false, viewing: versionId === (session.headVersionId || this.artefact.base) ? '' : versionId, status: 'ready' });
+    } catch (error) {
+      if (this.artefactCurrent(session)) {
+        if ([401,403,404].includes(error.status)) return this.revokeArtefact(session);
+        this.artefact.error = error.message;
+        if (this.artefactRecoveryOwnsSource(session, versionId)) this.artefact.status = 'ready';
+        else this.artefact.flow = null;
+      }
+    }
   },
   async saveArtefactFlow() {
     const session = sessions.get(this), draft = { ...this.artefact };
@@ -203,7 +236,7 @@ export const artefactsMixin = {
       this.artefact.consent = false; this.artefact.approvalNotice = ''; this.artefact.napplet = false; this.artefact.updateAvailable = false;
       session.pendingConsent?.data.stop(); session.pendingConsent = null;
       if (binding) {
-        if (versionId !== this.artefact.base) throw new Error('Reopen the latest version to approve this napplet.');
+        if (versionId !== (session.headVersionId || this.artefact.base)) throw new Error('Reopen the latest version to approve this napplet.');
         const Data = genericBinding ? GenericNappletData : reportBinding ? WorkspaceReportData : FileNappletData;
         const data = new Data(session.context, session.id, binding, { transport: genericBinding ? (session.transport || nappletTransport(this)) : undefined, current: () => this.artefactCurrent(session), query: (range, signal, { storage = false } = {}) => { const service = this.getTowerSyncService(); if (!service) throw new Error('Workspace Report service unavailable.'); return service.ensureLoaded('workspace-report', `${session.partition}:${range}:${storage}`, { force: true, range, signal, storage }); } });
         data.codeVersion = versionId;
@@ -223,8 +256,10 @@ export const artefactsMixin = {
         return;
       }
       session.assets.retain(content.assets);
-      this.artefact.html = content; this.artefact.source = content.html; this.artefact.dirty = false;
-      this.artefact.viewing = versionId === this.artefact.base ? '' : versionId;
+      this.artefact.html = content;
+      if (this.artefactRecoveryOwnsSource(session, versionId)) return;
+      this.artefact.source = content.html; this.artefact.dirty = false;
+      this.artefact.viewing = versionId === (session.headVersionId || this.artefact.base) ? '' : versionId;
     } catch (error) { if (this.artefactCurrent(session)) { if ([401, 403, 404].includes(error.status)) return this.revokeArtefact(session); this.artefact.html = null; this.artefact.error = error.message; } }
   },
   async enableArtefactNapplet(explicit = true) {
@@ -243,7 +278,7 @@ export const artefactsMixin = {
       const Frame = pending.generic ? GenericNappletFrame : pending.report ? WorkspaceReportFrame : FileNappletFrame;
       session.dataHost = new Frame(pending.data, { onDirty: dirty => { session.nappletDirty = dirty; }, onBusy: busy => { session.nappletBusy = busy; }, onRevoke: () => { if (pending.report && this.artefactCurrent(session)) { this.artefact.html = null; this.artefact.error = 'Report access or counts are unavailable. Close and reopen Workspace Report to retry.'; } else void this.revokeArtefact(session); } });
       session.assets.retain(pending.content.assets);
-      Object.assign(this.artefact, { consent: false, napplet: true, approvalNotice: remembered ? 'Approval remembered on this browser. Access is checked each time.' : 'Approval could not be saved on this browser. You will be asked again next time.', html: pending.content, source: pending.content.html, dirty: false, viewing: '', error: '' });
+      Object.assign(this.artefact, { consent: false, napplet: true, approvalNotice: remembered ? 'Approval remembered on this browser. Access is checked each time.' : 'Approval could not be saved on this browser. You will be asked again next time.', html: pending.content, viewing: '', error: '', ...(session.recovery ? {} : { source: pending.content.html, dirty: false }) });
       session.pendingConsent = null;
     } catch (error) {
       pending.data.stop(); session.pendingConsent = null;
@@ -286,6 +321,7 @@ export const artefactsMixin = {
       await session.board.loadVersions();
       if (this.artefactCurrent(session)) this.artefact.versions = session.board.state.versions;
     }
+    if (action === 'retry') await session.board.retryLoad();
     if (action === 'merge') await session.board.mergeLatest();
     if (action === 'latest') await session.board.returnToLatest();
     if (action === 'restore') await session.board.restoreViewedVersion();
@@ -299,6 +335,8 @@ export const artefactsMixin = {
     else {
       if (this.artefact.dirty && !window.confirm('Discard unsaved HTML changes to view this version?')) return;
       this.artefact.editing = false;
+      if (session) session.recovery = false;
+      this.artefact.recovery = false;
       if (this.artefact.kind === 'system-flow') await this.loadArtefactFlow(id);
       else await this.loadArtefactHtml(id);
       await session?.runtime.db.sync_state.delete(htmlDraftKey(session));

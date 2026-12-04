@@ -1,4 +1,5 @@
-import { beforeEach, afterEach, expect, it, vi } from 'vitest';
+import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
+import { canvasContext, canvasPartition } from '../src/canvas/projection.js';
 import { artefactType, ARTEFACT_TYPES } from '../src/artefact-registry.js';
 import { openWorkspaceDb } from '../src/db.js';
 import { queueThreadPin, readThreadPinProjection, threadPinContext } from '../src/thread-pin-store.js';
@@ -231,4 +232,85 @@ it('does not offer a built-in update when top-level code authority explicitly de
  const f=await nappletFixture({original:true}),getFile=api.getTowerPgFile.getMockImplementation();
  api.getTowerPgFile.mockImplementation(async(...args)=>({...await getFile(...args),...(args[1]===file?{can_write:false}:{})}));
  await f.open();expect(store.artefact.updateAvailable).toBe(false);await store.updateDailyMetricsApp();expect(api.createTowerPgFileVersion).not.toHaveBeenCalled();
+});
+
+describe('local artefact recovery before saved content', () => {
+  async function seedHtmlDraft(source, base) {
+    const db = openWorkspaceDb('channel-artefact-pin-test'); await db.open();
+    const partition = canvasPartition(canvasContext(store));
+    await db.sync_state.put({ key: `artefact-html-draft:${partition}:${file}`, source, base });
+    return { db, key: `artefact-html-draft:${partition}:${file}` };
+  }
+
+  async function heldHtmlOpen({ canWrite = true } = {}) {
+    const bytes = new TextEncoder().encode('<h1>Saved head</h1>');
+    const sha = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map(b => b.toString(16).padStart(2, '0')).join('');
+    api.getTowerPgFile.mockResolvedValue({ file: { id: file, workspace_id: workspace, display_name: 'Shared', can_write: canWrite } });
+    const head = '60000000-0000-4000-8000-000000000003';
+    api.getTowerPgFileVersions.mockResolvedValue({ current_version_id: head, versions: [
+      { id: head, file_id: file, version_number: 2, content_type: 'text/html', size_bytes: bytes.length, sha256_hex: sha },
+      { id: version, file_id: file, version_number: 1, content_type: 'text/html', size_bytes: bytes.length, sha256_hex: sha },
+    ] });
+    let release; let fail;
+    api.getTowerPgFileVersionObjectBytes.mockReturnValue(new Promise((resolve, reject) => { release = () => resolve({ bytes }); fail = reject; }));
+    const opening = store.openArtefact({ record_id: file, pg_record_type: 'file', title: 'Shared.html' });
+    await vi.waitFor(() => expect(api.getTowerPgFileVersionObjectBytes).toHaveBeenCalled());
+    return { opening, release: () => release(), fail: error => fail(error), head };
+  }
+
+  it('shows an authorized HTML draft as source text while saved content is held, keeps its original base and is never clobbered', async () => {
+    await seedHtmlDraft('<h1>My unsaved draft</h1>', version);
+    const { opening, release, head } = await heldHtmlOpen();
+    await vi.waitFor(() => expect(store.artefact.source).toBe('<h1>My unsaved draft</h1>'));
+    expect(store.artefact).toMatchObject({ editing: true, dirty: true, recovery: true, base: version, html: null });
+    // Typing continues during the held read.
+    store.artefact.source = '<h1>My unsaved draft, continued</h1>';
+    release();
+    await opening;
+    expect(store.artefact.source).toBe('<h1>My unsaved draft, continued</h1>');
+    expect(store.artefact).toMatchObject({ editing: true, dirty: true, base: version, viewing: '' });
+    expect(store.artefact.html.version_id).toBe(head);
+    api.prepareTowerPgStorageObject.mockResolvedValue({ object_id: 'upload' });
+    api.createTowerPgFileVersion.mockRejectedValue(Object.assign(new Error('stale'), { status: 409 }));
+    await store.saveArtefactHtml();
+    expect(api.createTowerPgFileVersion).toHaveBeenCalledWith(workspace, file, expect.objectContaining({ base_version_id: version }), expect.anything());
+  });
+
+  it('keeps the recovered source visible when saved content fails transiently and purges it on definitive denial', async () => {
+    const { db, key } = await seedHtmlDraft('<h1>Keep me</h1>', version);
+    const first = await heldHtmlOpen();
+    first.fail(new TypeError('Failed to fetch'));
+    await first.opening;
+    expect(store.artefact).toMatchObject({ source: '<h1>Keep me</h1>', editing: true, dirty: true });
+    expect(store.artefact.error).toBe('Failed to fetch');
+    expect(await db.sync_state.get(key)).toBeTruthy();
+    await store.closeArtefact({ force: true, preserve: false });
+    api.getTowerPgFileVersionObjectBytes.mockClear();
+    const second = await heldHtmlOpen();
+    second.fail(Object.assign(new Error('Forbidden'), { status: 403 }));
+    await second.opening;
+    expect(await db.sync_state.get(key)).toBeUndefined();
+  });
+
+  it('does not restore an HTML draft for a read-only reader and does not delete it', async () => {
+    const { db, key } = await seedHtmlDraft('<h1>Orphan</h1>', version);
+    const { opening, release } = await heldHtmlOpen({ canWrite: false });
+    release();
+    await opening;
+    expect(store.artefact).toMatchObject({ source: '<h1>Saved head</h1>', dirty: false, recovery: false });
+    expect(await db.sync_state.get(key)).toBeTruthy();
+  });
+});
+
+it('opens a board artefact with one versions read, reusing this open\'s authorized list', async () => {
+  const boardVersion = '60000000-0000-4000-8000-000000000004';
+  api.getTowerPgFile.mockResolvedValue({ file: { id: file, workspace_id: workspace, display_name: 'Plan.excalidraw', can_write: true } });
+  api.getTowerPgFileVersions.mockResolvedValue({ file_id: file, current_version_id: boardVersion, versions: [
+    { id: boardVersion, file_id: file, version_number: 3, content_type: 'application/vnd.excalidraw+json', size_bytes: 10, sha256_hex: 'a'.repeat(64), created_at: '2026-12-04T00:00:00.000Z' },
+  ] });
+  api.getTowerPgFileVersionObjectBytes.mockReturnValue(new Promise(() => {}));
+  void store.openArtefact({ record_id: file, pg_record_type: 'file', title: 'Plan.excalidraw' });
+  await vi.waitFor(() => expect(store.artefact.board.versions?.length).toBe(1));
+  expect(store.artefact.board).toMatchObject({ latest_version_id: boardVersion, latest_version_number: 3 });
+  expect(api.getTowerPgFileVersions).toHaveBeenCalledTimes(1);
 });

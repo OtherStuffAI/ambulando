@@ -82,6 +82,7 @@ export function canvasBoardStore() {
       const state = this.boardState(naplet);
       if (state.status === 'loading') return 'Loading…';
       if (state.status === 'denied') return 'No access';
+      if (state.status === 'recovery') return state.error ? 'Unsaved draft · saved version unavailable' : 'Unsaved draft · checking';
       if (state.status === 'error') return 'Error';
       if (state.viewing_version_id) return 'Read-only';
       return { saved: 'Saved', unsaved: 'Unsaved changes', saving: 'Saving…', error: 'Save failed', stale: 'Newer version saved' }[state.save_state] || 'Saved';

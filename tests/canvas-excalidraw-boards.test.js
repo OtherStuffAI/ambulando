@@ -334,6 +334,77 @@ describe('board controller: shared draft, explicit save, refresh and history', (
     expect(editor.at(-1).scene.elements[0].version).toBe(4);
   });
 
+  it('shows a read-only local recovery preview while the saved base read is held, then restores it on the original base', async () => {
+    const { controller, runtime, board, tower } = await setup();
+    await controller.editorChanged('naplet-1', scene([rect('a', 4)]));
+    const originalBase = controller.state.base_version_id;
+    controller.stop();
+    const draftBefore = await runtime.getDraft(board.file_id);
+    let release;
+    const realRead = runtime.readVersion.bind(runtime);
+    runtime.readVersion = vi.fn((...args) => new Promise(resolve => { release = () => resolve(realRead(...args)); }));
+    const reopened = new BoardController(runtime, board.file_id, { writerId: 'page-2' });
+    const editor = [];
+    reopened.attach('naplet-9', message => editor.push(message));
+    const syncing = reopened.sync(tower.meta(board.file_id));
+    await vi.waitFor(() => expect(reopened.state.status).toBe('recovery'));
+    expect(editor.at(-1)).toMatchObject({ type: 'load', readOnly: true });
+    expect(editor.at(-1).scene.elements[0].version).toBe(4);
+    expect(reopened.state).toMatchObject({ dirty: true, base_version_id: originalBase });
+    // Nothing can edit, persist, delete or publish the draft in preview.
+    await reopened.editorChanged('naplet-9', scene([rect('a', 9)]));
+    expect(await reopened.save()).toBe(false);
+    expect(await runtime.getDraft(board.file_id)).toEqual(draftBefore);
+    release();
+    await syncing;
+    expect(reopened.state).toMatchObject({ status: 'ready', dirty: true, base_version_id: originalBase });
+    expect(editor.at(-1)).toMatchObject({ type: 'load', readOnly: false });
+    expect(editor.at(-1).scene.elements[0].version).toBe(4);
+  });
+
+  it('keeps the recovery preview on a transient base failure and purges it on a definitive denial', async () => {
+    const { controller, runtime, board, tower } = await setup();
+    await controller.editorChanged('naplet-1', scene([rect('a', 5)]));
+    controller.stop();
+    const realRead = runtime.readVersion.bind(runtime);
+    runtime.readVersion = vi.fn(async () => { throw new TypeError('Failed to fetch'); });
+    const reopened = new BoardController(runtime, board.file_id, { writerId: 'page-2' });
+    const editor = [];
+    reopened.attach('naplet-9', message => editor.push(message));
+    await reopened.sync(tower.meta(board.file_id));
+    expect(reopened.state).toMatchObject({ status: 'recovery', error: 'Failed to fetch', dirty: true });
+    expect(editor.at(-1).scene.elements[0].version).toBe(5);
+    expect(await runtime.getDraft(board.file_id)).toBeTruthy();
+    runtime.readVersion = realRead;
+    await reopened.retryLoad();
+    expect(reopened.state).toMatchObject({ status: 'ready', dirty: true, error: '' });
+    reopened.stop();
+    runtime.readVersion = vi.fn(async () => { throw Object.assign(new Error('Forbidden'), { status: 403 }); });
+    const denied = new BoardController(runtime, board.file_id, { writerId: 'page-3' });
+    const deniedEditor = [];
+    denied.attach('naplet-10', message => deniedEditor.push(message));
+    await denied.sync(tower.meta(board.file_id));
+    expect(denied.state.status).toBe('denied');
+    expect(deniedEditor.at(-1)).toEqual({ type: 'clear' });
+    expect(await runtime.getDraft(board.file_id)).toBeUndefined();
+  });
+
+  it('never deletes the draft row while the base is unverified', async () => {
+    const { controller, runtime, board, tower } = await setup();
+    await controller.editorChanged('naplet-1', scene([rect('a', 6)]));
+    controller.stop();
+    let release;
+    const realRead = runtime.readVersion.bind(runtime);
+    runtime.readVersion = vi.fn((...args) => new Promise(resolve => { release = () => resolve(realRead(...args)); }));
+    const reopened = new BoardController(runtime, board.file_id, { writerId: 'page-2' });
+    const syncing = reopened.sync(tower.meta(board.file_id));
+    await vi.waitFor(() => expect(reopened.state.status).toBe('recovery'));
+    expect(await runtime.getDraft(board.file_id)).toBeTruthy();
+    release();
+    await syncing;
+    expect(reopened.state.status).toBe('ready');
+  });
+
   it('preserves embedded images across save and reload', async () => {
     const { controller, board, tower, runtime } = await setup();
     await controller.editorChanged('naplet-1', scene([rect('a'), image('img', 'file-1')], { 'file-1': { id: 'file-1', mimeType: 'image/png', dataURL: PNG } }));

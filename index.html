@@ -12308,11 +12308,14 @@
             <div class="artefact-toolbar" x-show="$store.chat.artefact.kind === 'excalidraw'">
               <button type="button" :disabled="!$store.chat.artefact.board.dirty || !$store.chat.artefact.board.can_write" @click="$store.chat.artefactBoardAction('save')">Save whiteboard</button>
               <button type="button" x-show="$store.chat.artefact.board.newer_available" @click="$store.chat.artefactBoardAction('merge')">Merge latest</button>
+              <button type="button" x-show="$store.chat.artefact.board.status === 'recovery' && $store.chat.artefact.board.error" @click="$store.chat.artefactBoardAction('retry')">Retry saved version</button>
               <button type="button" @click="$store.chat.artefactBoardAction('latest')">Latest</button>
               <button type="button" x-show="$store.chat.artefact.board.viewing_version_id && $store.chat.artefact.board.can_write" @click="$store.chat.artefactBoardAction('restore')">Restore as draft</button>
               <select aria-label="Whiteboard revision" @change="$store.chat.viewArtefactVersion($event.target.value)"><option value="">Versions…</option><template x-for="version in $store.chat.artefact.versions" :key="version.id"><option :value="version.id" x-text="'Version ' + version.version_number"></option></template></select>
             </div>
-            <template x-if="$store.chat.artefact.kind === 'excalidraw' && $store.chat.artefact.board.status === 'ready'">
+            <p role="status" x-show="$store.chat.artefact.kind === 'excalidraw' && $store.chat.artefact.board.notice" x-text="$store.chat.artefact.board.notice"></p>
+            <p role="status" x-show="$store.chat.artefact.recovery">Unsaved draft restored from this browser. Saving checks the version it started from.</p>
+            <template x-if="$store.chat.artefact.kind === 'excalidraw' && ['ready', 'recovery'].includes($store.chat.artefact.board.status)">
               <iframe class="artefact-frame" title="Whiteboard editor" src="/canvas-board.html" x-canvas-board="{id: 'direct-artefact', source: {id: $store.chat.artefact.id}}"></iframe>
             </template>
             <template x-if="$store.chat.artefact.kind === 'system-flow' && $store.chat.artefact.flow">

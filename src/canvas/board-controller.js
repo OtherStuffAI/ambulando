@@ -75,12 +75,32 @@ export class BoardController {
     });
   }
 
+  /** This open's authorized version list (avoids a second versions read). */
+  applyVersionList({ current_version_id: current, versions } = {}) {
+    const list = Array.isArray(versions) ? versions : [];
+    const head = list.find(version => version.id === current);
+    this.emit({ versions: list, ...(head ? { latest_version_id: head.id, latest_version_number: head.version_number } : {}) });
+  }
+
   async initialLoad() {
     const generation = ++this.generation;
     try {
       const draft = await this.runtime.getDraft(this.fileId);
+      if (generation !== this.generation) return;
       const baseVersionId = draft?.base_version_id || this.meta.current_version_id;
       const baseVersionNumber = draft?.base_version_id ? draft.base_version_number : this.meta.current_version_number;
+      if (draft?.scene && !this.base) {
+        // Read-only local preview while the saved base is read. Without a
+        // verified base nothing can edit, persist, delete or publish the draft.
+        this.working = draft.scene;
+        this.loadKey = `recovery:${baseVersionId}:${sessionId()}`;
+        this.emit({
+          status: 'recovery', dirty: true, save_state: 'unsaved', error: '',
+          notice: 'Unsaved draft from this browser (read-only). Checking the saved version…',
+          base_version_id: baseVersionId, base_version_number: baseVersionNumber,
+        });
+        this.broadcastLoad();
+      }
       const loaded = await this.runtime.readVersion(this.fileId, baseVersionId, { sha256: baseVersionId === this.meta.current_version_id ? this.meta.sha256 : '' });
       if (generation !== this.generation) return;
       this.base = { version_id: baseVersionId, version_number: baseVersionNumber, scene: loaded.scene, fingerprint: loaded.fingerprint };
@@ -108,12 +128,20 @@ export class BoardController {
       for (const session of this.sessions.values()) session.send({ type: 'clear' });
       return;
     }
-    this.emit({ status: this.base ? 'ready' : 'error', error: error?.message || 'Board could not be loaded.' });
+    // A transient failure keeps a local recovery preview visible.
+    const status = this.base ? 'ready' : (this.working ? 'recovery' : 'error');
+    this.emit({ status, error: error?.message || 'Board could not be loaded.' });
+  }
+
+  /** Retry reading the saved base after a transient failure. */
+  retryLoad() {
+    if (this.base || !this.meta) return undefined;
+    return this.initialLoad();
   }
 
   editorContent() {
     if (this.viewing) return { scene: this.viewing.scene, readOnly: true, key: `history:${this.viewing.version_id}` };
-    return { scene: this.working, readOnly: !this.state.can_write || Boolean(this.draftConflict), key: this.loadKey };
+    return { scene: this.working, readOnly: !this.state.can_write || Boolean(this.draftConflict) || !this.base, key: this.loadKey };
   }
 
   broadcastLoad() {
@@ -131,7 +159,7 @@ export class BoardController {
   attach(napletId, send) {
     const session = { id: `${this.writerId}:${napletId}`, napletId, send, lastFingerprint: '' };
     this.sessions.set(napletId, session);
-    if (this.state.status === 'ready') this.sendLoad(session);
+    if (['ready', 'recovery'].includes(this.state.status)) this.sendLoad(session);
     return session;
   }
 
