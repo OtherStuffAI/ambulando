@@ -1,5 +1,6 @@
 import { genericInboxManagerMixin } from './app-data/inbox-manager.js';
 import { workspaceReportMixin } from './napplets/workspace-report-app.js';
+import { threadArtefactBrowserMixin } from './thread-artefact-browser.js';
 import { artefactsMixin } from './artefacts.js';
 import { artefactType } from './artefact-registry.js';
 import { registerCanvasBoard } from './canvas/board-naplet.js';
@@ -10766,6 +10767,7 @@ export function initApp() {
     workspaceManagerMixin,
     chatMessageManagerMixin,
     textAttachmentViewerMixin,
+    threadArtefactBrowserMixin,
     readAloudManagerMixin,
     reactionsManagerMixin,
     syncManagerMixin,

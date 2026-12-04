@@ -25733,3 +25733,14 @@ button.task-desc-toggle:focus-visible {
 .audio-input-observation meter::-webkit-meter-bar,
 .audio-input-observation meter::-webkit-meter-optimum-value { transition: none; animation: none; }
 .audio-recorder-modal { overflow-wrap: anywhere; }
+
+/* Shared attachment discovery stays inside the thread; source viewers retain ownership. */
+.thread-artefacts-browser { flex: 0 1 auto; min-height: 0; max-height: 45vh; overflow: auto; padding: 12px 16px; border-bottom: 1px solid var(--border-color); }
+.thread-artefacts-toolbar { display: flex; align-items: center; gap: 8px; }
+.thread-artefacts-toolbar h3 { flex: 1; margin: 0; font-size: 1rem; }
+.thread-artefacts-browser p { margin: 8px 0; font-size: .85rem; }
+.thread-artefacts-browser ul { list-style: none; margin: 0; padding: 0; }
+.thread-artefact-open { display: flex; flex-direction: column; text-align: left; width: 100%; min-height: 44px; padding: 8px; gap: 4px; border: 0; border-radius: 6px; background: transparent; color: inherit; overflow-wrap: anywhere; }
+.thread-artefact-open:hover { background: var(--bg-hover); }
+.thread-artefact-open small { font-size: .75rem; opacity: .75; }
+@media (max-width: 480px) { .thread-artefacts-toolbar { flex-wrap: wrap; } .thread-artefacts-browser { padding: 10px; } }

@@ -116,6 +116,7 @@ import {
   hydrateTowerPgTasks,
   hydrateTowerPgTaskComments,
   hydrateTowerPgThreadMessages,
+  hydrateTowerPgThreadMetadata,
   readTowerPgThreadHistoryPage,
   hydrateTowerPgWappPublishingGrants,
   hydrateTowerPgWorkroom,
@@ -180,7 +181,7 @@ const FOREGROUND_ACTIVITY_EVENTS = Object.freeze([
   'pointerdown', 'keydown', 'input', 'change', 'focusin', 'scroll', 'selectionchange',
 ]);
 const FOREGROUND_SYNC_FAMILIES = new Set([
-  'channel', 'channel-messages', 'thread-history', 'thread-history-page',
+  'channel', 'channel-messages', 'thread-history', 'thread-history-page', 'thread-metadata',
   'task', 'task-comments', 'document', 'document-comments',
 ]);
 
@@ -478,6 +479,12 @@ export const syncManagerMixin = {
             return result;
           },
         },
+        'thread-metadata': {
+          trackFreshness: false,
+          // Visit-scoped key prevents a closed browser's guard from owning a reopen.
+          load: (_visitKey, options) => hydrateTowerPgThreadMetadata(this, options.threadId, options),
+          materialize: result => result,
+        },
         'thread-history': {
           freshMs: DETAIL_FAMILY_FRESH_MS,
           load: (_coverageKey, options) => this.loadThreadMessagesWithActivity(options),
@@ -678,6 +685,7 @@ export const syncManagerMixin = {
   },
 
   disposeTowerSyncService(reason = 'dispose') {
+    this.closeThreadArtefactBrowser?.(false);
     this.disposeGenericInbox?.();
     disposeContextTreeView(this);
     const service = this._towerSyncService;
@@ -718,6 +726,7 @@ export const syncManagerMixin = {
           if (!options.cursor) void this.ensureThreadAgentActivityCoverage(options.channelId, options.threadId);
           return result;
         });
+      case 'thread-metadata': return hydrateTowerPgThreadMetadata(this, options.threadId, options);
       case 'thread-history': return this.loadThreadMessagesWithActivity(options);
       case 'task': return hydrateTowerPgTask(this, id, options);
       case 'task-comments': return hydrateTowerPgTaskComments(this, id, options);

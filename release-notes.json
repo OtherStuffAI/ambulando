@@ -6107,6 +6107,13 @@
       "notes": [
         "Deck files can now be dismissed, restored and marked unread or read like other updates. Editing a file or adding a new revision brings it back; comments alone do not."
       ]
+    },
+    {
+      "buildNumber": 2786,
+      "label": "Shared thread artefact browser",
+      "notes": [
+        "Open the top Artefacts icon in an existing thread to browse its shared attachments. Cached lists stay available while refreshing; opening uses the existing document or file viewer."
+      ]
     }
   ]
 }

@@ -2836,6 +2836,33 @@ export async function hydrateTowerPgFile(store, fileId, deps = {}) {
   return row;
 }
 
+// A bounded metadata-only read: never hydrate the transcript or source bodies.
+export async function hydrateTowerPgThreadMetadata(store, threadId, deps = {}) {
+  const context = resolveTowerPgWorkspaceContext(store);
+  const db = getWorkspaceDb();
+  if (!context.workspaceId || !context.baseUrl || !threadId || !deps.channelId) throw new Error('Thread context is unavailable');
+  const authority = await readPgAuthority(store, deps);
+  const result = await (deps.getTowerPgThread || getTowerPgThread)(context.workspaceId, threadId, {
+    baseUrl: context.baseUrl, appNpub: context.appNpub,
+  });
+  const thread = result?.thread || result;
+  if (thread?.id !== threadId || thread.workspace_id !== context.workspaceId || thread.channel_id !== deps.channelId
+    || thread.deleted_at || thread.record_state === 'deleted' || thread.can_read === false
+    || !Number.isSafeInteger(thread.row_version) || thread.row_version < 1) throw new Error('Thread attachments are unavailable');
+  const row = mapPgThreadToLocal(thread, context);
+  await commitPgRead(store, context, authority, deps, async () => {
+    if (getWorkspaceDb() !== db || deps.isCurrent?.() === false) throw new Error('Thread attachment visit changed');
+    const previous = await db.chat_messages.get(threadId);
+    // A metadata refresh must preserve independently loaded transcript coverage.
+    const retained = Object.fromEntries(Object.entries(threadHistoryLineage(previous || {}) === threadHistoryLineage(row) ? previous || {} : {}).filter(([key]) => key.startsWith('pg_effective_')));
+    assertTowerPgWorkspaceCurrent(store, context);
+    if (getWorkspaceDb() !== db || deps.isCurrent?.() === false) throw new Error('Thread attachment visit changed');
+    await (deps.replacePgMessagesForChannel || replacePgMessagesForChannel)(deps.channelId,
+      [tagPgSnapshotRead({ ...row, ...retained }, authority)]);
+  });
+  return row;
+}
+
 export async function hydrateTowerPgChannel(store, channelId, deps = {}) {
   const context = resolveTowerPgWorkspaceContext(store);
   const recordId = trimText(channelId);
