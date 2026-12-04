@@ -44,7 +44,7 @@ import { chatMessageManagerMixin } from '../src/chat-message-manager.js';
 import { createChatThreadFlowDispatchState } from '../src/chat-thread-flow-dispatch.js';
 import { createChatGetItDoneState } from '../src/chat-get-it-done.js';
 import { branchTowerPgThreadFromMessage, createTowerPgMessageFromLocal, updateTowerPgMessageFromLocal, updateTowerPgThreadTitleFromLocal } from '../src/pg-write-adapter.js';
-import { messageEditStateKey, readTowerPgMessageForLocal } from '../src/message-edit-submission.js';
+import { createMessageEditSubmission, discardPendingMessageEdit, messageEditStateKey, persistPendingMessageEdit, readTowerPgMessageForLocal } from '../src/message-edit-submission.js';
 import {
   archiveTowerPgThreadFromLocal,
   deleteTowerPgMessageFromLocal,
@@ -4541,6 +4541,49 @@ describe('chat message actions menu', () => {
       }
       openWorkspaceDb(workspaceDbKey);
       expect(await getMessageById('msg-1')).toMatchObject({ body, version: 3, sync_status: 'synced' });
+    });
+
+    it('never lets a late acceptance regress a newer stored or visible revision', async () => {
+      const { store, held, saving } = await startHeldEdit();
+      store.cancelMessageEdit();
+      const newer = { ...original, body: 'Newer elsewhere', version: 4, sync_status: 'synced' };
+      await upsertMessage(newer);
+      store.patchMessageLocal({ ...newer });
+      held.resolve({ ...original, body, version: 3, pg_metadata: { mentions } });
+      await saving;
+      expect(await getMessageById('msg-1')).toMatchObject({ body: 'Newer elsewhere', version: 4, sync_status: 'synced' });
+      expect(store.messages.find(row => row.record_id === 'msg-1')).toMatchObject({ body: 'Newer elsewhere', version: 4 });
+      expect(await messageDb.getSyncState(messageEditStateKey('msg-1'))).toBeNull();
+    });
+
+    it('keeps a newer pending submission for the same message when an older one completes', async () => {
+      const { store, held, saving } = await startHeldEdit();
+      store.cancelMessageEdit();
+      // Another tab or a resumed recovery owns the durable record with a newer token.
+      const newer = createMessageEditSubmission({
+        context: { workspaceId: 'ws-other-tab' }, workspaceDbKey, message: original, body: 'Second revision', mentions: [], token: 'token-b',
+      });
+      await persistPendingMessageEdit(newer);
+      expect(await messageDb.getSyncState(messageEditStateKey('msg-1'))).toMatchObject({ token: 'token-b', status: 'pending', revision: 2 });
+
+      held.resolve({ ...original, body, version: 3, pg_metadata: { mentions } });
+      await saving;
+      expect(await messageDb.getSyncState(messageEditStateKey('msg-1'))).toMatchObject({ token: 'token-b', status: 'pending', body: 'Second revision' });
+      expect(await getMessageById('msg-1')).toMatchObject({ body, version: 3, sync_status: 'pending' });
+      expect(store.messages.find(row => row.record_id === 'msg-1')).toMatchObject({ body, version: 3, sync_status: 'pending' });
+    });
+
+    it('does not recreate a discarded recovery or touch a recreated one when the old submission settles', async () => {
+      const { store, held, saving } = await startHeldEdit();
+      store.cancelMessageEdit();
+      expect(await discardPendingMessageEdit(workspaceDbKey, 'msg-1')).toBe(true);
+      store.forgetMessageEditRecovery('msg-1');
+      readTowerPgMessageForLocal.mockResolvedValue({ ...original, body: 'Other writer', version: 3 });
+      held.reject(Object.assign(new Error('Bad gateway'), { status: 502 }));
+      await saving;
+      expect(await messageDb.getSyncState(messageEditStateKey('msg-1'))).toBeNull();
+      expect(store.messageEditRecoveries?.['msg-1']).toBeUndefined();
+      expect(await getMessageById('msg-1')).toMatchObject({ body: 'Other writer', version: 3 });
     });
 
     it('reconciles an interrupted pending edit by read on resume, without writing', async () => {

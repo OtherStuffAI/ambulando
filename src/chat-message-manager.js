@@ -3566,7 +3566,10 @@ export const chatMessageManagerMixin = {
     const ownsEditor = () => this.messageEdit?.token === submission.token;
     const isCurrent = () => this.isMessageEditWorkspaceCurrent(submission);
     const patchVisible = (patch) => {
-      if (!isCurrent() || !(this.messages || []).some(row => row.record_id === submission.recordId)) return;
+      const visible = isCurrent() && (this.messages || []).find(row => row.record_id === submission.recordId);
+      if (!visible) return;
+      // Never regress a visible row that already holds a newer revision.
+      if ('version' in patch && Number(visible.version) > Number(patch.version)) return;
       this.patchMessageLocal({ ...patch, record_id: submission.recordId });
     };
     try {
@@ -3604,8 +3607,11 @@ export const chatMessageManagerMixin = {
     } catch (error) {
       flightDeckLog('warn', 'chat', 'message edit settlement failed; retained for recovery', { error: error?.message || String(error) });
     }
-    if (result.row) patchVisible({ ...result.row, sync_status: 'synced' });
-    else patchVisible({ sync_status: 'synced' });
+    // Visible state follows only what settlement stored: the newer row it
+    // applied, or the owner's sync status. A stale or unowned completion and a
+    // failed settlement leave the visible row untouched.
+    if (settled?.row) patchVisible(settled.row);
+    else if (settled?.owned) patchVisible({ sync_status: 'synced' });
     if (isCurrent() && settled?.owned !== false) {
       if (result.outcome === 'accepted') this.forgetMessageEditRecovery(submission.recordId, submission.token);
       else this.updateMessageEditRecovery(submission.recordId, submission.token, { status: result.outcome, error: notice });

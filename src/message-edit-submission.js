@@ -8,6 +8,7 @@
 // message and comparing every edited field (body and mentions).
 import {
   deleteSyncState,
+  getMessageById,
   getSyncState,
   listSyncStateByPrefix,
   setSyncState,
@@ -129,22 +130,40 @@ export async function persistPendingMessageEdit(submission) {
   });
 }
 
-// Settlement applies only to the submission that owns the durable record; a
-// newer submission or a discarded recovery is never overwritten.
+// A settled row is stored only when it is a strictly newer revision than the
+// local row, whatever the record type: a late completion never regresses it.
+function isNewerMessageRevision(row, prior) {
+  const next = Number(row?.version);
+  if (!Number.isFinite(next)) return false;
+  const previous = Number(prior?.version);
+  return !prior || !Number.isFinite(previous) || next > previous;
+}
+
+// Settlement of the durable record and the row's sync status applies only to
+// the submission that owns the durable record; a newer submission or a
+// discarded/recreated recovery is never overwritten. Returns the row actually
+// stored (null when the local row is already as new) for visible patching.
 export async function settlePendingMessageEdit(submission, { outcome, row = null, error = '' }) {
   return withWorkspaceMessageTransaction(submission.workspaceDbKey, async () => {
     const key = messageEditStateKey(submission.recordId);
     const current = await getSyncState(key);
     const owned = current?.token === submission.token;
-    if (row) await upsertMessage({ ...row, sync_status: 'synced' });
-    if (!owned) return { owned: false, row };
+    const prior = row ? await getMessageById(submission.recordId) : null;
+    let stored = null;
+    if (row && isNewerMessageRevision(row, prior)) {
+      const syncStatus = owned ? 'synced' : (prior?.sync_status || 'synced');
+      await upsertMessage({ ...row, sync_status: 'synced' });
+      if (syncStatus !== 'synced') await updateExistingMessageSyncStatus(submission.recordId, syncStatus);
+      stored = { ...row, sync_status: syncStatus };
+    }
+    if (!owned) return { owned: false, row: stored };
     if (outcome === 'accepted') {
       await deleteSyncState(key);
     } else {
       await setSyncState(key, { ...current, status: outcome, error: String(error || ''), updatedAt: new Date().toISOString() });
     }
-    if (!row) await updateExistingMessageSyncStatus(submission.recordId, 'synced');
-    return { owned: true, row };
+    if (!stored) await updateExistingMessageSyncStatus(submission.recordId, 'synced');
+    return { owned: true, row: stored };
   });
 }
 

@@ -6123,6 +6123,13 @@
         "Unsaved HTML, System Flow and whiteboard drafts now appear as soon as the artefact opens, before the saved version finishes loading. Whiteboard drafts stay read-only until the saved version is checked.",
         "Canvas content appears without waiting for every board title. A temporary connection problem keeps the canvas and canvas list visible with a retry instead of clearing them."
       ]
+    },
+    {
+      "buildNumber": 2788,
+      "label": "Safer late message edit saves",
+      "notes": [
+        "A slow edit save that finishes late no longer replaces a newer version of the message or interrupts a newer edit of it."
+      ]
     }
   ]
 }
