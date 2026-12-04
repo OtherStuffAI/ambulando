@@ -63,6 +63,8 @@ export function canvasBoardStore() {
           napletBoards.delete(naplet.id);
           continue;
         }
+        // A board awaiting this refresh's File check keeps its open controller.
+        if (naplet.access === 'pending' && previousFile) { seen.add(previousFile); continue; }
         if (naplet.access !== 'ready' || naplet.source?.type !== 'excalidraw') continue;
         const fileId = naplet.source.id;
         napletBoards.set(naplet.id, fileId);

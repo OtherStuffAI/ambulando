@@ -153,11 +153,18 @@ it('hydrates one canonical File title for repeated board naplets and persists it
   raw.naplets = [1, 2].map(n => ({ id: `naplet-${n}`, access: 'ready', title: 'Legacy override', source: { type: 'excalidraw', id: fileId }, content: { file_id: fileId, can_write: true }, row_version: 1, layout: { x: 0, y: 0, width: 640, height: 480, z: n } }));
   api.getTowerPgCanvasSnapshot.mockResolvedValue(raw);
   api.getTowerPgFile.mockResolvedValue({ file: { id: fileId, display_name: 'Renamed' } });
-  const runtime = new CanvasSyncRuntime(context, 'canvas');
+  const seen = [];
+  const runtime = new CanvasSyncRuntime(context, 'canvas', { onSnapshot: snapshot => seen.push(snapshot) });
   const snapshot = await runtime.refresh();
-  expect(snapshot.naplets.map(row => row.title)).toEqual(['Renamed', 'Renamed']);
+  // Published before the File check, with no title or scene exposed.
+  expect(snapshot.naplets.map(row => row.access)).toEqual(['pending', 'pending']);
+  expect(JSON.stringify(snapshot.naplets)).not.toContain('Legacy override');
+  await vi.waitFor(() => expect(seen.at(-1).naplets.map(row => row.title)).toEqual(['Renamed', 'Renamed']));
   expect(api.getTowerPgFile).toHaveBeenCalledTimes(1);
   expect((await db.canvas_snapshots.get(canvasDefinitionKey(context, 'canvas'))).naplets.map(row => row.title)).toEqual(['Renamed', 'Renamed']);
+  // A later refresh in the same open keeps the verified title while it rechecks.
+  api.getTowerPgFile.mockReturnValue(new Promise(() => {}));
+  expect((await runtime.refresh()).naplets.map(row => row.title)).toEqual(['Renamed', 'Renamed']);
   runtime.stop();
 });
 
@@ -173,14 +180,19 @@ it.each([403, 404, 503])('isolates a failed board title lookup (%s) without reta
   ];
   api.getTowerPgCanvasSnapshot.mockResolvedValue(raw);
   api.getTowerPgFile.mockRejectedValue(Object.assign(new Error('Failed'), { status }));
-  const runtime = new CanvasSyncRuntime(context, 'canvas');
+  const seen = [];
+  const runtime = new CanvasSyncRuntime(context, 'canvas', { onSnapshot: snapshot => seen.push(snapshot) });
   const snapshot = await runtime.refresh();
   expect(runtime.authorized).toBe(true);
-  expect(snapshot.naplets[0]).toEqual({ id: 'board', access: 'denied', layout, row_version: 1 });
+  expect(snapshot.naplets[0]).toEqual({ id: 'board', access: 'pending', layout, row_version: 1 });
   expect(snapshot.naplets[1]).toMatchObject({ title: 'Useful document', content: { body: 'Keep visible' } });
+  await vi.waitFor(() => expect(seen.at(-1).naplets[0]).toEqual({ id: 'board', access: 'denied', layout, row_version: 1 }));
+  expect(seen.at(-1).naplets[1]).toMatchObject({ title: 'Useful document', content: { body: 'Keep visible' } });
   expect(JSON.stringify(await db.canvas_snapshots.get(canvasDefinitionKey(context, 'canvas')))).not.toContain('Secret board');
+  expect(JSON.stringify(seen)).not.toContain('Secret board');
   api.getTowerPgFile.mockResolvedValue({ file: { id: fileId, display_name: 'Recovered' } });
-  expect((await runtime.refresh()).naplets[0]).toMatchObject({ title: 'Recovered', access: 'ready' });
+  await runtime.refresh();
+  await vi.waitFor(() => expect(seen.at(-1).naplets[0]).toMatchObject({ title: 'Recovered', access: 'ready' }));
   runtime.stop();
 });
 
@@ -297,4 +309,97 @@ it('uses fresh publication identity after stop/start and does not suppress missi
   expect(onSnapshot.mock.calls.at(-1)[0].request_id).not.toBe(first);
   const before=onSnapshot.mock.calls.length;runtime.publish({});runtime.publish({});
   expect(onSnapshot).toHaveBeenCalledTimes(before+2);runtime.stop();
+});
+
+it('publishes independent content while one board File check is held and does not hold canvas saves behind it', async () => {
+  const db = openWorkspaceDb(`canvas-board-held-${crypto.randomUUID()}`); await db.open();
+  const fileId = '10000000-0000-4000-8000-000000000003';
+  const layout = { x: 0, y: 0, width: 640, height: 480, z: 1 };
+  let serverVersion = 1;
+  const raw = () => ({ ...payload(serverVersion), naplets: [
+    { id: 'board', access: 'ready', title: 'Board', source: { type: 'excalidraw', id: fileId }, content: { file_id: fileId, can_write: true }, row_version: 1, layout },
+    { id: 'doc', access: 'ready', title: 'Useful document', source: { type: 'document', id: 'doc-id' }, content: { title: 'Useful document', body: 'Keep visible' }, row_version: 1, layout },
+  ] });
+  api.getTowerPgCanvasSnapshot.mockImplementation(async () => raw());
+  let releaseTitle;
+  api.getTowerPgFile.mockReturnValue(new Promise(resolve => { releaseTitle = resolve; }));
+  api.updateTowerPgCanvas.mockImplementation(async (_w, _c, body) => {
+    expect(body.expected_row_version).toBe(serverVersion);
+    serverVersion += 1;
+    return {};
+  });
+  const seen = [];
+  const runtime = new CanvasSyncRuntime(context, 'canvas', { onSnapshot: snapshot => seen.push(snapshot) });
+  runtime.start();
+  await vi.waitFor(() => expect(seen.at(-1)?.naplets[1]).toMatchObject({ content: { body: 'Keep visible' } }));
+  expect(seen.at(-1).naplets[0]).toEqual({ id: 'board', access: 'pending', layout, row_version: 1 });
+  // The save completes while the board File GET is still held.
+  const saved = await runtime.updateViewport({ x: 5, y: 0, scale: 1 });
+  expect(saved.canvas.row_version).toBe(2);
+  expect(api.updateTowerPgCanvas).toHaveBeenCalledTimes(1);
+  releaseTitle({ file: { id: fileId, display_name: 'Verified board' } });
+  await vi.waitFor(() => expect(seen.at(-1).naplets[0]).toMatchObject({ access: 'ready', title: 'Verified board' }));
+  expect((await db.canvas_snapshots.get(canvasDefinitionKey(context, 'canvas'))).canvas.row_version).toBe(2);
+  runtime.stop();
+});
+
+it('discards a board title that arrives after a newer refresh replaced the snapshot', async () => {
+  const db = openWorkspaceDb(`canvas-board-late-${crypto.randomUUID()}`); await db.open();
+  const fileId = '10000000-0000-4000-8000-000000000004';
+  const layout = { x: 0, y: 0, width: 640, height: 480, z: 1 };
+  api.getTowerPgCanvasSnapshot.mockImplementation(async () => ({ ...payload(1), naplets: [
+    { id: 'board', access: 'ready', title: 'Board', source: { type: 'excalidraw', id: fileId }, content: { file_id: fileId, can_write: true }, row_version: 1, layout },
+  ] }));
+  const titleReads = [];
+  api.getTowerPgFile.mockImplementation((_w, _f, { signal }) => new Promise((resolve, reject) => {
+    titleReads.push(resolve);
+    signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+  }));
+  const runtime = new CanvasSyncRuntime(context, 'canvas');
+  await runtime.refresh();
+  await runtime.refresh();
+  titleReads[0]({ file: { id: fileId, display_name: 'Old title' } });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect((await db.canvas_snapshots.get(canvasDefinitionKey(context, 'canvas'))).naplets[0].access).toBe('pending');
+  titleReads[1]({ file: { id: fileId, display_name: 'New title' } });
+  await vi.waitFor(async () => expect((await db.canvas_snapshots.get(canvasDefinitionKey(context, 'canvas'))).naplets[0]).toMatchObject({ title: 'New title' }));
+  runtime.stop();
+});
+
+it('keeps an authorized projection on a transient refresh failure and purges it on a definitive denial', async () => {
+  const db = openWorkspaceDb(`canvas-stale-${crypto.randomUUID()}`); await db.open();
+  api.getTowerPgCanvasSnapshot.mockResolvedValueOnce(payload(1, 'Loaded'));
+  const errors = [];
+  const stale = [];
+  const runtime = new CanvasSyncRuntime(context, 'canvas', { onError: error => errors.push(error), onStale: error => stale.push(error) });
+  await runtime.refresh();
+  api.getTowerPgCanvasSnapshot.mockRejectedValueOnce(Object.assign(new Error('Service unavailable'), { status: 503 }));
+  await expect(runtime.refresh()).rejects.toThrow('Service unavailable');
+  expect(runtime.authorized).toBe(true);
+  expect(stale).toHaveLength(1);
+  expect(errors).toHaveLength(0);
+  expect(await db.canvas_snapshots.get(canvasDefinitionKey(context, 'canvas'))).toMatchObject({ canvas: { title: 'Loaded' } });
+  api.getTowerPgCanvasSnapshot.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+  await expect(runtime.refresh()).rejects.toThrow('Failed to fetch');
+  expect(runtime.authorized).toBe(true);
+  api.getTowerPgCanvasSnapshot.mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { status: 403 }));
+  await expect(runtime.refresh()).rejects.toThrow('Forbidden');
+  expect(runtime.authorized).toBe(false);
+  expect(errors).toHaveLength(1);
+  expect(await db.canvas_snapshots.get(canvasDefinitionKey(context, 'canvas'))).toBeUndefined();
+  runtime.stop();
+});
+
+it('does not show anything on a transient failure before this open is authorized', async () => {
+  const db = openWorkspaceDb(`canvas-stale-first-${crypto.randomUUID()}`); await db.open();
+  await db.canvas_snapshots.put(normalizeCanvasSnapshot(payload(1, 'Downloaded'), context, 'canvas', 'old-request'));
+  api.getTowerPgCanvasSnapshot.mockRejectedValueOnce(Object.assign(new Error('Service unavailable'), { status: 503 }));
+  const seen = []; const errors = []; const stale = [];
+  const runtime = new CanvasSyncRuntime(context, 'canvas', { onSnapshot: s => seen.push(s), onError: e => errors.push(e), onStale: e => stale.push(e) });
+  await expect(runtime.refresh()).rejects.toThrow('Service unavailable');
+  expect(runtime.authorized).toBe(false);
+  expect(seen).toEqual([]);
+  expect(stale).toEqual([]);
+  expect(errors).toHaveLength(1);
+  runtime.stop();
 });

@@ -1,7 +1,7 @@
 import { liveQuery } from 'dexie';
 import { getCurrentWorkspaceDbKey, getWorkspaceDb } from '../db.js';
 import { canvasContext, canvasPartition } from './projection.js';
-import { createCanvasRecord, hydrateCanvasList, reorderCanvasRecords, updateCanvasRecord } from './sync-service.js';
+import { createCanvasRecord, deleteCanvasDefinitions, hydrateCanvasList, reorderCanvasRecords, updateCanvasRecord } from './sync-service.js';
 
 const runtimes = new WeakMap();
 const text = value => String(value ?? '').trim();
@@ -180,6 +180,7 @@ export const canvasManagerMixin = {
     if (!runtime || runtime.key !== runtimes.get(this)?.key) return;
     const context = canvasContext(this);
     const partition = canvasPartition(context);
+    const db = getWorkspaceDb();
     this.canvasLoading = true;
     this.canvasError = '';
     try {
@@ -188,8 +189,20 @@ export const canvasManagerMixin = {
       this.canvasRows = rows;
     } catch (error) {
       if (error?.name !== 'AbortError' && partition === this.canvasPartition) {
-        this.canvasRows = [];
-        this.canvasError = error?.status === 404 ? 'Canvas is not available on this NStack.' : (error?.message || 'Could not refresh Canvas.');
+        const status = Number(error?.status);
+        if ([401, 403].includes(status)) {
+          // Definitive denial: withdraw the list and its downloaded definitions
+          // so the live query cannot resurrect them.
+          this.canvasRows = [];
+          await deleteCanvasDefinitions(partition, db).catch(() => undefined);
+          this.canvasError = error?.message || 'Canvas is unavailable for this identity.';
+        } else if (status === 404) {
+          this.canvasRows = [];
+          this.canvasError = 'Canvas is not available on this NStack.';
+        } else {
+          // Transient failure: keep the downloaded list and show the error beside it.
+          this.canvasError = error?.message ? `Could not refresh Canvas: ${error.message}` : 'Could not refresh Canvas.';
+        }
       }
     } finally {
       if (partition === this.canvasPartition) this.canvasLoading = false;

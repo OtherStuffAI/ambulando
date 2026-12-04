@@ -88,6 +88,7 @@ export function canvasPageStore() {
     // A naplet reference (`napletid`) is focused once per page load. Its centred
     // view is viewer-local until the viewer pans or zooms.
     reference: { napletId: '', requested: false, handled: false }, referenceHighlightId: '', viewportLocal: false,
+    staleError: '',
     notice: '', referenceDialog: { napletId: '', markdown: '', url: '', message: '' }, versionsDialog: { napletId: '', returnFocus: null },
     ...canvasTaskTreeStore(),
     ...canvasBoardStore(),
@@ -131,7 +132,7 @@ export function canvasPageStore() {
         setActiveSessionNpub(npub);
         const db = openWorkspaceDb(workspace.workspaceKey); await db.open();
         assetStore = new CanvasHtmlAssetStore(this.context());
-        syncRuntime = new CanvasSyncRuntime(this.context(), this.canvasId, { onSnapshot: snapshot => this.applySnapshot(snapshot), onError: error => this.applySyncError(error) });
+        syncRuntime = new CanvasSyncRuntime(this.context(), this.canvasId, { onSnapshot: snapshot => this.applySnapshot(snapshot), onError: error => this.applySyncError(error), onStale: error => this.applySyncStale(error) });
         this.startTaskTrees(this.context(),{add:body=>syncRuntime.addNaplet(body),save:(id,body)=>syncRuntime.updateTaskTreeView(id,body),refresh:()=>syncRuntime.refresh()});
         this.startBoards(this.context());
         this.startChats(this.context(), { persist: body => syncRuntime.addNaplet(body), refresh: () => syncRuntime.refresh() });
@@ -153,6 +154,7 @@ export function canvasPageStore() {
     context() { return canvasContext(this); },
     applySnapshot(snapshot) {
       lastSnapshot = cloneCanvasValue(snapshot);
+      this.staleError = '';
       // Protect only local geometry/data intent. Titles, source content, removals
       // and access restrictions still come from every authoritative snapshot.
       const overlays = new Map();
@@ -194,7 +196,12 @@ export function canvasPageStore() {
       document.title = `${snapshot.canvas.title} · Canvas · Ambulando`; this.status = 'ready';
       this.focusReferenceTarget();
     },
+    // Already authorized in this open: keep the displayed canvas, flag it stale.
+    applySyncStale(error) {
+      this.staleError = `Updates unavailable. Showing the last loaded canvas.${error?.message ? ` (${error.message})` : ''}`;
+    },
     applySyncError(error) {
+      this.staleError = '';
       this.syncBoards([]);
       this.canvas = null; this.naplets = []; this.elements = []; this.status = 'error';
       this.clearHtmlViews(); this.closeNapletDialogs(); this.clearReferenceFeedback();
