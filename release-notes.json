@@ -6114,6 +6114,15 @@
       "notes": [
         "Open the top Artefacts icon in an existing thread to browse its shared attachments. Cached lists stay available while refreshing; opening uses the existing document or file viewer."
       ]
+    },
+    {
+      "buildNumber": 2787,
+      "label": "Responsive edits, recovery and canvases",
+      "notes": [
+        "You can switch chats, close a thread or close the editor while a message edit saves. The edit is kept on this device, checked before any retry, and offered back on its own message if it could not be saved.",
+        "Unsaved HTML, System Flow and whiteboard drafts now appear as soon as the artefact opens, before the saved version finishes loading. Whiteboard drafts stay read-only until the saved version is checked.",
+        "Canvas content appears without waiting for every board title. A temporary connection problem keeps the canvas and canvas list visible with a retry instead of clearing them."
+      ]
     }
   ]
 }
