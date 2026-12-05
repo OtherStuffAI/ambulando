@@ -1,9 +1,11 @@
 import { liveQuery } from 'dexie';
+import Alpine from 'alpinejs';
 import { getWorkspaceDb } from './db.js';
 import { resolveTowerPgWorkspaceContext } from './pg-workspace-context.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const controllers = new WeakMap();
+const focusVisits = new WeakMap();
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 const keysAre = (value, keys) => object(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 
@@ -58,10 +60,19 @@ export const threadArtefactBrowserMixin = {
     if (this.threadArtefactBrowser && !this.threadArtefactBrowserVisible) this.closeThreadArtefactBrowser(false);
   },
   closeThreadArtefactBrowser(focus = true) {
-    controllers.get(this)?.subscription?.unsubscribe();
+    const control = controllers.get(this);
+    const restore = focus && control && active(this, control);
+    control?.subscription?.unsubscribe();
     controllers.delete(this);
     this.threadArtefactBrowser = null;
-    if (focus) this.$nextTick?.(() => document.querySelector('[data-thread-artefacts-toggle]')?.focus());
+    const visit = {};
+    focusVisits.set(this, visit);
+    if (restore) (this.$nextTick || Alpine.nextTick)(() => {
+      if (focusVisits.get(this) === visit && !controllers.has(this)
+        && getWorkspaceDb() === control.db && boundary(this) === control.boundary) {
+        document.querySelector('[data-thread-artefacts-toggle]')?.focus();
+      }
+    });
   },
   toggleThreadArtefactBrowser() {
     if (this.threadArtefactBrowserVisible) { this.closeThreadArtefactBrowser(); return; }
@@ -85,7 +96,10 @@ export const threadArtefactBrowserMixin = {
         Object.assign(this.threadArtefactBrowser, { rows: [], formatError: error.message });
       },
     });
-    this.$nextTick?.(() => document.getElementById('thread-artefacts-heading')?.focus());
+    // x-show reveals on the next animation frame, after Alpine's effect flush.
+    (this.$nextTick || Alpine.nextTick)(() => requestAnimationFrame(() => {
+      if (active(this, control)) document.getElementById('thread-artefacts-heading')?.focus();
+    }));
     void this.refreshThreadArtefactBrowser();
   },
   async refreshThreadArtefactBrowser() {

@@ -1,8 +1,10 @@
+// @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createWorkspaceDb, deleteWorkspaceDb, getWorkspaceDb, openWorkspaceDb } from '../src/db.js';
 import { threadArtefactBrowserMixin, readThreadArtefactMembers } from '../src/thread-artefact-browser.js';
 import { TowerSyncService } from '../src/tower-sync-service.js';
 import { hydrateTowerPgThreadMetadata } from '../src/pg-read-hydrator.js';
+vi.mock('alpinejs', () => ({ default: { nextTick: callback => queueMicrotask(callback) } }));
 const doc = 'aaaaaaaa-0000-4000-8000-000000000001';
 const file = 'bbbbbbbb-0000-4000-8000-000000000002';
 const membership = items => ({ ambulando_thread_artefacts: { version: 1, items } });
@@ -18,8 +20,8 @@ function store() {
   return s;
 }
 let subjects;
-beforeEach(async () => { await openWorkspaceDb(key).open(); subjects = []; await getWorkspaceDb().chat_messages.put(local()); });
-afterEach(async () => { for (const s of subjects) s.closeThreadArtefactBrowser(false); await deleteWorkspaceDb(key); });
+beforeEach(async () => { vi.stubGlobal('requestAnimationFrame', callback => callback()); await openWorkspaceDb(key).open(); subjects = []; await getWorkspaceDb().chat_messages.put(local()); });
+afterEach(async () => { for (const s of subjects) s.closeThreadArtefactBrowser(false); await deleteWorkspaceDb(key); vi.unstubAllGlobals(); });
 function subject() { const s = store(); subjects.push(s); return s; }
 const ready = async s => vi.waitFor(() => expect(s.threadArtefactBrowser?.busy).toBe(false));
 describe('shared attachment contract', () => {
@@ -110,5 +112,41 @@ describe('persisted list and canonical refresh', () => {
     expect(s.handleMentionNavigate).toHaveBeenCalledWith('doc', doc);
     await getWorkspaceDb().chat_messages.put(local([], 3)); s.handleMentionNavigate.mockClear(); await s.openThreadArtefactMember(member);
     expect(s.handleMentionNavigate).not.toHaveBeenCalled(); expect(s.threadArtefactBrowser.error).toMatch(/no longer/);
+  });
+});
+
+describe('attachment list focus visits', () => {
+  it('uses the runtime fallback for heading and return focus', async () => {
+    const heading = { focus: vi.fn() }; const toggle = { focus: vi.fn() };
+    vi.stubGlobal('document', { getElementById: () => heading, querySelector: () => toggle });
+    try {
+      const s = subject(); s.toggleThreadArtefactBrowser(); await ready(s);
+      expect(heading.focus).toHaveBeenCalledOnce();
+      s.closeThreadArtefactBrowser(); await Promise.resolve();
+      expect(toggle.focus).toHaveBeenCalledOnce();
+    } finally { vi.unstubAllGlobals(); }
+  });
+  it('rechecks the visit after the reveal frame is scheduled', async () => {
+    const heading = { focus: vi.fn() }; const frames = [];
+    vi.stubGlobal('document', { getElementById: () => heading });
+    vi.stubGlobal('requestAnimationFrame', callback => frames.push(callback));
+    const s = subject(); s.toggleThreadArtefactBrowser(); await ready(s);
+    expect(frames).toHaveLength(1); expect(heading.focus).not.toHaveBeenCalled();
+    s.activeThreadId = 'another-thread'; frames[0]();
+    expect(heading.focus).not.toHaveBeenCalled();
+  });
+  it.each(['navigate', 'reopen', 'dispose'])('does not steal focus after %s before the scheduled callback', async action => {
+    const heading = { focus: vi.fn() }; const toggle = { focus: vi.fn() };
+    vi.stubGlobal('document', { getElementById: () => heading, querySelector: () => toggle });
+    try {
+      const callbacks = []; const s = subject(); s.$nextTick = callback => callbacks.push(callback);
+      s.toggleThreadArtefactBrowser(); s.closeThreadArtefactBrowser();
+      if (action === 'navigate') s.activeThreadId = 'another-thread';
+      if (action === 'reopen') s.toggleThreadArtefactBrowser();
+      if (action === 'dispose') s.closeThreadArtefactBrowser(false);
+      callbacks.splice(0, 2).forEach(callback => callback());
+      expect(heading.focus).not.toHaveBeenCalled(); expect(toggle.focus).not.toHaveBeenCalled();
+      if (action === 'reopen') { callbacks[0](); expect(heading.focus).toHaveBeenCalledOnce(); }
+    } finally { vi.unstubAllGlobals(); }
   });
 });

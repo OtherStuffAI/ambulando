@@ -1,10 +1,11 @@
 # Shared thread attachment browsing on web
 
-Status: unaccepted work in progress. Source is retained for review; browser
-acceptance is incomplete. The feature fixture failed during IndexedDB seeding
-before any top-icon interaction. Its reactive seed must be serialized safely,
-and successful viewer navigation/back plus phone/desktop interaction still need
-verification. Passing focused checks do not establish delivered UI behavior.
+Status: source and synthetic browser acceptance verified for the read-only list.
+Phone (390px) and desktop (1440px) coverage exercises empty/populated refresh,
+cache observation, denial/offline/unsupported formats, late-response fencing,
+opening heading focus, Close/Escape return focus, and a guarded cached Doc viewer
+round trip with composer preservation. This does not establish live account or
+independent-client acceptance; full artefact workspace parity remains blocked.
 
 Established threads expose a top Artefacts icon at every attachment count.
 The collapsible list reads the thread and available source labels from Dexie
@@ -32,8 +33,11 @@ agent receipt. Later local versions require fresh confirmation. Refresh failures
 preserve cached membership; unreadable or retired local rows are not displayed.
 Backend, app, actor, workspace, database instance and source visit fence both
 observation and completion. Closing, navigation and sync disposal unsubscribe;
-late responses cannot select or populate a different visit. Each browser visit
-uses its own sync coalescing key, so a closed visit cannot own a reopen's read.
+late responses cannot select or populate a different visit. Heading focus waits
+for Alpine’s update and x-show reveal frame; heading and return focus callbacks
+recheck the visit so navigation, disposal or reopening cannot steal focus. Each
+browser visit uses its own sync coalescing key, so a closed visit cannot own a
+reopen's read.
 
 Opening uses the existing guarded internal-reference route and source viewers,
 including their local draft preservation and unavailable/denied handling. Thread
@@ -46,7 +50,7 @@ retained thread editor workspace.
 Retained editors, shared membership mutation, historical pins/viewports, canonical
 save-before-Send/exact panel capture and complete voice delivery remain separate
 parity work. Existing frozen retries and composer recovery are unchanged.
-The browser spec is intended to exercise actual app/template interaction with
-synthetic local stores and metadata responses; its current setup failure prevents
-that acceptance claim. They do not establish live independent-client ACLs,
+The browser spec exercises actual app/template interaction with synthetic local
+stores and metadata responses, with production guarded navigation for the cached
+Doc round trip. These checks do not establish live independent-client ACLs,
 source saving or agent-context receipt.

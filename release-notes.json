@@ -6130,6 +6130,13 @@
       "notes": [
         "A slow edit save that finishes late no longer replaces a newer version of the message or interrupts a newer edit of it."
       ]
+    },
+    {
+      "buildNumber": 2789,
+      "label": "Reliable attachment list keyboard focus",
+      "notes": [
+        "Opening the thread attachment list focuses its heading. Close and Escape return focus to the Artefacts icon, while navigation prevents delayed focus from moving to another conversation."
+      ]
     }
   ]
 }

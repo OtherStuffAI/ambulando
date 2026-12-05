@@ -12,11 +12,12 @@ const members = [{ kind: 'doc', id: doc }, { kind: 'file', id: board }, { kind: 
 const metadata = items => ({ ambulando_thread_artefacts: { version: 1, items } });
 let source, template;
 test.beforeAll(async () => {
+  const version = JSON.parse(await fs.readFile(path.resolve(__dirname, '../../dist/version.json'), 'utf8'));
   const result = await build({ bundle: true, write: false, format: 'esm', logLevel: 'silent', loader: { '.css': 'empty', '.html': 'text' },
     plugins: [{ name: 'unused-editor-asset', setup(build) {
       build.onResolve({ filter: /^virtual:document-editor-asset$/ }, () => ({ path: 'editor', namespace: 'unused-editor' }));
       build.onLoad({ filter: /.*/, namespace: 'unused-editor' }, () => ({ contents: 'export default "";' }));
-    } }], define: { __FLIGHT_DECK_PG_APP_NPUB__: JSON.stringify('npub1test'), 'import.meta.env': JSON.stringify({ DEV: false, MODE: 'production' }) },
+    } }], define: { __APP_BUILD_ID__: JSON.stringify(version.buildId), __APP_BUILD_NUMBER__: String(version.buildNumber), __FLIGHT_DECK_PG_APP_NPUB__: JSON.stringify('npub1test'), 'import.meta.env': JSON.stringify({ DEV: false, MODE: 'production' }) },
     stdin: { resolveDir: path.resolve(__dirname, '../..'), contents: `
       import './src/main.js';
       import { openWorkspaceDb, deleteWorkspaceDb, createWorkspaceDb, getWorkspaceDb } from './src/db.js';
@@ -28,7 +29,7 @@ test.beforeAll(async () => {
     ` } }); source = result.outputFiles[0].text;
   template = (await fs.readFile(path.resolve(__dirname, '../../dist/index.html'), 'utf8')).replace(/(<script[^>]+type="module"[^>]+src=")[^"]+(")/, '$1/__artefact-ui.js$2');
 });
-async function setup(page, width, state) {
+async function setup(page, width, state, preserveRouting = false) {
   await page.setViewportSize({ width, height: 844 });
   await page.route('**/*', async route => {
     const url = new URL(route.request().url());
@@ -46,13 +47,14 @@ async function setup(page, width, state) {
     if (url.pathname.startsWith('/src/')) return route.fulfill({ contentType: 'text/css', body: '' });
     return serveBuiltFlightDeck(route);
   });
-  await openFixture(page, true);
+  await openFixture(page, true, preserveRouting);
   const key = `thread-artefacts-${width}`;
   await page.evaluate(async ({key,doc,board,htmlId}) => {
     const f=window.artefactFixture; await f.openWorkspaceDb(key).open(); const s=Alpine.store('chat');
     s.knownWorkspaces=[{workspaceKey:key,workspaceId:'artefact-workspace',directHttpsUrl:'http://127.0.0.1:3100',appNpub:'npub1test',workspaceOwnerNpub:'npub1solfixture'}];
     s.selectedWorkspaceKey=key; s.currentWorkspaceOwnerNpub='npub1solfixture'; s.isTowerPgMode=true;
-    const row={...s.messages[0],record_id:'sol-thread',channel_id:'sol-channel',pg_thread_id:'sol-thread',version:1,sync_status:'synced',record_state:'active',pg_record_type:'thread',pg_workspace_id:'artefact-workspace',pg_metadata:{ambulando_thread_artefacts:{version:1,items:[]}}};
+    // Alpine wraps nested message metadata; raw IndexedDB requires plain data.
+    const row={...JSON.parse(JSON.stringify(s.messages[0])),record_id:'sol-thread',channel_id:'sol-channel',pg_thread_id:'sol-thread',version:1,sync_status:'synced',record_state:'active',pg_record_type:'thread',pg_workspace_id:'artefact-workspace',pg_metadata:{ambulando_thread_artefacts:{version:1,items:[]}}};
     s.messages=[row,...s.messages.slice(1)]; try { await f.getWorkspaceDb().chat_messages.put(row); } catch(e) { throw new Error('seed thread: '+e.name+': '+e.message); }
     try { await f.getWorkspaceDb().documents.bulkPut([
       {record_id:doc,pg_workspace_id:'artefact-workspace',pg_backend:true,title:'Shared document'},
@@ -71,7 +73,7 @@ for(const width of [390,1440]) test(`top artefact list and existing source routi
   const cdp=await browser.newBrowserCDPSession(); try{console.log('ARTEFACT_RESOURCES '+JSON.stringify((await cdp.send('SystemInfo.getProcessInfo')).processInfo));}finally{await cdp.detach();}
   const state={reads:0,version:2,metadata:metadata([])}; const key=await setup(page,width,state);
   const toggle=page.getByRole('button',{name:'Thread artefacts',exact:true}); const list=page.getByRole('region',{name:'Thread artefacts',exact:true});
-  await toggle.click(); await expect(list).toBeVisible(); await expect(list).toContainText('Thread attachments refreshed'); await expect(list).toContainText('No shared attachments');
+  await toggle.click(); await expect(list).toBeVisible(); await expect(page.locator('#thread-artefacts-heading')).toBeFocused(); await expect(list).toContainText('Thread attachments refreshed'); await expect(list).toContainText('No shared attachments');
   expect(state.reads).toBe(1); await expect(toggle).toHaveAttribute('aria-expanded','true');
   state.version=3;state.metadata=metadata(members);await list.getByRole('button',{name:'Refresh attachments'}).click();
   await expect(list.getByRole('button',{name:/Shared document/})).toBeVisible();await expect(list).toContainText('Shared whiteboard');await expect(list).toContainText('Shared HTML');
@@ -83,7 +85,9 @@ for(const width of [390,1440]) test(`top artefact list and existing source routi
   state.denied=true;await toggle.click();await expect(list).toContainText('403 denied');await expect(list.getByRole('button',{name:/Shared document/})).toBeVisible();await expect(list).not.toContainText('Shared whiteboard');
   // Denied source read is surfaced by the existing guarded route, without dropping the composer.
   await page.evaluate(async id=>{const s=Alpine.store('chat');s.documents=[];await window.artefactFixture.getWorkspaceDb().documents.delete(id);},doc);
-  await list.getByRole('button',{name:/Shared document/}).click();await expect(list).toContainText('403 source denied');
+  const missingSource = list.getByRole('button',{name:'Document 1 Document',exact:true});
+  await expect(missingSource).toBeVisible();
+  await missingSource.click();await expect(list).toContainText('403 source denied');
   expect(await page.evaluate(()=>Alpine.store('chat').threadInput)).toBe('Keep this unsent conversation');
   state.denied=false;state.version=5;state.metadata={ambulando_thread_artefacts:{version:2,items:[]}};await list.getByRole('button',{name:'Refresh attachments'}).click();await expect(list).toContainText('unsupported attachment format');await expect(list.locator('.thread-artefact-open')).toHaveCount(0);
   state.version=6;state.metadata=metadata([]);await list.getByRole('button',{name:'Refresh attachments'}).click();await expect(list).toContainText('Thread attachments refreshed');
@@ -100,4 +104,40 @@ for(const width of [390,1440]) test(`late refresh and offline cache at ${width}p
  await page.evaluate(()=>{const s=Alpine.store('chat');s.activeThreadId='other-thread';});await expect(list).toBeHidden();release();
  await expect.poll(()=>page.evaluate(async()=> (await window.artefactFixture.getWorkspaceDb().chat_messages.get('sol-thread')).version)).toBe(2);
 
+});
+
+for (const width of [390, 1440]) test(`cached document opens through guarded viewer and Back preserves composer at ${width}px`, async ({ page }) => {
+  const state = { reads: 0, version: 2, metadata: metadata([{ kind: 'doc', id: doc }]) };
+  await setup(page, width, state, true);
+  await page.evaluate(async id => {
+    const s = Alpine.store('chat');
+    // Cached source content and read-only dependencies; navigation/viewer stay production.
+    await window.artefactFixture.getWorkspaceDb().documents.update(id, {
+      content: 'Shared source body from the local store', version: 1,
+      record_state: 'active', sync_status: 'synced', owner_npub: 'npub1solfixture',
+      pg_channel_id: 'sol-channel', content_blocks: [], shares: [], group_ids: [],
+    });
+    s.documents = [];
+    s.documentOpeningMode = 'preview';
+    s.hydrateSelectedDocWithRetry = async () => null;
+    s.inspectSelectedDocEditLease = async () => null;
+    s.loadDocComments = async () => [];
+    s.startDocCommentsLiveQuery = () => {};
+    s.ensureBackgroundSync = () => {};
+    s.markDocRead = () => {};
+    s.syncRoute(true);
+  }, doc);
+  const origin = page.url();
+  await page.getByRole('button', { name: 'Thread artefacts', exact: true }).click();
+  const list = page.getByRole('region', { name: 'Thread artefacts', exact: true });
+  await expect(list).toContainText('Thread attachments refreshed');
+  await list.getByRole('button', { name: /Shared document/ }).click();
+  await expect(page.locator('.doc-preview-surface')).toContainText('Shared source body from the local store');
+  await expect.poll(() => page.evaluate(() => Alpine.store('chat').selectedDocId)).toBe(doc);
+  await expect(page.locator('.doc-back-btn')).toBeVisible();
+  await page.locator('.doc-back-btn').click();
+  await expect(page).toHaveURL(origin);
+  await expect(page.locator('.chat-thread-panel')).toBeVisible();
+  expect(await page.evaluate(() => Alpine.store('chat').threadInput)).toBe('Keep this unsent conversation');
+  await expect(page.locator('.chat-thread-panel [data-chat-composer=thread]')).toContainText('Keep this unsent conversation');
 });
