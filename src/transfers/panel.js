@@ -38,6 +38,8 @@ export function installTransfers(Alpine) {
     rows: [], open: false, action, summary,
     wifiSupported: Boolean(navigator.connection?.type),
     controls(row) {
+      if (row.state === 'Recording') return [];
+      if (row.state === 'Unfinished recording') return ['Cancel'];
       if (row.state === 'Done' && row.kind === 'chat' && !row.recording) return ['Attach', 'Dismiss'];
       if (['Check Files', 'Done'].includes(row.state)) return ['Dismiss'];
       if (row.state === 'Ready') return ['Attach', 'Dismiss'];
@@ -68,6 +70,10 @@ export function installTransfers(Alpine) {
   });
   Alpine.store('transfers', ui);
   store.withUploadSlot = fileSlot;
+  store.beginRecordingTransfer = (destination, notice) => {
+    if (!queue || scope !== boundary(store) || !destination.channel || !destination.key) return null;
+    return queue.capture(destination, notice);
+  };
   store.cancelTransfer = id => action(id, 'Cancel');
   store.retryTransfer = id => action(id, 'Retry');
   store.queueTransfer = async (file, destination) => {

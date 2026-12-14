@@ -1,14 +1,17 @@
+import { growingRecording } from './growing.js';
 import Dexie, { liveQuery } from 'dexie';
 import { createBody, fileSlot, transfer } from './engine.js';
 
 const db = new Dexie('ambulando-transfers');
 db.version(1).stores({ jobs: 'id,scope', handles: 'id' });
-const stopped = new Set(['Paused', 'Failed', 'Done', 'Choose original file', 'Ready', 'Check Files', 'Cleanup failed']);
+db.version(2).stores({ chunks: '[id+sequence],id' });
+const stopped = new Set(['Unfinished recording', 'Paused', 'Failed', 'Done', 'Choose original file', 'Ready', 'Check Files', 'Cleanup failed']);
 export const handles = new WeakMap();
 
 export function createQueue({ scope, client, publish, render, onError }) {
   const sources = new Map();
   const running = new Map();
+  const captures = new Map();
   const jobs = db.jobs;
   let closed = false;
   let timer;
@@ -23,9 +26,10 @@ export function createQueue({ scope, client, publish, render, onError }) {
   }
 
   async function remove(id) {
-    await db.transaction('rw', jobs, db.handles, async () => {
+    await db.transaction('rw', jobs, db.handles, db.chunks, async () => {
       if ((await jobs.get(id))?.scope !== scope) return;
       await db.handles.delete(id);
+      await db.chunks.where('id').equals(id).delete();
       await jobs.delete(id);
     });
     sources.delete(id);
@@ -118,7 +122,8 @@ export function createQueue({ scope, client, publish, render, onError }) {
     if (Number.isFinite(wait)) timer = setTimeout(pump, Math.max(1, wait));
   }
 
-  const refresh = () => render(rows.map(row => wifiBlocked(row) && !stopped.has(row.state)
+  const refresh = () => render(rows.map(row => captures.has(row.id) ? { ...row, state: 'Recording' }
+    : wifiBlocked(row) && !stopped.has(row.state)
     ? { ...row, state: 'Waiting for Wi-Fi', speed: 0 } : row));
   const subscription = liveQuery(() => jobs.where('scope').equals(scope).toArray()).subscribe({
     next(data) {
@@ -138,16 +143,49 @@ export function createQueue({ scope, client, publish, render, onError }) {
   window.addEventListener('online', reconnect);
   navigator.connection?.addEventListener?.('change', reconnect);
   return {
+    capture(destination, notice) {
+      const id = crypto.randomUUID();
+      const job = { ...destination, id, scope, type: 'audio/webm', growing: true, recording: true,
+        created: Date.now(), control: 0, bytes: 0, state: 'Unfinished recording' };
+      const capture = growingRecording(job, {
+        client, notice,
+        persist: (sequence, blob, size) => db.transaction('rw', jobs, db.chunks, async () => {
+          if (closed) throw new Error();
+          if (!sequence) await jobs.add({ ...job, size });
+          else if (!await jobs.update(id, { size })) throw new Error();
+          await db.chunks.add({ id, sequence, blob });
+        }),
+        progress: patch => db.transaction('rw', jobs, async () => {
+          const current = await jobs.get(id);
+          if (closed || current?.state !== 'Unfinished recording') throw new Error();
+          await jobs.update(id, patch);
+        }),
+        async discard() {
+          captures.delete(id);
+          if (closed) return;
+          const record = await jobs.get(id);
+          if (record?.object || record?.creating) await change(id, { cancel: true, state: 'Cancelling' });
+          else await remove(id);
+        },
+      });
+      captures.set(id, capture);
+      return capture;
+    },
     async add(file, destination) {
       if (closed) throw new Error();
       const { id } = destination;
       sources.set(id, file);
-      await db.transaction('rw', jobs, db.handles, async () => {
+      await db.transaction('rw', jobs, db.handles, db.chunks, async () => {
         if (destination.recording) await db.handles.put({ id, recording: file });
         else if (handles.has(file)) await db.handles.put({ id, handle: handles.get(file) });
-        await jobs.add({ ...destination, scope, created: Date.now(), control: 0,
+        const prior = destination.growing ? await jobs.get(id) : null;
+        if (prior && (prior.scope !== scope || prior.state !== 'Unfinished recording')) throw new Error();
+        if (destination.growing) await db.chunks.where('id').equals(id).delete();
+        const enqueue = prior ? jobs.put.bind(jobs) : jobs.add.bind(jobs);
+        await enqueue({ ...prior, ...destination, scope, created: Date.now(), control: 0,
           name: file.name, modified: file.lastModified, type: file.type?.split(';')[0] || 'application/octet-stream', size: file.size, bytes: 0, state: 'Queued' });
       }).catch(error => { sources.delete(id); throw error; });
+      captures.delete(id);
     },
     async action(id, action, file) {
       const row = rows.find(item => item.id === id);
@@ -155,10 +193,12 @@ export function createQueue({ scope, client, publish, render, onError }) {
       if (action === 'Wi-Fi') return change(id, { wifi: !row.wifi });
       if (action === 'Save recording') {
         const local = await db.handles.get(id);
-        if (!local?.recording || closed) return;
+        const recording = local?.recording || new Blob((await db.chunks.where('id').equals(id).sortBy('sequence'))
+          .map(part => part.blob), { type: 'audio/webm' });
+        if (!recording.size || closed) return;
         const link = document.createElement('a');
         link.download = row.name;
-        link.href = URL.createObjectURL(local.recording);
+        link.href = URL.createObjectURL(recording);
         link.click();
         setTimeout(() => URL.revokeObjectURL(link.href), 60000);
         return;
@@ -185,6 +225,8 @@ export function createQueue({ scope, client, publish, render, onError }) {
       window.removeEventListener('online', reconnect);
       navigator.connection?.removeEventListener?.('change', reconnect);
       for (const controller of running.values()) controller.abort();
+      for (const capture of captures.values()) void capture.stop();
+      captures.clear();
       sources.clear();
     },
   };

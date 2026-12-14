@@ -644,6 +644,35 @@ describe('single-capture microphone observation and retention', () => {
   });
   afterEach(() => { store.closeAudioRecorder(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
+  it('requires fresh consent for incremental Opus WebM and leaves default capture local until Stop', async () => {
+    const append = vi.fn();
+    const cancel = vi.fn(async () => {});
+    const timeslices = [];
+    vi.stubGlobal('MediaRecorder', class {
+      static isTypeSupported() { return true; }
+      constructor(_stream, options) { recorder = this; this.mimeType = options.mimeType; }
+      start(interval) { timeslices.push(interval); this.state = 'recording'; }
+      stop() { this.state = 'inactive'; this.onstop(); }
+    });
+    Object.assign(store, { isTowerPgMode: true, selectedChannelId: 'channel',
+      getChatComposerDraftKey: () => 'composer', beginRecordingTransfer: vi.fn(() => ({append, cancel})) });
+    await store.openAudioRecorder('chat');
+    await store.startAudioRecording();
+    recorder.ondataavailable({ data: new Blob(['default']) });
+    expect(store.beginRecordingTransfer).not.toHaveBeenCalled();
+    store.closeAudioRecorder();
+    await store.openAudioRecorder('chat');
+    store.uploadWhileRecording = true;
+    await store.startAudioRecording();
+    recorder.ondataavailable({ data: new Blob(['opt-in']) });
+    expect(append).toHaveBeenCalledTimes(1);
+    expect(timeslices).toEqual([undefined,5000]);
+    store.closeAudioRecorder();
+    expect(cancel).toHaveBeenCalledOnce();
+    await store.openAudioRecorder('chat');
+    expect(store.uploadWhileRecording).toBe(false);
+  });
+
   it('lists inputs before any capture and locks a single capture with observed route distinct from preference', async () => {
     await store.openAudioRecorder('chat');
     expect(mediaDevices.getUserMedia).not.toHaveBeenCalled();

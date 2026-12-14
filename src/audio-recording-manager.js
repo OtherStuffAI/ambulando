@@ -316,6 +316,7 @@ export const audioRecordingManagerMixin = {
   async openAudioRecorder(context) {
     if (this.showAudioRecorderModal) return;
     this.audioRecorderContext = context;
+    this.uploadWhileRecording = false;
     this._recordingDestination = this.getChatComposerDraftKey?.(context === 'thread' ? 'thread' : 'message');
     this._recordingWorkspace = this.captureStorageUploadContext?.();
     this.audioRecorderState = 'idle';
@@ -375,6 +376,11 @@ export const audioRecordingManagerMixin = {
     this.audioRecorderMeterAvailable = false;
   },
 
+  get canUploadWhileRecording() {
+    return this.isTowerPgMode && ['chat', 'thread'].includes(this.audioRecorderContext)
+      && globalThis.MediaRecorder?.isTypeSupported?.('audio/webm;codecs=opus') === true;
+  },
+
   async startAudioRecording() {
     if (this.audioRecorderState !== 'idle') return;
     const attempt = Symbol('audio-capture');
@@ -397,8 +403,29 @@ export const audioRecordingManagerMixin = {
       const recorder = new MediaRecorder(stream, { mimeType });
       this._audioRecorder = recorder;
       this._audioRecorderStartedAt = Date.now();
+      this._growingRecording = null;
+      if (this.uploadWhileRecording && this.canUploadWhileRecording
+        && recorder.mimeType.toLowerCase() === 'audio/webm;codecs=opus') {
+        this._recordingWorkspace?.assertCurrent();
+        const context = this.audioRecorderContext === 'thread' ? 'thread' : 'message';
+        const channel = context === 'thread'
+          ? (this.deckThreadComposerOpen ? this.deckThreadComposerChannelId : this.activeThreadChannelId)
+          : this.selectedChannelId;
+        if (this._recordingDestination && this.getChatComposerDraftKey(context) === this._recordingDestination) {
+          const name = (this.audioRecorderTitle || 'Recording').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0,100) + '.webm';
+          this._growingRecording = this.beginRecordingTransfer({
+            name, context, channel, kind: 'chat', key: this._recordingDestination,
+          }, text => {
+            if (this._audioCaptureAttempt === attempt && this.audioRecorderState === 'recording')
+              this.audioRecorderStatusLabel = text;
+          });
+        }
+      }
       recorder.ondataavailable = (event) => {
-        if (this._audioCaptureAttempt === attempt && event.data?.size > 0) this._audioRecorderChunks.push(event.data);
+        if (this._audioCaptureAttempt === attempt && event.data?.size > 0) {
+          this._audioRecorderChunks.push(event.data);
+          this._growingRecording?.append(event.data);
+        }
       };
       this._audioRecorderStopped = new Promise(resolve => {
         recorder.onstop = () => {
@@ -419,9 +446,10 @@ export const audioRecordingManagerMixin = {
         this.audioRecorderStatusLabel = 'Recording interrupted.';
         this.audioRecorderError = 'Recording interrupted. Stop to keep the captured audio.';
       };
-      recorder.start(5000);
+      if (this._growingRecording) recorder.start(5000);
+      else recorder.start();
       this.audioRecorderState = 'recording';
-      this.audioRecorderStatusLabel = 'Recording…';
+      this.audioRecorderStatusLabel = this._growingRecording ? 'Recording · Uploading full parts as available' : 'Recording…';
       this.audioRecorderDurationSeconds = 0;
       this.updateAudioInputRoute();
       const track = stream.getAudioTracks?.()[0];
@@ -477,6 +505,7 @@ export const audioRecordingManagerMixin = {
 
     if (recorder.state !== 'inactive') recorder.stop();
     await this._audioRecorderStopped;
+    await this._growingRecording?.stop();
     if (this._audioCaptureAttempt !== attempt) return;
     stream?.getTracks?.().forEach((track) => track.stop());
 
@@ -505,6 +534,9 @@ export const audioRecordingManagerMixin = {
   },
 
   closeAudioRecorder() {
+    this.uploadWhileRecording = false;
+    void this._growingRecording?.cancel().catch(() => { this.error = 'Review the unfinished recording in Transfers.'; });
+    this._growingRecording = null;
     this._audioCaptureAttempt = null;
     this.releaseAudioInputObservation();
     this._audioDeviceCleanup?.();
@@ -547,14 +579,19 @@ export const audioRecordingManagerMixin = {
         const type = this._audioRecorderBlob.type.split(';')[0] || 'audio/webm';
         const extension = type === 'audio/mp4' ? 'm4a' : type === 'audio/ogg' ? 'ogg' : 'webm';
         const title = (this.audioRecorderTitle || 'Recording').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0,100);
-        const file = new File([this._audioRecorderBlob], title + '.' + extension, { type });
+        const growing = this._growingRecording;
+        const file = new File([this._audioRecorderBlob], growing?.name || title + '.' + extension, { type });
         const channel = context === 'thread'
           ? (this.deckThreadComposerOpen ? this.deckThreadComposerChannelId : this.activeThreadChannelId)
           : this.selectedChannelId;
-        await this.queueTransfer(file, { id: crypto.randomUUID(), kind: 'chat', recording: true,
+        await this.queueTransfer(file, { id: growing?.id || crypto.randomUUID(), kind: 'chat', recording: true,
+          growing: Boolean(growing),
           key: this._recordingDestination, channel, context, title: this.audioRecorderTitle || 'Voice note',
           duration: this.audioRecorderDurationSeconds || null });
-        if (this._audioCaptureAttempt === attempt) this.closeAudioRecorder();
+        if (this._audioCaptureAttempt === attempt) {
+          this._growingRecording = null;
+          this.closeAudioRecorder();
+        }
         return;
       }
       const encrypted = pgMode ? null : await encryptAudioBlob(this._audioRecorderBlob);

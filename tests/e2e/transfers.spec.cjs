@@ -9,7 +9,7 @@ async function queuePage(page, scope) {
     const { createQueue } = await import('/src/transfers/queue.js');
     const { PART } = await import('/src/transfers/engine.js');
     const session = job => ({
-      object_id: job.id, part_bytes: PART, size_bytes: job.size, sha256_hex: job.digest,
+      object_id: job.id, part_bytes: PART, size_bytes: job.growing ? null : job.size, sha256_hex: job.growing ? null : job.digest,
       state: 'uploading', parts: JSON.parse(localStorage.getItem(job.id) || '[]'),
     });
     window.rows = [];
@@ -20,7 +20,7 @@ async function queuePage(page, scope) {
       publish: async (job, signal, explicit) => !job.recording || explicit,
       client: (job, signal) => ({
         capability: async () => ({ ready: true, part_bytes: PART, max_bytes: 5 * 1024 ** 3 }),
-        create: async () => session(job), status: async () => session(job),
+        create: async body => { window.created = body; return session(job); }, status: async () => session(job),
         async put(id, part, body, combined) {
           window.peak = Math.max(window.peak, ++window.active);
           try {
@@ -37,7 +37,7 @@ async function queuePage(page, scope) {
         },
         async complete() {
           if (session(job).parts.reduce((a,p) => a + p.size_bytes, 0) !== job.size) throw new Error();
-          return { ...session(job), state: 'completed' };
+          return { ...session(job), size_bytes:job.size, sha256_hex:job.digest, state: 'completed' };
         },
         async abort(id) { localStorage.removeItem(id); window.aborted = id; },
       }),
@@ -284,4 +284,47 @@ test('streaming download writes to a browser disk handle', async ({page}) => {
       return [file.size, ...new Uint8Array(await file.slice(-1).arrayBuffer())];
     } finally { source.close(); await root.removeEntry('download.bin'); }
   })).toEqual([12 * 1048576,12]);
+});
+
+test('opted-in WebM uses a real recorder prefix, full ordered parts and one final tail', async ({ page }) => {
+  await page.route('**/__transfer_fixture', r => r.fulfill({contentType:'text/html',body:'<main></main>'}));
+  await queuePage(page,'live');
+  await page.evaluate(async () => {
+    const context = new AudioContext();
+    const sink = context.createMediaStreamDestination();
+    const tone = context.createOscillator();
+    tone.connect(sink);
+    tone.start();
+    await context.resume();
+    const recorder = new MediaRecorder(sink.stream,{mimeType:'audio/webm;codecs=opus'});
+    window.clips = [];
+    window.streamJob = queue.capture({name:'show.webm',channel:'c',kind:'chat'},text=>window.notice=text);
+    await new Promise(resolve => {
+      recorder.ondataavailable = e => {
+        if (e.data.size) { clips.push(e.data); streamJob.append(e.data); }
+        if (clips.length >= 2 && recorder.state === 'recording') recorder.stop();
+      };
+      recorder.onstop = resolve;
+      recorder.start(150);
+    });
+    tone.stop();
+    await context.close();
+    // Accelerate the byte boundary with synthetic payload after real recorder events.
+    const padding = new Blob([new Uint8Array(2 * 8388608)]);
+    clips.push(padding);
+    streamJob.append(padding);
+  });
+  await page.waitForFunction(() => (rows[0]?.bytes === 16777216 && window.notice === 'Recording · 16 MiB uploaded') || window.notice?.includes('locally'));
+  expect(await page.evaluate(() => [window.notice, rows[0]?.bytes])).toEqual(['Recording · 16 MiB uploaded',16777216]);
+  expect(await page.evaluate(() => [created.size_bytes, created.sha256_hex, rows[0].state,
+    JSON.parse(localStorage.getItem(streamJob.id)).map(p => [p.part_number,p.size_bytes])]))
+    .toEqual([null,null,'Recording',[[1,8388608],[2,8388608]]]);
+  await page.evaluate(async () => {
+    await streamJob.stop();
+    await queue.add(new File(clips,streamJob.name,{type:'audio/webm'}),
+      {id:streamJob.id,growing:true,kind:'chat',recording:true});
+  });
+  await page.waitForFunction(() => rows[0]?.state === 'Ready' || rows[0]?.state === 'Failed');
+  expect(await page.evaluate(() => [rows[0].state,!!window.duplicate,!!window.failure,
+    JSON.parse(localStorage.getItem(streamJob.id)).length])).toEqual(['Ready',false,false,3]);
 });

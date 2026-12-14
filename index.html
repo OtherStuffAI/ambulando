@@ -144,10 +144,11 @@
       <template x-for="row in $store.transfers.rows" :key="row.id">
         <article>
           <strong x-text="row.name"></strong>
-          <p x-show="row.recording">Recording saved on this device. Attach the voice note and send it to request transcription.</p>
+          <p x-show="row.state === 'Unfinished recording'">Recording interrupted. Saved WebM fragments may be incomplete. Export before cancelling.</p>
+          <p x-show="row.recording && !['Unfinished recording', 'Recording'].includes(row.state)">Recording saved on this device. Attach the voice note and send it to request transcription.</p>
           <button type="button" class="btn-secondary" x-show="row.recording" @click="$store.transfers.action(row.id, 'Save recording')">Save recording</button>
           <div x-text="row.state + (row.error ? ' · ' + row.error : '')"></div>
-          <label x-show="($store.transfers.wifiSupported || row.wifi) && !['Done','Ready','Check Files'].includes(row.state)">
+          <label x-show="($store.transfers.wifiSupported || row.wifi) && !['Done','Ready','Check Files','Recording','Unfinished recording'].includes(row.state)">
             <input type="checkbox" :checked="row.wifi" @change="$store.transfers.action(row.id, 'Wi-Fi')"> Wi-Fi only
           </label>
           <progress :aria-label="row.name" :max="row.size" :value="row.bytes"></progress>
@@ -11633,6 +11634,10 @@
             <button class="modal-close" type="button" @click="$store.chat.closeAudioRecorder()">&times;</button>
             <h3 id="audio-recorder-title">Voice note</h3>
             <p class="doc-comment-modal-copy" x-text="$store.chat.audioRecorderTitle"></p>
+            <label x-show="$store.chat.canUploadWhileRecording && $store.chat.audioRecorderState === 'idle'">
+              <input type="checkbox" x-model="$store.chat.uploadWhileRecording">
+              Upload while recording. Send private WebM parts to this channel’s storage before Stop. Attach and send the note separately.
+            </label>
             <p class="doc-comment-modal-copy" x-text="$store.chat.audioRecorderStatusLabel || 'Choose a microphone, then Start. Stop uploads a draft; Send posts it.'"></p>
             <label class="audio-input-choice">Microphone preference
               <select x-model="$store.chat.audioRecorderPreferredInput" :disabled="$store.chat.audioRecorderState !== 'idle'" @change="$store.chat.refreshAudioInputs()" aria-describedby="audio-input-help">

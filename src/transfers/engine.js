@@ -1,5 +1,5 @@
 export const PART = 8 * 1024 * 1024;
-const MAX = 5 * 1024 ** 3;
+export const MAX = 5 * 1024 ** 3;
 export const fail = (message, retry = false) => {
   throw Object.assign(new Error(message), { transfer: true, retry });
 };
@@ -18,7 +18,7 @@ function limit(count) {
 }
 
 export const fileSlot = limit(3);
-const partSlot = limit(3);
+export const partSlot = limit(3);
 
 const fingerprints = new WeakMap();
 async function fingerprint(file, partBytes, signal) {
@@ -38,7 +38,7 @@ async function fingerprint(file, partBytes, signal) {
 
 function validateSession(job, session) {
   if (!session?.object_id || (job.object && session.object_id !== job.object)
-    || session.part_bytes !== job.partBytes || session.size_bytes !== job.size
+    || session.part_bytes !== job.partBytes || (session.size_bytes !== job.size && !(job.growing && session.size_bytes === null && session.state === 'uploading'))
     || (session.sha256_hex && session.sha256_hex !== job.digest)) fail('Storage identity mismatch.');
   if (session.state === 'expired') fail('Session expired. Start a new transfer.');
   if (!['uploading', 'verifying', 'completed'].includes(session.state)) fail('Storage rejected this transfer.');
@@ -46,7 +46,7 @@ function validateSession(job, session) {
 
 export function createBody(job) {
   return { client_mutation_id: job.id, file_name: job.name, content_type: job.type,
-    size_bytes: job.size, sha256_hex: job.digest };
+    size_bytes: job.growing ? null : job.size, sha256_hex: job.growing ? null : job.digest };
 }
 
 export async function transfer({ job, file, api, save, signal, hash = fingerprint }) {
@@ -105,7 +105,7 @@ export async function transfer({ job, file, api, save, signal, hash = fingerprin
         });
       }
     };
-    const workers = Array.from({ length: 3 }, send);
+    const workers = Array.from({ length: job.growing ? 1 : 3 }, send);
     try { await Promise.all(workers); }
     catch (error) {
       group.abort();

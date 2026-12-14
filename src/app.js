@@ -1625,6 +1625,7 @@ export function initApp() {
     audioRecorderMeterAvailable: false,
     audioRecorderContext: null,
     audioRecorderState: 'idle',
+    uploadWhileRecording: false,
     audioRecorderError: null,
     audioRecorderDurationSeconds: 0,
     audioRecorderPreviewUrl: '',
