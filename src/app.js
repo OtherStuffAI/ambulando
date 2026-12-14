@@ -88,6 +88,7 @@ import { workspaceSelfIndexManagerMixin } from './workspace-self-index-manager.j
 import { onboardingAnnouncementsManagerMixin } from './onboarding-announcements-manager.js';
 import { unreadStoreMixin } from './unread-store.js';
 import { reportsManagerMixin } from './reports-manager.js';
+import { installTransfers } from './transfers/panel.js';
 import { filesManagerMixin } from './files-manager.js';
 import { writeContextManagerMixin } from './write-context-manager.js';
 import { pinnedThreadsMixin } from './pinned-threads.js';
@@ -2734,7 +2735,9 @@ export function initApp() {
           e.preventDefault();
           const objectId = storageFileCard.dataset.storageObjectId;
           const fileName = storageFileCard.dataset.storageFileName;
-          this.downloadStorageObjectAsFile(objectId, fileName);
+          const large = this.fileBrowserRows?.find(row => row.object_id === objectId && row.size_bytes > 8388608);
+          if (large) void this.openFilePreview(large, storageFileCard);
+          else this.downloadStorageObjectAsFile(objectId, fileName);
           return;
         }
 
@@ -10171,7 +10174,7 @@ export function initApp() {
         this.messageEdit = { ...this.messageEdit, error: 'Existing attachments are kept. Add new attachments in a reply.' };
         return null;
       }
-      if (!String(file?.type || '').startsWith('image/')) return this.addChatFileDraft(file, context);
+      if (file?.size > 8388608 || !String(file?.type || '').startsWith('image/')) return this.addChatFileDraft(file, context);
       const token = this.createChatImageUploadToken();
       const root = target?.isConnected && target.matches?.('[data-chat-composer]') ? target : liveChatComposer(this, context);
       if (root) {
@@ -10193,7 +10196,7 @@ export function initApp() {
 
     addChatFileDraft(file, context = 'message', options = {}) {
       if (!file) return;
-      const kind = String(file.type || '').startsWith('image/') ? 'image' : 'file';
+      const kind = file.size > 8388608 ? 'file' : String(file.type || '').startsWith('image/') ? 'image' : 'file';
       const draft = {
         draft_id: crypto.randomUUID(),
         file,
@@ -10213,7 +10216,9 @@ export function initApp() {
       draft.created_at = new Date().toISOString();
       this.setChatFileDrafts(context, [...this.getChatFileDrafts(context), draft]);
       void this.persistTextAttachmentDraft?.(context, draft);
-      this.uploadChatFileDraft(draft.draft_id, context);
+      if (this.withUploadSlot && file.size <= 8388608) {
+        void this.withUploadSlot(() => this.uploadChatFileDraft(draft.draft_id, context));
+      } else this.uploadChatFileDraft(draft.draft_id, context);
       return draft;
     },
 
@@ -10222,6 +10227,7 @@ export function initApp() {
       const ownerNpub = String(this.workspaceOwnerNpub || this.session?.npub || '').trim();
       const draft = this.getChatFileDrafts(context).find((item) => item.draft_id === draftId);
       if (!draft?.file || draft.upload_inflight || draft.status === 'ready') return;
+      if (draft.transfer) return this.retryTransfer(draftId);
       const controller = new AbortController();
       if (!this._chatUploadControllers) this._chatUploadControllers = new Map();
       this._chatUploadControllers.set(draftId, controller);
@@ -10262,9 +10268,24 @@ export function initApp() {
       try {
         if (draft.text_attachment && !await this.persistTextAttachmentDraft(context, draft)) throw new Error('Could not save the text attachment locally. Retry before uploading.');
         assertActive();
-        if (!retained && draft.kind === 'image' && isNoteToSelf(context === 'thread' ? this.activeThreadChannel : this.selectedChannel, this.session?.npub)) {
+        if (!retained && (draft.kind === 'image' || draft.file.type?.startsWith('image/')) && isNoteToSelf(context === 'thread' ? this.activeThreadChannel : this.selectedChannel, this.session?.npub)) {
           const clean = await sanitizeNoteImage(draft.file);
           patchDraft({ file: clean, filename: clean.name, content_type: clean.type, size_bytes: clean.size });
+        }
+        if (draft.file.size > 8388608) {
+          assertActive();
+          if (this.getChatComposerDraftKey(context) !== draft.composer_draft_key) throw new Error('Return to the original conversation to retry.');
+          const channel = context === 'thread'
+            ? (this.deckThreadComposerOpen ? this.deckThreadComposerChannelId : this.activeThreadChannelId)
+            : this.selectedChannelId;
+          if (!draft.composer_draft_key || !await this.queueTransfer(draft.file, {
+            id: draftId, kind: 'chat', key: draft.composer_draft_key, context, channel,
+          })) throw new Error('Select a channel to transfer this file.');
+          if (controller.signal.aborted) { this.cancelTransfer(draftId); return; }
+          assertActive();
+          patchDraft({ transfer: true, upload_inflight: false });
+          finishDiagnosticOperation(operation, 'succeeded', null, { stage: 'queued', durationMs: Date.now() - startedAt });
+          return;
         }
         const bytes = new Uint8Array(await draft.file.arrayBuffer());
         if (!ownerNpub) throw new Error('Missing storage owner for attachment.');
@@ -10335,6 +10356,7 @@ export function initApp() {
     removeChatFileDraft(draftId, context = 'message') {
       this._chatUploadControllers?.get(draftId)?.abort();
       const draft = this.getChatFileDrafts(context).find((item) => item.draft_id === draftId);
+      if (draft?.transfer && draft.status !== 'ready') this.cancelTransfer?.(draftId);
       this.resolveChatFileDraftInlineToken(draftId, context, '');
       void this.discardTextAttachmentDraftRows?.([draft]);
       this.revokeChatFileDraftPreview(draft);
@@ -10422,6 +10444,7 @@ export function initApp() {
     closeChatImagePreview(options = {}) {
       const returnFocus = this.chatImagePreviewReturnFocus;
       this.filePreviewRequestId = Number(this.filePreviewRequestId || 0) + 1;
+      this.chatImagePreviewModal.stream?.close();
       if (this.chatImagePreviewModal.ownedUrl) URL.revokeObjectURL(this.chatImagePreviewModal.src);
       this.filePreviewBlob = null;
       this.chatImagePreviewModal = { open: false, src: '', alt: '' };
@@ -10480,7 +10503,7 @@ export function initApp() {
         return true;
       }
       for (const file of files) {
-        if (String(file?.type || '').startsWith('image/')) {
+        if (!(file.size > 8388608) && String(file?.type || '').startsWith('image/')) {
           const token = this.createChatImageUploadToken();
           if (event.currentTarget) {
             insertPlainTextAtSelection(event.currentTarget, token);
@@ -10830,6 +10853,7 @@ export function initApp() {
     registerCanvasHtml(Alpine, { name: 'artefact-html', assetStore: () => Alpine.store('chat').artefactAssetStore(), dataHost: () => Alpine.store('chat').artefactDataHost() });
   }
   Alpine.store('chat', storeObj);
+  if (typeof Alpine.effect === 'function') installTransfers(Alpine);
   Alpine.store('chat')?.installCanvasChatLifecycle?.();
   if (typeof window !== 'undefined') {
     const storeAccessor = Alpine.store.bind(Alpine);

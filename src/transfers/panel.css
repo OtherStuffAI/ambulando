@@ -1,0 +1,7 @@
+.transfer-panel { position:fixed; right:1rem; bottom:calc(1rem + env(safe-area-inset-bottom)); z-index:10050; max-width:calc(100vw - 2rem); }
+.transfer-panel > button { float:right; }
+.transfer-panel section { clear:both; width:min(26rem, calc(100vw - 2rem)); max-height:60vh; overflow:auto; padding:1rem; border:1px solid #80808066; border-radius:12px; color:CanvasText; background:Canvas; box-shadow:0 8px 28px #0003; font-size:.875rem; }
+.transfer-panel article { padding:.75rem 0; border-top:1px solid #80808044; overflow-wrap:anywhere; }
+.transfer-panel progress { display:block; width:100%; accent-color:#168778; }
+.transfer-panel button { margin:.25rem .25rem .25rem 0; }
+.transfer-panel input { max-width:100%; }

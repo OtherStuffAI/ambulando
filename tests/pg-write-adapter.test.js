@@ -379,6 +379,21 @@ describe('PG write adapter', () => {
     expect(file).toMatchObject({ record_id: 'file-1', pg_channel_id: 'channel-2', version: 6 });
   });
 
+  it('publishes verified large recordings with the exact media type and length', async () => {
+    const api = await import('../src/api.js');
+    api.createTowerPgChannelAudioNote.mockResolvedValue({ audio_note: {
+      id: 'audio-large', channel_id: 'channel-1', storage_object_id: 'recording',
+    } });
+    await createTowerPgAudioNoteFromLocal(store(), {
+      storage_object_id: 'recording', mime_type: 'audio/webm', size_bytes: 8388609,
+      scope_id: 'scope-1', pg_channel_id: 'channel-1', transcript_status: 'pending',
+    });
+    const body = api.createTowerPgChannelAudioNote.mock.calls[0][2];
+    expect(body).toMatchObject({ storage_object_id: 'recording', size_bytes: 8388609,
+      mime_type: 'audio/webm', transcript_status: 'pending' });
+    expect(body).not.toHaveProperty('media_encryption');
+  });
+
   it('creates Tower PG audio notes with selected channel and first-class thread context', async () => {
     const api = await import('../src/api.js');
     api.createTowerPgChannelAudioNote.mockResolvedValue({

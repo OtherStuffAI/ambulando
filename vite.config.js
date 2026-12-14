@@ -244,6 +244,27 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
+  // Ask only the initiating tab for a fresh authenticated range. No
+  // credentials, signed URLs or private media enter the shell cache.
+  if (url.pathname.startsWith('/_transfer_media/')) {
+    event.respondWith((async () => {
+      if (!event.clientId || !['video', 'audio'].includes(request.destination)) return Response.error();
+      const tab = await self.clients.get(event.clientId);
+      if (!tab) return Response.error();
+      const channel = new MessageChannel();
+      return new Promise(resolve => {
+        const timeout = setTimeout(() => { channel.port1.close(); resolve(Response.error()); }, 30000);
+        channel.port1.onmessage = ({ data }) => {
+          clearTimeout(timeout);
+          channel.port1.close();
+          resolve(data ? new Response(data.body, { status: data.status, headers: data.headers }) : Response.error());
+        };
+        tab.postMessage({ token: url.pathname.split('/').pop(), range: request.headers.get('Range') }, [channel.port2]);
+      });
+    })());
+    return;
+  }
+
   if (url.pathname === '/version.json') {
     event.respondWith(fetch(request, { cache: 'no-store' }));
     return;

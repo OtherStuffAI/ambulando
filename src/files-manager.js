@@ -1,3 +1,4 @@
+import { streamingSource } from './transfers/media.js';
 import { mergeChatStorageAttachments } from './chat-attachments.js';
 import { fileBlossomMixin } from './file-blossom.js';
 import {
@@ -819,22 +820,50 @@ export const filesManagerMixin = {
     const defaultScopeId = selectedContext.scopeId;
     const defaultChannelId = selectedContext.channelId;
     const defaultFolderId = defaultChannelId === this.currentFileChannelId ? this.currentFileFolderId : '';
+    const uploadContext = this.captureStorageUploadContext?.();
     const items = nextFiles.map((file) => buildFileUploadQueueItem(file, { scopeId: defaultScopeId, channelId: defaultChannelId, folderId: defaultFolderId }));
     this.fileUploadItems = [...items, ...(this.fileUploadItems || [])];
     for (const item of items) {
-      void this.startFileUploadItem(item.id);
+      uploadContext?.assertCurrent();
+      if (item.file.size > 8388608) {
+        try {
+          await this.queueTransfer(item.file, { id: item.id, kind: 'files', channel: item.channel_id,
+            folder: item.folder_id, scopeId: item.scope_id, thread: this.resolveFileUploadThreadId(item.channel_id) });
+          this.fileUploadItems = this.fileUploadItems.filter(entry => entry.id !== item.id);
+        } catch {
+          this.patchFileUploadItem(item.id, { status: 'failed', error: 'Could not queue transfer.' });
+        }
+      } else if (this.withUploadSlot) {
+        void this.withUploadSlot(() => this.startFileUploadItem(item.id, uploadContext));
+      } else void this.startFileUploadItem(item.id);
     }
     return items;
   },
 
-  async startFileUploadItem(itemId) {
+  async publishTransferFile(job, check) {
+    check();
+    const accepted = await createTowerPgFileFromLocal(this, {
+      record_id: job.id, owner_npub: this.workspaceOwnerNpub, title: job.name, display_name: job.name,
+      storage_object_id: job.object, content_storage_object_id: job.object,
+      content: `[${job.name}](storage://${job.object})`, scope_id: job.scopeId,
+      pg_channel_id: job.channel, pg_thread_id: job.thread || null, folder_id: job.folder || null,
+    });
+    check();
+    await upsertDocument(accepted);
+    check();
+    this.patchDocumentLocal?.(accepted);
+  },
+
+  async startFileUploadItem(itemId, ctx) {
     const id = normalizeString(itemId);
     const initial = (this.fileUploadItems || []).find((item) => item.id === id);
     if (!initial?.file) return null;
     let stage = 'reading the selected file';
     try {
+      ctx?.assertCurrent();
       this.patchFileUploadItem(id, { status: 'reading', progress: 8, error: '' });
       const bytes = new Uint8Array(await initial.file.arrayBuffer());
+      ctx?.assertCurrent();
       const contentType = resolveFileUploadContentType(initial.file);
       stage = 'preparing secure storage';
       this.patchFileUploadItem(id, { status: 'preparing', progress: 18, size_bytes: bytes.byteLength, content_type: contentType });
@@ -847,15 +876,20 @@ export const filesManagerMixin = {
         sizeBytes: initial.file.size || bytes.byteLength,
         fileName: initial.name,
       }));
+      ctx?.assertCurrent();
       stage = 'uploading to storage';
       this.patchFileUploadItem(id, { status: 'uploading', progress: 38, object_id: prepared.object_id || '' });
-      await uploadStorageObject(prepared, bytes, contentType);
+      await uploadStorageObject(prepared, bytes, contentType, ctx?.options);
+      ctx?.assertCurrent();
       stage = 'completing secure storage';
       this.patchFileUploadItem(id, { status: 'completing', progress: 76 });
+      const digest = await sha256HexForBytes(bytes);
+      ctx?.assertCurrent();
       await completeStorageObject(prepared.object_id, {
         size_bytes: bytes.byteLength,
-        sha256_hex: await sha256HexForBytes(bytes),
-      });
+        sha256_hex: digest,
+      }, ctx?.options);
+      ctx?.assertCurrent();
 
       const latest = (this.fileUploadItems || []).find((item) => item.id === id) || initial;
       const scopeId = normalizeString(latest.scope_id) || this.defaultFileUploadScopeId;
@@ -881,7 +915,9 @@ export const filesManagerMixin = {
         pg_thread_id: threadId || null,
         folder_id: folderId || null,
       });
+      ctx?.assertCurrent();
       await upsertDocument(acceptedFile);
+      ctx?.assertCurrent();
       if (typeof this.patchDocumentLocal === 'function') this.patchDocumentLocal(acceptedFile);
       this.patchFileUploadItem(id, {
         status: 'done',
@@ -1276,6 +1312,12 @@ export const filesManagerMixin = {
     const objectId = normalizeString(row.object_id);
     if (!objectId) return;
     try {
+      if (Number(row.size_bytes || row.content_size_bytes) > 8388608) {
+        const source = streamingSource(this, row, this.getFilePreviewBackendUrl(row));
+        try { await source.save(row.name || objectId); }
+        finally { source.close(); }
+        return true;
+      }
       await this.downloadStorageObjectAsFile(objectId, row.name || objectId, row.kind || 'file', { backendUrl: this.getFilePreviewBackendUrl(row) });
     } catch (error) {
       this.error = error?.message || 'Could not download file.';
@@ -1636,6 +1678,17 @@ export const filesManagerMixin = {
     return backendUrl;
   },
 
+  openTransferAttachment(message, attachment, event) {
+    if (!(attachment.size_bytes > 8388608)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    return this.openFilePreview({
+      object_id: attachment.storage_object_id, name: attachment.filename, size_bytes: attachment.size_bytes,
+      channel_id: message.channel_id || message.pg_channel_id, workspace_id: message.pg_workspace_id || message.workspace_id,
+      content_type: attachment.content_type, backend_url: message.pg_backend_url,
+    }, event.currentTarget);
+  },
+
   async openFilePreview(row = {}, trigger = null) {
     const objectId = normalizeString(row.object_id || row.pg_storage_object_id);
     this.closeChatImagePreview({ restoreFocus: false });
@@ -1649,6 +1702,11 @@ export const filesManagerMixin = {
       if (!objectId) throw new Error('This file has no storage object.');
       const backendUrl = this.getFilePreviewBackendUrl(row);
       this.chatImagePreviewModal.backendUrl = backendUrl;
+      if (Number(row.size_bytes || row.content_size_bytes) > 8388608) {
+        const stream = streamingSource(this, row, backendUrl);
+        this.chatImagePreviewModal = { ...this.chatImagePreviewModal, stream, loading: false };
+        return;
+      }
       const blob = await downloadStorageObjectBlob(objectId, { backendUrl });
       if (this.filePreviewRequestId !== requestId || !this.chatImagePreviewModal.open) return;
       if (!(blob instanceof Blob) || !blob.size) throw new Error('No file data returned.');
@@ -1669,6 +1727,10 @@ export const filesManagerMixin = {
     const requestId = this.filePreviewRequestId;
     preview.downloading = true;
     try {
+      if (preview.stream) {
+        await preview.stream.save(preview.filename);
+        return;
+      }
       await this.downloadStorageObjectAsFile(preview.objectId, preview.filename, preview.kind, {
         backendUrl: preview.backendUrl, blob: this.filePreviewBlob, throwOnError: true,
       });

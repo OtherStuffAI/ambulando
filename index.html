@@ -136,6 +136,32 @@
   <title>Ambulando</title>
 </head>
 <body x-data x-init="$store.chat.init()" x-cloak>
+  <aside class="transfer-panel" aria-label="Transfers" x-show="$store.transfers.rows.length" @keydown.escape="$store.transfers.open = false">
+    <button type="button" class="btn-primary" :aria-expanded="$store.transfers.open" @click="$store.transfers.open = !$store.transfers.open" x-text="'Transfers · ' + $store.transfers.rows.length"></button>
+    <section x-show="$store.transfers.open">
+      <strong x-text="$store.transfers.summary($store.transfers.rows)"></strong>
+      <p>Keep this tab open. After reopening you may need to choose the original file again.</p>
+      <template x-for="row in $store.transfers.rows" :key="row.id">
+        <article>
+          <strong x-text="row.name"></strong>
+          <p x-show="row.recording">Recording saved on this device. Attach the voice note and send it to request transcription.</p>
+          <button type="button" class="btn-secondary" x-show="row.recording" @click="$store.transfers.action(row.id, 'Save recording')">Save recording</button>
+          <div x-text="row.state + (row.error ? ' · ' + row.error : '')"></div>
+          <label x-show="($store.transfers.wifiSupported || row.wifi) && !['Done','Ready','Check Files'].includes(row.state)">
+            <input type="checkbox" :checked="row.wifi" @change="$store.transfers.action(row.id, 'Wi-Fi')"> Wi-Fi only
+          </label>
+          <progress :aria-label="row.name" :max="row.size" :value="row.bytes"></progress>
+          <small x-text="$store.transfers.summary([row])"></small>
+          <div>
+            <template x-for="command in $store.transfers.controls(row)" :key="command">
+              <button type="button" class="btn-secondary" @click="$store.transfers.action(row.id, command)" x-text="command"></button>
+            </template>
+            <input type="file" aria-label="Choose original file" x-show="['Choose original file','Failed'].includes(row.state)" @change="if ($event.target.files[0]) $store.transfers.action(row.id, 'Retry', $event.target.files[0]); $event.target.value = ''">
+          </div>
+        </article>
+      </template>
+    </section>
+  </aside>
   <template x-if="$store.chat.scopeDeleteConfirmation">
     <div
       class="modal-overlay scope-delete-confirm-overlay"
@@ -176,6 +202,9 @@
       <p class="file-preview-filename" x-show="$store.chat.chatImagePreviewModal.filename" x-text="$store.chat.chatImagePreviewModal.filename"></p>
       <p role="status" x-show="$store.chat.chatImagePreviewModal.loading">Loading file…</p>
       <p role="alert" x-show="$store.chat.chatImagePreviewModal.error" x-text="$store.chat.chatImagePreviewModal.error"></p>
+      <template x-if="$store.chat.chatImagePreviewModal.stream?.url">
+        <video controls preload="metadata" playsinline style="max-width:100%;max-height:55vh" :src="$store.chat.chatImagePreviewModal.stream.url" @error="$store.chat.chatImagePreviewModal.error = 'Streaming unavailable. Check access and reload.'"></video>
+      </template>
       <template x-if="$store.chat.chatImagePreviewModal.src"><img :src="$store.chat.chatImagePreviewModal.src" :alt="$store.chat.chatImagePreviewModal.alt" @error="$store.chat.chatImagePreviewModal.error = 'Could not display image. You can still save it locally.'" /></template>
       <p class="chat-image-preview-draft-status" x-show="$store.chat.chatImagePreviewDraft()" x-text="$store.chat.chatImagePreviewDraft()?.status === 'uploading' ? 'Uploading attachment…' : $store.chat.chatImagePreviewDraft()?.status === 'error' ? 'Upload failed' : 'Ready to send'"></p>
       <div class="chat-image-preview-draft-actions" x-show="$store.chat.chatImagePreviewDraft()">
@@ -4563,7 +4592,7 @@
 
                       <div class="chat-file-attachment-list" x-show="$store.chat.standaloneChatFileAttachments(msg).length > 0">
                         <template x-for="attachment in $store.chat.standaloneChatFileAttachments(msg)" :key="attachment.storage_object_id">
-                          <div class="chat-file-attachment"><div x-stable-html="$store.chat.renderMarkdown($store.chat.chatAttachmentMarkdown(attachment))"></div><span x-text="[attachment.content_type, $store.chat.formatAttachmentSize(attachment.size_bytes)].filter(Boolean).join(' · ')"></span><button type="button" class="chat-text-attachment-open" x-show="$store.chat.isTextAttachment(attachment)" @click.stop="$store.chat.openSentTextAttachment(msg, attachment)">Open</button></div>
+                          <div class="chat-file-attachment"><div @click="$store.chat.openTransferAttachment(msg, attachment, $event)" x-stable-html="$store.chat.renderMarkdown($store.chat.chatAttachmentMarkdown(attachment))"></div><span x-text="[attachment.content_type, $store.chat.formatAttachmentSize(attachment.size_bytes)].filter(Boolean).join(' · ')"></span><button type="button" class="chat-text-attachment-open" x-show="$store.chat.isTextAttachment(attachment)" @click.stop="$store.chat.openSentTextAttachment(msg, attachment)">Open</button></div>
                         </template>
                       </div>
                     </div>
@@ -4856,7 +4885,7 @@
                       </div>
                       <div class="chat-file-attachment-list" x-show="$store.chat.standaloneChatFileAttachments($store.chat.getThreadParentMessage()).length > 0">
                         <template x-for="attachment in $store.chat.standaloneChatFileAttachments($store.chat.getThreadParentMessage())" :key="attachment.storage_object_id">
-                          <div class="chat-file-attachment"><div x-stable-html="$store.chat.renderMarkdown($store.chat.chatAttachmentMarkdown(attachment))"></div><span x-text="[attachment.content_type, $store.chat.formatAttachmentSize(attachment.size_bytes)].filter(Boolean).join(' · ')"></span><button type="button" class="chat-text-attachment-open" x-show="$store.chat.isTextAttachment(attachment)" @click.stop="$store.chat.openSentTextAttachment($store.chat.getThreadParentMessage(), attachment)">Open</button></div>
+                          <div class="chat-file-attachment"><div @click="$store.chat.openTransferAttachment($store.chat.getThreadParentMessage(), attachment, $event)" x-stable-html="$store.chat.renderMarkdown($store.chat.chatAttachmentMarkdown(attachment))"></div><span x-text="[attachment.content_type, $store.chat.formatAttachmentSize(attachment.size_bytes)].filter(Boolean).join(' · ')"></span><button type="button" class="chat-text-attachment-open" x-show="$store.chat.isTextAttachment(attachment)" @click.stop="$store.chat.openSentTextAttachment($store.chat.getThreadParentMessage(), attachment)">Open</button></div>
                         </template>
                       </div>
                       <div class="audio-attachment-list" x-show="($store.chat.getThreadParentMessage()?.attachments || []).length > 0">
@@ -4964,7 +4993,7 @@
                       </div>
                       <div class="chat-file-attachment-list" x-show="$store.chat.standaloneChatFileAttachments(reply).length > 0">
                         <template x-for="attachment in $store.chat.standaloneChatFileAttachments(reply)" :key="attachment.storage_object_id">
-                          <div class="chat-file-attachment"><div x-stable-html="$store.chat.renderMarkdown($store.chat.chatAttachmentMarkdown(attachment))"></div><span x-text="[attachment.content_type, $store.chat.formatAttachmentSize(attachment.size_bytes)].filter(Boolean).join(' · ')"></span><button type="button" class="chat-text-attachment-open" x-show="$store.chat.isTextAttachment(attachment)" @click.stop="$store.chat.openSentTextAttachment(reply, attachment)">Open</button></div>
+                          <div class="chat-file-attachment"><div @click="$store.chat.openTransferAttachment(reply, attachment, $event)" x-stable-html="$store.chat.renderMarkdown($store.chat.chatAttachmentMarkdown(attachment))"></div><span x-text="[attachment.content_type, $store.chat.formatAttachmentSize(attachment.size_bytes)].filter(Boolean).join(' · ')"></span><button type="button" class="chat-text-attachment-open" x-show="$store.chat.isTextAttachment(attachment)" @click.stop="$store.chat.openSentTextAttachment(reply, attachment)">Open</button></div>
                         </template>
                       </div>
                       <div class="audio-attachment-list" x-show="$store.chat.getAudioAttachmentsForRecord(reply).length > 0">
@@ -5103,7 +5132,7 @@
                       <button type="button" role="menuitem" @click="$store.chat.openAgentActivityDetails('thread'); open = false">Working history &amp; diagnostics</button>
                       <label class="chat-composer-file-action" role="menuitem">
                         <span>Attach photo or file</span>
-                        <input type="file" :disabled="!$store.chat.canComposeInThreadDestination || $store.chat.isEditingMessage('thread')" multiple aria-label="Choose photos or files to attach to reply" @change="$store.chat.handleChatAttachmentSelection($event, 'thread'); open = false" />
+                        <input type="file" :disabled="!$store.chat.canComposeInThreadDestination || $store.chat.isEditingMessage('thread')" multiple aria-label="Choose photos or files to attach to reply" @click="if (window.showOpenFilePicker) { $event.preventDefault(); $store.transfers.pick($el, 'thread'); open = false }" @change="$store.chat.handleChatAttachmentSelection($event, 'thread'); open = false" />
                       </label>
                       <button type="button" role="menuitem" :disabled="!$store.chat.canComposeInThreadDestination || $store.chat.isEditingMessage('thread')" @click="$store.chat.openAudioRecorder('thread'); open = false">Record Audio</button>
                       <button type="button" role="menuitem" x-show="!$store.chat.deckThreadComposerOpen" @click="$store.chat.startThreadHangCall(); open = false" :disabled="!$store.chat.canComposeInThreadDestination || $store.chat.threadHangCallSending" x-text="$store.chat.threadHangCallSending ? 'Starting Hang call…' : 'Start Hang call'"></button>
@@ -6987,11 +7016,11 @@
                   class="files-upload-dropzone"
                   @dragover.prevent
                   @drop.prevent="$store.chat.handleFilesPageDrop($event)"
-                  @click="$refs.filesUploadInput.click()"
+                  @click="$store.transfers.pick($refs.filesUploadInput)"
                   role="button"
                   tabindex="0"
-                  @keydown.enter.prevent="$refs.filesUploadInput.click()"
-                  @keydown.space.prevent="$refs.filesUploadInput.click()"
+                  @keydown.enter.prevent="$store.transfers.pick($refs.filesUploadInput)"
+                  @keydown.space.prevent="$store.transfers.pick($refs.filesUploadInput)"
                 >
                   <div class="files-upload-drop-icon" aria-hidden="true">+</div>
                   <div>
@@ -11628,6 +11657,7 @@
             <template x-if="$store.chat.audioRecorderError">
               <p class="error-text" role="alert" x-text="$store.chat.audioRecorderError"></p>
             </template>
+            <a x-show="$store.chat.audioRecorderPreviewUrl" :href="$store.chat.audioRecorderPreviewUrl" download="recording">Save recording locally</a>
             <template x-if="$store.chat.audioRecorderPreviewUrl">
               <audio class="audio-recorder-preview" :src="$store.chat.audioRecorderPreviewUrl" controls></audio>
             </template>

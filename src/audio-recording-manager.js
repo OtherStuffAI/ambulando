@@ -1,3 +1,4 @@
+import { streamingSource } from './transfers/media.js';
 /**
  * Audio recording and playback management methods extracted from app.js.
  *
@@ -37,6 +38,7 @@ import {
 let activeAudio = null;
 let activeAudioModal = null;
 let activeAudioObjectUrl = '';
+let activeAudioStream = null;
 
 function formatPlaybackTime(seconds) {
   if (!Number.isFinite(seconds) || seconds <= 0) return '0:00';
@@ -96,6 +98,8 @@ function stopAudioPlayback() {
     }
   }
   activeAudio = null;
+  activeAudioStream?.close();
+  activeAudioStream = null;
   removeAudioPlaybackModal();
   revokeActiveAudioUrl();
 }
@@ -312,6 +316,8 @@ export const audioRecordingManagerMixin = {
   async openAudioRecorder(context) {
     if (this.showAudioRecorderModal) return;
     this.audioRecorderContext = context;
+    this._recordingDestination = this.getChatComposerDraftKey?.(context === 'thread' ? 'thread' : 'message');
+    this._recordingWorkspace = this.captureStorageUploadContext?.();
     this.audioRecorderState = 'idle';
     this.audioRecorderError = null;
     this.audioRecorderDurationSeconds = 0;
@@ -413,7 +419,7 @@ export const audioRecordingManagerMixin = {
         this.audioRecorderStatusLabel = 'Recording interrupted.';
         this.audioRecorderError = 'Recording interrupted. Stop to keep the captured audio.';
       };
-      recorder.start();
+      recorder.start(5000);
       this.audioRecorderState = 'recording';
       this.audioRecorderStatusLabel = 'Recording…';
       this.audioRecorderDurationSeconds = 0;
@@ -531,6 +537,26 @@ export const audioRecordingManagerMixin = {
 
     try {
       const pgMode = isTowerPgBackendMode();
+      this._recordingWorkspace?.assertCurrent();
+      if (this._audioRecorderBlob.size > 8388608) {
+        const context = this.audioRecorderContext === 'thread' ? 'thread' : 'message';
+        if (!pgMode || !['thread','chat'].includes(this.audioRecorderContext) || !this._recordingDestination
+          || this._recordingDestination !== this.getChatComposerDraftKey(context)) {
+          throw new Error('Large recording uploads are unavailable here. Save a local copy before closing.');
+        }
+        const type = this._audioRecorderBlob.type.split(';')[0] || 'audio/webm';
+        const extension = type === 'audio/mp4' ? 'm4a' : type === 'audio/ogg' ? 'ogg' : 'webm';
+        const title = (this.audioRecorderTitle || 'Recording').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0,100);
+        const file = new File([this._audioRecorderBlob], title + '.' + extension, { type });
+        const channel = context === 'thread'
+          ? (this.deckThreadComposerOpen ? this.deckThreadComposerChannelId : this.activeThreadChannelId)
+          : this.selectedChannelId;
+        await this.queueTransfer(file, { id: crypto.randomUUID(), kind: 'chat', recording: true,
+          key: this._recordingDestination, channel, context, title: this.audioRecorderTitle || 'Voice note',
+          duration: this.audioRecorderDurationSeconds || null });
+        if (this._audioCaptureAttempt === attempt) this.closeAudioRecorder();
+        return;
+      }
       const encrypted = pgMode ? null : await encryptAudioBlob(this._audioRecorderBlob);
       const accessGroupIds = pgMode ? [] : this.getAudioRecorderStorageGroupIds(this.audioRecorderContext);
       if (!pgMode && accessGroupIds == null) {
@@ -733,6 +759,19 @@ export const audioRecordingManagerMixin = {
       return;
     }
     try {
+      if (note.pg_backend && !note.media_encryption?.key_b64 && note.size_bytes > 8388608) {
+        const stream = streamingSource(this, { ...note, object_id: note.storage_object_id,
+          content_type: note.mime_type, audioNoteId: note.record_id }, this.getFilePreviewBackendUrl(note));
+        if (!stream.url) {
+          stream.close();
+          throw new Error('Reload in a browser with service worker support to play this large recording.');
+        }
+        const audio = new Audio(stream.url);
+        startAudioPlayback(audio, '', { title: this.getAudioAttachmentPreview(attachment) });
+        activeAudioStream = stream;
+        await audio.play();
+        return;
+      }
       const encryptedBytes = await downloadStorageObject(note.storage_object_id);
       const blob = note.pg_backend && !note.media_encryption?.key_b64
         ? new Blob([encryptedBytes], { type: note.mime_type || 'audio/webm;codecs=opus' })

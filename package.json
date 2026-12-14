@@ -51,6 +51,7 @@
     "applesauce-relay": "^6.2.1",
     "dexie": "^4.0.10",
     "diff": "^8.0.4",
+    "hash-wasm": "4.12.0",
     "highlight.js": "^11.11.1",
     "marked": "^17.0.4",
     "nostr-tools": "^2.17.0",

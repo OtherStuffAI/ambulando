@@ -6137,6 +6137,21 @@
       "notes": [
         "Opening the thread attachment list focuses its heading. Close and Escape return focus to the Artefacts icon, while navigation prevents delayed focus from moving to another conversation."
       ]
+    },
+    {
+      "buildNumber": 2792,
+      "label": "Resumable file transfers",
+      "notes": [
+        "On supported channels, track large Files and chat uploads in Transfers. Pause, retry or cancel individual files. After reopening the browser, choose the original file if prompted.",
+        "Supported browsers can save large transfers directly to disk and seek through audio and video."
+      ]
+    },
+    {
+      "buildNumber": 2793,
+      "label": "Large voice notes",
+      "notes": [
+        "After stopping a large chat recording, save a local copy from Transfers or attach it as a voice note. Sending the note requests transcription on supported channels."
+      ]
     }
   ]
 }

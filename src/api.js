@@ -3111,3 +3111,22 @@ export async function executeInboxRequest(request, { baseUrl = _baseUrl, appNpub
   const response = await signedTowerPgFetch(request.path, { method: request.method, ...(request.body !== null ? { body: request.body } : {}), rawBody: true, readProfile: version, baseUrl, appNpub, signal, beforeRequest });
   return { status: response.status, body: await response.json() };
 }
+
+// Transfer requests are signed for the selected workspace only. Provider PUTs
+// never enter this transport or its diagnostic path.
+export async function requestTransfer(path, ctx, { method = 'GET', body, range, signal } = {}) {
+  ctx.assertCurrent();
+  signal.throwIfAborted();
+  if (getTowerTransport(ctx.options.baseUrl).mode === 'fips') throw new Error('Direct transfers unavailable on this transport.');
+  const identity = [getActiveSessionNpub(), getActiveWorkspaceKeyNpub()];
+  const url = resolveTowerPgUrl(path, ctx.options.baseUrl);
+  const headers = { Authorization: await createApiAuthHeader(url, method, body ?? null, { freshContent: true }) };
+  if (identity[0] !== getActiveSessionNpub() || identity[1] !== getActiveWorkspaceKeyNpub()) throw new Error('Signing identity changed.');
+  if (ctx.pg) headers['x-flightdeck-pg-app-npub'] = ctx.options.appNpub || FLIGHT_DECK_PG_APP_NPUB;
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (range) headers.Range = range;
+  ctx.assertCurrent();
+  signal.throwIfAborted();
+  return fetch(url, { headers, method, body: JSON.stringify(body), signal,
+    credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer' });
+}

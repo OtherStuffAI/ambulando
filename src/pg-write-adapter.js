@@ -437,7 +437,8 @@ export async function createTowerPgAudioNoteFromLocal(store, audioNote) {
     ...(targetType && targetId ? { target_type: targetType, target_id: targetId } : {}),
     ...(Number.isFinite(durationSeconds) ? { duration_seconds: durationSeconds } : {}),
     size_bytes: audioNote.size_bytes ?? 0,
-    media_encryption: audioNote.media_encryption || {},
+    ...(audioNote.size_bytes > 8388608 && !audioNote.media_encryption
+      ? {} : { media_encryption: audioNote.media_encryption || {} }),
     waveform_preview: audioNote.waveform_preview || [],
     transcript_status: audioNote.transcript_status || 'not_requested',
     ...(transcriptPreview ? { transcript_preview: transcriptPreview } : {}),
