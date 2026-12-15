@@ -38,6 +38,31 @@ Build Ambulando features through supported generic NStack contracts where those 
 - Preserve scroll position when live chat or thread data changes unless the user
   explicitly requests a jump to the latest item.
 
+## Local-first E1 sync requirements for Web
+
+E1 protection must run inside the existing background sync pipeline. Use the
+normal workspace switcher. Selection changes the visible workspace while all
+enabled workspaces continue syncing. Never add a separate encryption UI or
+worker. On any device, signing in with the same identity must let normal NStack
+sync automatically discover and verify key grants without an Android transfer.
+
+- Scope grants, keys, records, cursors and queued work to the NStack server,
+  account and workspace. Use the operation's scope even after a switch.
+- On pull, verify and decrypt protected records in background sync before
+  writing ordinary readable application rows to the existing Dexie store.
+  Web does not require SQLite. Preserve standard records and their wire format.
+- Render, navigate, search and filter only from local state through the usual
+  observation path. UI interactions must never wait for crypto or network sync.
+- Commit each local edit and its durable outbox entry in one transaction,
+  including offline. Before every protected send or retry, background sync must
+  check the scoped grant, encrypt protected fields and sign the outgoing payload.
+  Fail closed if keys are unavailable or verification fails. Keep affected work
+  pending, never expose unverified content and never downgrade to plaintext.
+- Require drift tests comparing equivalent readable local records across standard
+  and E1 workspaces, checking both wire formats on initial sends and retries,
+  and covering workspace switches during sync, offline edits, reconnect, missing
+  keys and invalid grants. Verify interoperability against shared E1 test vectors.
+
 ## Build and release
 
 This is a Vite project. Edit root `index.html` and source files, never generated
