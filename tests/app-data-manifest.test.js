@@ -208,17 +208,20 @@ describe('tower validator parity (optional integration)', () => {
       `import { nativeDigest } from ${JSON.stringify(path.join(TOWER, 'src/services/app-db-native.ts'))};`,
       "import fs from 'node:fs';",
       'const out = [];',
-      'for (const file of process.argv.slice(2)) { const a = JSON.parse(fs.readFileSync(file, "utf8")); validateManifest(a.manifest); out.push([a.kind, nativeDigest(a.manifest) === a.checksum]); }',
+      'for (const file of process.argv.slice(2)) { const a = JSON.parse(fs.readFileSync(file, "utf8")); validateManifest(a.manifest); out.push([a.kind, a.manifest.version, nativeDigest(a.manifest) === a.checksum]); }',
       'console.log(JSON.stringify(out));',
     ].join('\n'));
     const env = {
       ...process.env, NSTACK_SETUP_DIRECTORY: '/nonexistent-validator-only', STORAGE_S3_ACCESS_KEY: 'x', STORAGE_S3_SECRET_KEY: 'x', DB_USER: 'x', DB_PASSWORD: 'x',
       DB_HOST: '127.0.0.1', DB_NAME: 'x', DB_PORT: '1', FLIGHT_DECK_PG_APP_NPUB: 'npub1x',
     };
-    const files = fs.readdirSync(generatedDir).filter(f => f.endsWith('.json')).map(f => path.join(generatedDir, f));
+    const files = fs.readdirSync(generatedDir).filter(f => f.endsWith('.json')).sort().map(f => path.join(generatedDir, f));
     const result = spawnSync('bun', [script, ...files], { cwd: TOWER, env, encoding: 'utf8' });
     fs.rmSync(root, { recursive: true, force: true });
     expect(result.stderr).toBe('');
-    expect(JSON.parse(result.stdout.trim())).toEqual([['candidate', true], ['release', true]]);
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout.trim())).toEqual([
+      ['candidate', 1, true], ['release', 1, true], ['release', 2, true], ['release', 3, true],
+    ]);
   });
 });

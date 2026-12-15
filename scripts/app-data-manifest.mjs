@@ -1,13 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { manifestArtefact } from '../src/app-data/compile.js';
+import { manifestArtefact, routinesRelease } from '../src/app-data/compile.js';
 
 // Writes (or with --check verifies) the generated App Data manifest artefacts.
 // The declarations in src/app-data are the source of truth; the JSON is what
 // provisioning and native clients read.
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const outputs = {
+  'src/app-data/generated/ambulando-app-data.release.v5.4.json': routinesRelease(),
   'src/app-data/generated/ambulando-app-data.release.v5.2.json': manifestArtefact(),
   'src/app-data/generated/ambulando-app-data.candidate.v5.2.json': manifestArtefact({ candidate: true }),
 };

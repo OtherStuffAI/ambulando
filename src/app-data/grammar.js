@@ -1,3 +1,4 @@
+import Ajv from 'ajv';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
 
@@ -9,13 +10,16 @@ import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
 //
 // Profiles:
 //   v5    first committed contract, tower 3b4ca5d (file.read/file.write verbs only)
-//   v5.2  current backend, tower 76e9762 (committed, pushed): channel permission aliases,
+//   v5.2  historical backend, tower 76e9762 (committed, pushed): channel permission aliases,
 //         actor key_scope, actor->actor foreign keys, atomic batch, declarative column
 //         rules, owner_or_grant (named delegation or app-owned grants table),
 //         provenance-preserving release import and read-only /capabilities.
 // There is deliberately no open-JSON profile: free-form metadata travels as
 // lossless bounded opaque text (see declarations.js), never as weakened JSON.
 export const APP_DATA_CONTRACT = Object.freeze({ id: 'app-data-v5', source: '76e9762', profile: 'v5.2' });
+
+export const ROUTINES_CONTRACT = Object.freeze({ id: 'app-data-v5', source: '177f009', profile: 'v5.4' });
+const current = profile => profile === ROUTINES_CONTRACT.profile;
 
 export const SYSTEM_COLUMNS = Object.freeze(['workspace_id', 'row_version', 'created_at', 'updated_at',
   'created_by_actor_id', 'updated_by_actor_id', 'deleted_at', 'container_id']);
@@ -34,7 +38,13 @@ const IDENT = /^[a-z][a-z0-9_]{0,62}$/;
 const READ_ALIASES = ['channel.read', 'task.read', 'doc.read', 'file.read', 'audio_note.read'];
 const WRITE_ALIASES = ['channel.write', 'task.create', 'task.update', 'task.comment', 'comment.create', 'doc.write', 'file.write', 'audio_note.write'];
 export const VERB_ALIASES = Object.freeze({
+  'v5.4': Object.freeze({
+    read: [...READ_ALIASES, 'resource.read'],
+    write: [...WRITE_ALIASES, 'resource.write'],
+    manage: ['resource.manage'],
+  }),
   v5: Object.freeze({ read: ['file.read'], write: ['file.write'] }),
+  'v5.3': Object.freeze({ read: READ_ALIASES, write: WRITE_ALIASES }),
   'v5.2': Object.freeze({ read: READ_ALIASES, write: WRITE_ALIASES }),
 });
 // Closed registry of existing owner-to-actor delegation sources (engine-side, read only).
@@ -74,6 +84,12 @@ function closedSchema(schema, profile, depth = 0) {
     if (!Number.isSafeInteger(schema.maxItems) || schema.maxItems < 0 || schema.maxItems > 1000 || !schema.items) fail('unbounded_json_array');
     closedSchema(schema.items, profile, depth + 1);
   }
+  if (current(profile)) compileSchema(schema);
+}
+
+function compileSchema(schema) {
+  try { return new Ajv({ strict: true }).compile(schema); }
+  catch { fail('bad_json_schema'); }
 }
 
 // Minimal evaluator for the closed schema subset above (no external validator).
@@ -141,10 +157,12 @@ function validateRules(table, column, def, profile) {
 
 export function validateManifest(manifest, { profile = 'v5' } = {}) {
   const aliases = VERB_ALIASES[profile];
-  if (!aliases) fail('unknown_profile', profile);
-  const allAliases = [...aliases.read, ...aliases.write];
-  exactKeys(manifest, ['version', 'app_slug', 'verbs', 'tables'], 'bad_manifest');
+  if (!Object.hasOwn(VERB_ALIASES, profile)) fail('unknown_profile', profile);
+  const allAliases = [...aliases.read, ...aliases.write, ...(aliases.manage ?? [])];
+  exactKeys(manifest, ['version', 'app_slug', 'verbs', 'tables', ...(current(profile) || profile === 'v5.3' ? ['legacy_read_version'] : [])], 'bad_manifest');
   if (!Number.isSafeInteger(manifest.version) || manifest.version < 1 || !/^[a-z][a-z0-9_]{0,31}$/.test(manifest.app_slug)) fail('bad_manifest');
+  const legacy = manifest.legacy_read_version;
+  if (legacy !== undefined && (!Number.isSafeInteger(legacy) || legacy < 1 || legacy >= manifest.version)) fail('bad_read_profile');
   exactKeys(manifest.verbs, Object.keys(manifest.verbs || {}), 'bad_manifest');
   if (Object.keys(manifest.verbs).length > 64) fail('too_many_verbs');
   for (const [verb, alias] of Object.entries(manifest.verbs)) {
@@ -158,8 +176,14 @@ export function validateManifest(manifest, { profile = 'v5' } = {}) {
 }
 
 function validateTable(manifest, name, table, profile) {
-  if (!IDENT.test(name)) fail('bad_identifier', name);
-  exactKeys(table, supportsKeyScope(profile) ? TABLE_KEYS : TABLE_KEYS.filter(k => k !== 'key_scope'), 'bad_table');
+  if (name === 'schema_migrations' || !IDENT.test(name)) fail('bad_identifier', name);
+  exactKeys(table, current(profile) ? [...TABLE_KEYS, 'resource_key', 'edit_session_required', 'revision_history', 'signed_envelopes']
+    : supportsKeyScope(profile) ? TABLE_KEYS : TABLE_KEYS.filter(k => k !== 'key_scope'), 'bad_table');
+  const { resource_key: resource, edit_session_required: edit, revision_history: history } = table;
+  if (resource !== undefined && (typeof resource !== 'boolean' || resource && (table.policy?.mode !== 'container' || table.columns?.id?.type !== 'uuid'))) fail('bad_resource_key');
+  if (edit !== undefined && (typeof edit !== 'boolean' || edit && (table.profile !== 'MR' || table.key_scope === 'actor'))) fail('bad_edit_session_requirement');
+  if (history !== undefined && (typeof history !== 'boolean' || history && table.profile !== 'MR')) fail('bad_revision_history');
+  validateEnvelopes(table);
   if (!['MR', 'IH'].includes(table.profile)) fail('unsupported_profile', name);
   if (table.key_scope !== undefined && !['global', 'actor'].includes(table.key_scope)) fail('bad_key_scope', name);
   // Actor-keyed ids are unique per owner (PK created_by_actor_id,id): no update_any/delete_any,
@@ -173,7 +197,7 @@ function validateTable(manifest, name, table, profile) {
   const id = table.columns.id;
   if (Object.keys(table.columns).length > 64 - SYSTEM_COLUMNS.length || !id || !['uuid', 'text'].includes(id.type) || id.nullable || 'default' in id) fail('bad_columns', name);
   for (const [column, def] of Object.entries(table.columns)) {
-    if (!IDENT.test(column)) fail('bad_identifier', `${name}.${column}`);
+    if (column === 'schema_migrations' || !IDENT.test(column)) fail('bad_identifier', `${name}.${column}`);
     if (SYSTEM_COLUMNS.includes(column)) fail('reserved_column', `${name}.${column}`);
     exactKeys(def, COLUMN_KEYS, 'bad_column');
     if (!COLUMN_TYPES.includes(def.type)) fail('unsupported_type', `${name}.${column}`);
@@ -185,7 +209,11 @@ function validateTable(manifest, name, table, profile) {
       if (!Number.isSafeInteger(def.max_bytes) || def.max_bytes < 1 || def.max_bytes > 65536) fail('bad_json_bound', `${name}.${column}`);
       closedSchema(def.schema, profile);
     }
-    if ('default' in def) validateValue(def, def.default);
+    if ('default' in def) {
+      if (current(profile) && def.type === 'json' && def.default !== null) {
+        if (utf8Bytes(def.default) > def.max_bytes || !compileSchema(def.schema)(def.default)) fail('bad_json');
+      } else validateValue(def, def.default);
+    }
     validateRules(name, column, def, profile);
   }
   const unique = table.unique || [];
@@ -217,15 +245,19 @@ function validateTable(manifest, name, table, profile) {
     for (const [op, verb] of Object.entries(table.policy)) {
       if (op === 'mode') continue;
       const alias = manifest.verbs[verb];
-      if (!alias || !(op === 'read' ? VERB_ALIASES[profile].read : VERB_ALIASES[profile].write).includes(alias)) fail('bad_policy_verb', `${name}.${op}`);
+      const { read, write, manage = [] } = VERB_ALIASES[profile];
+      if (typeof verb !== 'string' || !(op === 'read' ? read : [...write, ...manage]).includes(alias)) fail('bad_policy_verb', `${name}.${op}`);
     }
-  } else if (table.policy.mode === 'owner_only' && POLICY_KEYS.slice(3).some(op => table.policy[op])) fail('owner_only_takes_no_verbs', name);
+  } else if (!current(profile) && table.policy.mode === 'owner_only' && POLICY_KEYS.slice(3).some(op => table.policy[op])) fail('owner_only_takes_no_verbs', name);
   for (const fk of table.foreign_keys || []) {
-    exactKeys(fk, ['columns', 'table', 'references', 'on_delete'], 'bad_foreign_key');
+    exactKeys(fk, ['columns', 'table', 'references', 'on_delete', ...(current(profile) ? ['same_creator'] : [])], 'bad_foreign_key');
     const target = manifest.tables[fk.table];
+    if (!Array.isArray(fk.columns) || !Array.isArray(fk.references)
+      || fk.same_creator !== undefined && typeof fk.same_creator !== 'boolean'
+      || fk.same_creator && fk.columns.some(c => !table.columns[c]?.immutable)) fail('bad_foreign_key', name);
     if (fk.on_delete !== 'restrict' || fk.columns?.length !== 1 || fk.references?.length !== 1 || fk.references[0] !== 'id' || !target
       || !table.columns[fk.columns[0]] || table.columns[fk.columns[0]].type !== target.columns.id.type) fail('bad_foreign_key', name);
-    if (target.policy.mode !== table.policy.mode) fail('foreign_key_policy_mismatch', name);
+    if (!current(profile) && target.policy.mode !== table.policy.mode) fail('foreign_key_policy_mismatch', name);
   }
 }
 
@@ -237,7 +269,10 @@ export function assertAdditive(previous, next) {
   for (const [verb, alias] of Object.entries(previous.verbs)) if (next.verbs[verb] !== alias) fail('non_additive');
   for (const [name, table] of Object.entries(previous.tables)) {
     const after = next.tables[name];
-    if (!after || table.profile !== after.profile || (table.key_scope ?? 'global') !== (after.key_scope ?? 'global') || checksum(table.policy) !== checksum(after.policy)
+    if (!after || table.edit_session_required && !after.edit_session_required
+      || Boolean(table.resource_key) !== Boolean(after.resource_key)
+      || checksum(table.signed_envelopes ?? []) !== checksum(after.signed_envelopes ?? [])
+      || table.revision_history && !after.revision_history || table.profile !== after.profile || (table.key_scope ?? 'global') !== (after.key_scope ?? 'global') || checksum(table.policy) !== checksum(after.policy)
       || checksum(table.unique || []) !== checksum(after.unique || []) || checksum(table.foreign_keys || []) !== checksum(after.foreign_keys || [])) fail('non_additive', name);
     for (const index of table.indexes) if (!after.indexes.some(i => checksum(i) === checksum(index))) fail('non_additive', name);
     for (const [column, def] of Object.entries(table.columns)) {
@@ -247,5 +282,39 @@ export function assertAdditive(previous, next) {
         || (def.enum && (!now.enum || def.enum.some(e => !now.enum.includes(e)))) || (!def.enum && now.enum)) fail('non_additive', `${name}.${column}`);
     }
     for (const [column, def] of Object.entries(after.columns)) if (!table.columns[column] && !def.nullable && !('default' in def)) fail('new_column_needs_default', `${name}.${column}`);
+  }
+}
+
+function validateEnvelopes(table) {
+  const rules = table.signed_envelopes;
+  if (rules === undefined) return;
+  if (!Array.isArray(rules) || !rules.length || rules.length > 4) fail('bad_signed_envelopes');
+  const used = new Set();
+  for (const rule of rules) {
+    exactKeys(rule, ['event_column', 'kind', 'content_column', 'tags'], 'bad_signed_envelopes');
+    if (!Number.isInteger(rule.kind) || rule.kind < 0 || rule.kind > 65535 || used.has(rule.event_column)) fail('bad_signed_envelopes');
+    used.add(rule.event_column);
+    const pair = [rule.event_column, rule.content_column].map(name => table.columns?.[name]);
+    if (rule.event_column === rule.content_column || pair.some(c => c?.type !== 'text' || c.nullable || c.server)) fail('bad_signed_envelope_columns');
+    const invalid = 'bad_signed_envelope_tags';
+    const names = Object.keys(rule.tags ?? {});
+    exactKeys(rule.tags, names, invalid);
+    if (names.length < 3 || names.length > 16) fail(invalid);
+    const contexts = new Set();
+    const required = ['workspace_id', 'app_npub', 'record_id'];
+    for (const [name, binding] of Object.entries(rule.tags)) {
+      exactKeys(binding, ['column', 'literal', 'context'], invalid);
+      if (!/^[a-z][a-z0-9_]{0,63}$/.test(name) || Object.keys(binding).length !== 1) fail(invalid);
+      if ('column' in binding) {
+        const c = table.columns?.[binding.column];
+        if (!['uuid', 'text', 'int', 'bigint', 'bool'].includes(c?.type) || c.nullable || c.server || c.type === 'text' && c.max_len > 1024) fail(invalid);
+      } else if ('literal' in binding) {
+        if (typeof binding.literal !== 'string' || binding.literal.length > 128 || binding.literal.includes('\0')) fail(invalid);
+      } else {
+        if (!required.includes(binding.context) && !(binding.context === 'resource_id' && table.policy?.mode === 'container')) fail(invalid);
+        contexts.add(binding.context);
+      }
+    }
+    if (!required.every(key => contexts.has(key))) fail('signed_envelope_scope_required');
   }
 }
