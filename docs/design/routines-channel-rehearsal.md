@@ -67,7 +67,7 @@ label cannot be used in wire capabilities or an approval.
 
 | Client | Exact storage 5 | Minimum change for the successor |
 | --- | --- | --- |
-| Web | Generic Inbox read 2 is held. Production allows storage 2 and provider 3 only. No typed 3 or 5 route in this adapter. | Review storage 5 and the final successor independently. Extend discovery and frozen retry edges together. Injecting a pair allows same-pair replay but leaves 2→5 and 5→successor held. |
+| Web | Generic Inbox read 2 is held. Production allows storage 2 and provider 3 only. No typed 3 or 5 route in this adapter. | The runtime accepts reviewed fixture pairs through `compatibility` and separate directed `retryEdges` for 2→5 and 5→successor. A pair alone never enables either transition. Review final production pairs and edges independently. |
 | Android | `InboxProfiles` allows read 2 on 2, provider or typed 3, 4 and 5. Typed Inbox resolves 5 through Chief of Staff’s successor map to 3. Chief of Staff bundles 4 and 5 and selects 5. | Extend generic pairs and both typed resolvers separately from schema confirmation. Keep 3 and 5 as read headers. Fix confirmation and retry defects below. |
 | Mac | Shared `AppDataCompatibility` allows the same read 2 storage identities. `TypedInboxRuntime` supplies the Chief of Staff successor map for 3. Chief of Staff selects 5. | Extend the Swift pair list, Inbox successor map and Chief of Staff read resolution. Verify Mac queue recovery. |
 | iPhone | Same shared Swift path when both packages are included. | Apply shared changes and independently verify target resources, workspace switches and offline reconnect on iPhone. |
@@ -93,10 +93,23 @@ Android `GenericInboxWrites` re-verifies the saved profile and Swift
 `AppDataWrites` suspends a frozen plan on a header change. Neither guard
 alone proves a typed correction can survive a lost reply.
 
-The script runs Sol’s real generic negotiation and attempt guards. Its typed
-requests and cross-storage retries are a reference model using opaque bodies.
-It checks scope, generation, bindings, mutation ID, header and exact bytes.
-It does not exercise native binaries, persistence, HTTP or receipt lookup.
+The script uses Sol’s runtime admission and frozen request checks with
+consumer-specific bindings for reads 2, 3 and 5. Typed bodies are opaque.
+Run `bun run test tests/inbox-read2-storage3.test.js` for the generic sync
+path through fake IndexedDB, including a lost reply, close/reopen, reconnect,
+scope mismatch and two separately reviewed edges. The offline Playwright
+spec `tests/e2e/inbox-read2-storage3.spec.cjs` bundles current sync source
+into the existing built shell and verifies the five-to-draft retry across
+a browser reload. It intercepts requests locally. With an existing dist,
+set PLAYWRIGHT_BASE_URL to a loopback origin to skip starting a server.
+
+Discovery and selected
+capabilities must describe the same storage. A generation change cancels
+in-flight work but does not invalidate a scoped request after restart.
+Pre-fingerprint attempts rely on the original Dexie partition and matching
+command, plan and request. No typed UI, native binary, HTTP or receipt
+lookup is exercised by these checks.
+
 Before signing, verify inventory and final digests, then prove each client
 retains pending work across restart, disconnect and workspace switches.
 Replay only reviewed forward edges with the original origin, account, app,

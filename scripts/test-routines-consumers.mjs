@@ -1,11 +1,10 @@
 // Offline contract vectors. No service, database, signing or release generation.
 import assert from 'node:assert/strict';
-import { isDeepStrictEqual } from 'node:util';
 import { resolve } from 'node:path';
 import { nip19 } from 'nostr-tools';
 import { checksum } from '../src/app-data/grammar.js';
 import { channelRoutinesDeclaration } from '../src/app-data/routines-channel.js';
-import { inboxRequest, planInboxReadProfile, verifyInboxCapabilities, verifyInboxAttemptCompatibility,
+import { freezeInboxRequest, inboxRequest, planInboxReadProfile, verifyInboxCapabilities, verifyInboxAttemptCompatibility,
   INBOX_COMPATIBILITY, INBOX_TABLES } from '../src/app-data/inbox-protocol.js';
 import legacy from '../src/app-data/generated/ambulando-app-data.release.v5.2.json' with { type: 'json' };
 import generic from '../src/app-data/generated/ambulando-app-data.release.v5.3.json' with { type: 'json' };
@@ -29,7 +28,7 @@ assert.ok(!('version' in draft));
 // Fingerprint of the unnumbered declaration only. Never a wire manifest pin.
 assert.equal(checksum(draft), 'e3aa91d3a329a512e8240c557cd47c77988cb6134f01a5e99b45e809f2b890db');
 const header = 'x-nstack-app-data-manifest-version';
-const scope = { origin: 'https://offline.invalid', account: 'alice', appNpub,
+const scope = { baseUrl: 'https://offline.invalid', actorId: 'alice', appNpub,
   workspaceId: '11111111-1111-4111-8111-111111111111' };
 const pin = manifest => ({ version: manifest.version, sha256: digest(manifest) });
 const pair = (read, storage) => ({
@@ -46,25 +45,20 @@ function response(read, storage) {
       policy_mode: t.policy.mode, binding: { state: 'active', verified: true } })) };
 }
 
-// Reference consumer for typed clients. The draft label is local to this model.
+// Use the same runtime guards for each consumer's own projection. Never
+// combine different consumer headers into a single discovery preference list.
 function admit(read, storage, caps) {
-  assert.ok(storage === five || storage === draft);
+  const expected = pair(read, storage);
+  const selected = planInboxReadProfile(response(legacy.manifest, storage), [expected]);
+  verifyInboxCapabilities(caps, [selected], response(read, storage).tables);
   verifyReadProfile(read, storage);
   if (storage === five) requireReadPair(caps, 'ambulando', pin(read), pin(five));
-  const expected = response(read, storage);
-  for (const key of Object.keys(expected).filter(k => k !== 'tables')) assert.deepEqual(caps[key], expected[key]);
-  for (const table of expected.tables) assert.deepEqual(caps.tables.find(t => t.name === table.name), table);
 }
 function replay(saved, current, read, storage, caps) {
-  assert.deepEqual(saved.scope, current.scope);
   assert.equal(caps.generation, current.generation);
   admit(read, storage, caps);
-  const prior = saved.profile;
-  assert.ok([five, storage].some(s => isDeepStrictEqual(pair(read, s), prior)));
-  assert.equal(saved.request.headers[header], prior.readVersion);
-  assert.equal(JSON.parse(saved.request.body).client_mutation_id, saved.id);
-  assert.ok(saved.request.path.startsWith(inboxRequest(current.scope, '').path));
-  assert.equal(checksum(saved.request), saved.requestDigest);
+  const from = pair(read, five), to = pair(read, storage);
+  verifyInboxAttemptCompatibility(saved, to, [from, to], [[from, to]], current.scope);
   return saved.request;
 }
 
@@ -86,13 +80,16 @@ for (const [release, table] of [[generic, INBOX_TABLES[0]], [inbox, 'capture_ite
     // Opaque mutation envelope for byte preservation, never submitted as valid row data.
     const request = inboxRequest({ ...scope, readProfile: profile }, 'tables/' + table + '/rows/item', 'POST',
       { client_mutation_id: id, expected_row_version: '0', data: { text: 'café' } });
-    const saved = { scope, profile: pair(read, release === unsafe ? read : five), id, request, requestDigest: checksum(request) };
+    const saved = freezeInboxRequest(scope, pair(read, release === unsafe ? read : five), id, request);
     const bytes = JSON.stringify(saved);
     const retry = (attempt = JSON.parse(bytes), context = current, result = caps) =>
       replay(attempt, context, read, storage, result);
     if (release === unsafe) {
-      assert.throws(() => admit(read, storage, caps), /unsafe_read_profile/);
-      assert.throws(() => retry(), /unsafe_read_profile/);
+      assert.throws(() => verifyReadProfile(read, storage), /unsafe_read_profile/);
+      assert.throws(() => admit(read, storage, caps), /inbox_storage_held/);
+      assert.throws(() => verifyInboxCapabilities(caps, [profile]), /inbox_profile_mismatch/);
+      assert.throws(() => verifyInboxAttemptCompatibility(saved, profile, [saved.profile, profile], [[saved.profile, profile]], scope));
+      assert.throws(() => retry(), /inbox_storage_held/);
       continue;
     }
     const replayed = retry();
@@ -101,7 +98,7 @@ for (const [release, table] of [[generic, INBOX_TABLES[0]], [inbox, 'capture_ite
     const receipt = req => digest([scope.workspaceId, appNpub, 'insert', table, 'item', JSON.parse(req.body)]);
     assert.equal(receipt(replayed), receipt(request));
     assert.notEqual(receipt(replayed), receipt({ ...request, body: request.body.replace('café', 'changed') }));
-    const same = { ...saved, profile };
+    const same = freezeInboxRequest(scope, profile, id, request);
     assert.deepEqual(retry(same), request);
     assert.equal(JSON.stringify(saved), bytes);
     for (const key of Object.keys(scope))
@@ -115,10 +112,17 @@ for (const [release, table] of [[generic, INBOX_TABLES[0]], [inbox, 'capture_ite
     assert.throws(() => retry(saved, current, unverified));
     assert.throws(() => retry({ ...saved, request: { ...request, body: request.body + ' ' } }));
     const wrongPath = { ...request, path: request.path.replace(scope.workspaceId, 'other') };
-    assert.throws(() => retry({ ...saved, request: wrongPath, requestDigest: checksum(wrongPath) }));
+    assert.throws(() => retry({ ...saved, request: wrongPath, requestDigest: freezeInboxRequest(scope, saved.profile, id, wrongPath).requestDigest }));
     assert.throws(() => retry({ ...saved, id: 'replanned' }));
     assert.throws(() => retry({ ...saved, profile: pair(unsafe.manifest, five) }));
     assert.throws(() => retry({ ...saved, request: { ...request, headers: { [header]: '4' } } }));
+    assert.throws(() => retry(saved, current, { ...caps, features: [] }));
+    assert.throws(() => retry(saved, current, { ...caps, read_profile: { ...caps.read_profile, selection: 'wrong' } }));
+    if (storage === draft) {
+      const matrix = [saved.profile, profile];
+      assert.throws(() => verifyInboxAttemptCompatibility(saved, profile, matrix, [], scope));
+      assert.throws(() => verifyInboxAttemptCompatibility(same, saved.profile, matrix, [[profile, saved.profile]], scope));
+    }
     if (release === generic) {
       const discovery = response(legacy.manifest, storage);
       const matrix = [saved.profile, profile];
@@ -126,11 +130,10 @@ for (const [release, table] of [[generic, INBOX_TABLES[0]], [inbox, 'capture_ite
       assert.deepEqual(planInboxReadProfile(discovery, matrix), profile);
       assert.ok(verifyInboxCapabilities(caps, matrix));
       assert.throws(() => verifyInboxCapabilities(unverified, matrix));
-      assert.throws(() => verifyInboxAttemptCompatibility(same, profile));
-      assert.ok(verifyInboxAttemptCompatibility(same, profile, matrix));
-      const old = { ...saved, profile: INBOX_COMPATIBILITY[0] };
-      assert.throws(() => verifyInboxAttemptCompatibility(old, profile, [...INBOX_COMPATIBILITY, ...matrix]));
-      if (storage === draft) assert.throws(() => verifyInboxAttemptCompatibility(saved, profile, matrix));
+      assert.throws(() => verifyInboxAttemptCompatibility(same, profile, undefined, [], scope));
+      assert.ok(verifyInboxAttemptCompatibility(same, profile, matrix, [], scope));
+      const old = freezeInboxRequest(scope, INBOX_COMPATIBILITY[0], id, request);
+      assert.throws(() => verifyInboxAttemptCompatibility(old, profile, [...INBOX_COMPATIBILITY, ...matrix], [], scope));
     }
   }
   console.log('read', read.version, release === unsafe ? 'unsafe, held' : 'compatible', 'on five and unnumbered draft');

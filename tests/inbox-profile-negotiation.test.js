@@ -8,12 +8,12 @@ const draft = [
   ...INBOX_COMPATIBILITY,
   { readVersion: '3', readChecksum: draftDigest, storageVersion: '3', storageChecksum: draftDigest },
 ];
-const discovery = (version, checksum) => ({ contract: 'app-data-v5', app_slug: 'ambulando', ready: true,
+const discovery = (version, checksum) => ({ contract: 'app-data-v5', features: ['manifest_read_profiles_v1'], app_slug: 'ambulando', ready: true,
   manifest_version: '1', manifest_sha256: legacy.checksum, storage_manifest_version: version, storage_manifest_sha256: checksum,
-  read_profile: { version: '1', verified: true } });
-const selected = pair => ({ contract: 'app-data-v5', app_slug: 'ambulando', ready: true,
+  read_profile: { selection: 'x-nstack-app-data-manifest-version', version: '1', verified: true } });
+const selected = pair => ({ contract: 'app-data-v5', features: ['manifest_read_profiles_v1'], app_slug: 'ambulando', ready: true,
   manifest_version: pair.readVersion, manifest_sha256: pair.readChecksum, storage_manifest_version: pair.storageVersion, storage_manifest_sha256: pair.storageChecksum,
-  read_profile: { version: pair.readVersion, verified: true }, tables: ['resource_view_states', 'file_resource_view_states'].map(name => ({ name, key_scope: 'actor', policy_mode: 'owner_only', binding: { state: 'active', verified: true } })) });
+  read_profile: { selection: 'x-nstack-app-data-manifest-version', version: pair.readVersion, verified: true }, tables: ['resource_view_states', 'file_resource_view_states'].map(name => ({ name, key_scope: 'actor', policy_mode: 'owner_only', binding: { state: 'active', verified: true } })) });
 it('discovers storage through legacy1 and selects only a supported explicit read/storage pair', () => {
   expect(planInboxReadProfile(discovery('2', INBOX_PROFILE.checksum))).toEqual(INBOX_COMPATIBILITY[0]);
   expect(planInboxReadProfile(discovery('2', INBOX_PROFILE.checksum), draft).readVersion).toBe('2');

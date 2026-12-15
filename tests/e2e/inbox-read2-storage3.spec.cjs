@@ -49,17 +49,18 @@ async function fixture(page, name) {
     const transport = async request => {
       f.requests.push(structuredClone(request));
       if (request.path.endsWith('/capabilities')) {
-        const pair = m.INBOX_COMPATIBILITY[f.profile];
+        const pair = (f.compatibility ?? m.INBOX_COMPATIBILITY)[f.profile];
         const discovery = request.headers['x-nstack-app-data-manifest-version'] === '1';
-        return { status: 200, body: { contract: 'app-data-v5', app_slug: 'ambulando', ready: true,
+        return { status: 200, body: { contract: 'app-data-v5', features: ['manifest_read_profiles_v1'], app_slug: 'ambulando', ready: true,
           manifest_version: discovery ? '1' : pair.readVersion, manifest_sha256: discovery ? m.legacyManifest.checksum : pair.readChecksum,
           storage_manifest_version: pair.storageVersion, storage_manifest_sha256: pair.storageChecksum,
-          read_profile: { version: discovery ? '1' : pair.readVersion, verified: true },
+          read_profile: { selection: 'x-nstack-app-data-manifest-version', version: discovery ? '1' : pair.readVersion, verified: true },
           tables: ['resource_view_states', 'file_resource_view_states'].map(name => ({ name, key_scope: 'actor', policy_mode: 'owner_only', binding: { state: 'active', verified: true } })), ...f.badCaps } };
       }
       if (request.path.endsWith('/sync')) return { status: 200, body: { rows: [], cursor: 'browser-cursor', has_more: false } };
+      if (request.path.endsWith('/file_resource_view_states/query')) return { status: 200, body: { rows: [], has_more: false } };
       if (request.path.endsWith('/query')) return { status: 200, body: { rows: [row], has_more: false } };
-      if (request.path.includes('/tables/resource_view_states/rows/')) {
+      if (request.path.includes('/tables/resource_view_states/rows/') || request.path.includes('/tables/file_resource_view_states/rows/')) {
         f.writes.push(structuredClone(request));
         if (f.loseReply) { f.loseReply = false; throw new Error('Response lost after commit'); }
         return { status: 200, body: { status: 'committed', replayed: true } };
@@ -67,7 +68,8 @@ async function fixture(page, name) {
       throw new Error(`Unexpected fixture request ${request.path}`);
     };
     f.seed = async () => { await apply('sync', { rows: [], cursor: 'old-cursor' }); await apply('queue', { command }); };
-    f.run = () => m.synchronizeGenericInbox(store, { db, transport, readSource: async () => ({ id: command.resourceId, scope_id: command.scopeId, channel_id: command.channelId, activity_version: command.activityVersion }) });
+    f.run = () => m.synchronizeGenericInbox(store, { db, transport, compatibility: f.compatibility, retryEdges: f.retryEdges,
+      readSource: async (_ctx, source) => ({ id: source.resourceId, scope_id: source.scopeId, channel_id: source.channelId, activity_version: source.activityVersion }) });
     f.state = () => db.generic_inbox_state.get(context.key);
     window.__compatFixture = f;
   }, { command, file, appNpub, name });
@@ -94,7 +96,7 @@ test('legacy and frozen uncertain read2 requests survive real reload and storage
       const f = window.__compatFixture, m = window.__compatModules;
       await f.seed();
       const attempt = m.prepareInboxAttempt(f.context, f.command, f.row);
-      if (legacy) delete attempt.profile;
+      if (legacy) for (const key of ['profile', 'scope', 'requestDigest', 'id']) delete attempt[key];
       await f.apply('attempt', { id: f.command.mutationId, attempt });
       f.loseReply = true;
       try { await f.run(); } catch (error) { if (!error.message.includes('Response lost')) throw error; }
@@ -142,4 +144,37 @@ test('an ordinary file command and an unrelated read2 command both send on stora
     return { writes: f.writes.length, sourceCalls: f.requests.filter(request => request.path.includes('/sources/')).length, pending: (await f.state()).pending.map(op => op.id) };
   });
   expect(result).toEqual({ writes: 2, sourceCalls: 0, pending: [] });
+});
+
+test('read2 survives a lost reply on five and a reload into the reviewed successor', async ({ page }) => {
+  const checksum = require('../fixtures/routines-channel/shipped-5.json').manifest_sha256;
+  const name = 'compat-five-successor';
+  await load(page);
+  await fixture(page, name);
+  const original = await page.evaluate(async storageChecksum => {
+    const f = window.__compatFixture;
+    f.compatibility = [{ ...window.__compatModules.INBOX_COMPATIBILITY[0], storageVersion: '5', storageChecksum }];
+    await f.seed();
+    f.loseReply = true;
+    try { await f.run(); } catch (error) { if (!error.message.includes('Response lost')) throw error; }
+    return { pair: f.compatibility[0], writes: f.writes };
+  }, checksum);
+  expect(original.writes).toHaveLength(1);
+  await page.reload();
+  await page.addScriptTag({ type: 'module', content: bundle.outputFiles[0].text });
+  await page.waitForFunction(() => window.__compatModules);
+  await fixture(page, name);
+  const result = await page.evaluate(async five => {
+    const f = window.__compatFixture;
+    const draft = { ...five, storageVersion: 'unnumbered', storageChecksum: 'e3aa91d3a329a512e8240c557cd47c77988cb6134f01a5e99b45e809f2b890db' };
+    f.compatibility = [five, draft];
+    f.profile = 1;
+    await f.run();
+    const held = (await f.state()).pending.length;
+    f.retryEdges = [[five, draft]];
+    await f.run();
+    return { held, writes: f.writes, pending: (await f.state()).pending };
+  }, original.pair);
+  expect(result).toEqual({ held: 1, writes: original.writes, pending: [] });
+  await page.evaluate(() => window.__compatFixture.db.delete());
 });

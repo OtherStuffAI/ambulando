@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import fixtures from './fixtures/app-data/inbox-commands.v1.json';
 import { inboxCounter, joinInboxSource, planInboxCommand } from '../src/app-data/inbox-commands.js';
 import { INBOX_PROFILE, inboxPlanRequest, prepareInboxAttempt, rebaseInboxAttempt, readInboxSnapshot, verifyInboxCapabilities } from '../src/app-data/inbox-protocol.js';
-const ctx = { workspaceId: '2e5caefd-dd65-45d2-b747-ee874e8e5fc9', appNpub: 'npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5' };
+const ctx = { baseUrl: 'https://offline.invalid', actorId: 'actor', workspaceId: '2e5caefd-dd65-45d2-b747-ee874e8e5fc9', appNpub: 'npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5' };
 const fixture = name => fixtures.vectors.find(v => v.name === name);
 describe('language-neutral inbox command vectors v1', () => {
   for (const vector of fixtures.vectors) it(vector.name, () => {
@@ -57,9 +57,9 @@ describe('source authorization and presentation', () => {
 
 describe('profile2 bounded snapshots', () => {
   it('requires the verified exact profile and both actor-owned bindings', () => {
-    const caps = { contract: 'app-data-v5', app_slug: 'ambulando', ready: true, manifest_version: '2', manifest_sha256: INBOX_PROFILE.checksum, storage_manifest_version: '2', storage_manifest_sha256: INBOX_PROFILE.checksum, read_profile: { version: '2', verified: true }, tables: ['resource_view_states','file_resource_view_states'].map(name => ({ name, key_scope: 'actor', policy_mode: 'owner_only', binding: { state: 'active', verified: true } })) };
+    const caps = { contract: 'app-data-v5', features: ['manifest_read_profiles_v1'], app_slug: 'ambulando', ready: true, manifest_version: '2', manifest_sha256: INBOX_PROFILE.checksum, storage_manifest_version: '2', storage_manifest_sha256: INBOX_PROFILE.checksum, read_profile: { selection: 'x-nstack-app-data-manifest-version', version: '2', verified: true }, tables: ['resource_view_states','file_resource_view_states'].map(name => ({ name, key_scope: 'actor', policy_mode: 'owner_only', binding: { state: 'active', verified: true } })) };
     expect(verifyInboxCapabilities(caps)).toBe(true);
-    for (const bad of [{ ...caps, manifest_version: '1' }, { ...caps, storage_manifest_sha256: 'unknown' }, { ...caps, tables: caps.tables.slice(0, 1) }, { ...caps, read_profile: { version: '2', verified: false } }]) expect(() => verifyInboxCapabilities(bad)).toThrow();
+    for (const bad of [{ ...caps, manifest_version: '1' }, { ...caps, storage_manifest_sha256: 'unknown' }, { ...caps, tables: caps.tables.slice(0, 1) }, { ...caps, read_profile: { selection: 'x-nstack-app-data-manifest-version', version: '2', verified: false } }]) expect(() => verifyInboxCapabilities(bad)).toThrow();
   });
   it('pages both partitions; a failed last partition rejects the whole snapshot', async () => {
     const requests = [];

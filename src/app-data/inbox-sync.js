@@ -2,12 +2,13 @@ import { executeInboxRequest, getTowerPgThread, getTowerPgTask, getTowerPgDoc, g
 import { getWorkspaceDb } from '../db.js';
 import { inboxCounter, fileInboxToken } from './inbox-commands.js';
 import { genericInboxContext } from './inbox-store.js';
-import { inboxRequest, inboxRowRequest, inboxNaturalKeyRequest, inboxSyncRequest, parseInboxSyncPage, prepareInboxAttempt, rebaseInboxAttempt, verifyInboxCapabilities, verifyInboxAttemptCompatibility, planInboxReadProfile, INBOX_COMPATIBILITY } from './inbox-protocol.js';
+import { inboxScope, inboxRequest, inboxRowRequest, inboxNaturalKeyRequest, inboxSyncRequest, parseInboxSyncPage, prepareInboxAttempt, rebaseInboxAttempt, verifyInboxCapabilities, verifyInboxAttemptCompatibility, planInboxReadProfile, INBOX_COMPATIBILITY } from './inbox-protocol.js';
 
 // Both generic transport and existing typed source readers expose HTTP status.
 // Missing/neutral404 stays per-file; authentication/profile failures suspend
 // this owner pass without introducing another authority resolver.
-const inboxBoundary = error => error?.inboxBoundary || [401, 403].includes(error?.status) || error?.code === 'unsupported_read_profile';
+const admissionFailure = code => ['unsupported_read_profile', 'unsafe_read_profile', 'mutation_id_reused'].includes(code);
+const inboxBoundary = error => error?.inboxBoundary || [401, 403].includes(error?.status) || admissionFailure(error?.code);
 
 export async function readAuthorizedInboxSource(context, command) {
   const readers = { thread: getTowerPgThread, task: getTowerPgTask, document: getTowerPgDoc, file: getTowerPgFile };
@@ -30,7 +31,7 @@ export async function synchronizeGenericInbox(store, options = {}) {
   options = { ...service.inboxConfiguration, ...options };
   return service.coalesce(`generic-inbox:${context.key}`, async () => {
     const current = () => {
-      try { const active = genericInboxContext(store); return !service.disposed && active.key === context.key && active.generation === context.generation; } catch { return false; }
+      try { const active = genericInboxContext(store); return !service.disposed && inboxScope(active) === inboxScope(context) && active.generation === context.generation; } catch { return false; }
     };
     const materialize = async input => {
       if (!current()) throw new DOMException('Workspace changed', 'AbortError');
@@ -42,7 +43,7 @@ export async function synchronizeGenericInbox(store, options = {}) {
         if (!current()) throw new DOMException('Workspace changed', 'AbortError');
       } });
       if (!current()) throw new DOMException('Workspace changed', 'AbortError');
-      if ([401, 403].includes(result.status) || result.body?.code === 'unsupported_read_profile') {
+      if ([401, 403].includes(result.status) || admissionFailure(result.body?.code)) {
         throw Object.assign(new Error(result.body?.code ?? 'Inbox authority changed'), { inboxBoundary: true });
       }
       return result;
@@ -58,7 +59,7 @@ export async function synchronizeGenericInbox(store, options = {}) {
       const caps = await send(inboxRequest(context, 'capabilities'));
       if (caps.status === 200 || caps.body?.code === 'unsupported_read_profile') await materialize({ action: 'profile' });
       if (caps.status !== 200) throw new Error(caps.body?.code ?? 'Inbox profile unavailable');
-      verifyInboxCapabilities(caps.body, matrix);
+      verifyInboxCapabilities(caps.body, [context.readProfile]);
       await materialize({ action: 'profile', profile: context.readProfile });
       let state = await db.generic_inbox_state.get(context.key);
       let cursor = state?.cursor ?? null;
@@ -82,10 +83,9 @@ export async function synchronizeGenericInbox(store, options = {}) {
       for (const op of state.pending) {
         if (op.conflict) continue;
         let attempt = op.attempt;
-        // Retain exact request bytes. The only cross-pair retry is immutable read2
-        // across the reviewed additive storage upgrade.
+        // Admit only unchanged pairs or a reviewed edge with the same read identity.
         if (attempt) {
-          try { verifyInboxAttemptCompatibility(attempt, context.readProfile, matrix); }
+          try { verifyInboxAttemptCompatibility(attempt, context.readProfile, matrix, options.retryEdges, context, op); }
           catch (error) {
             if (error.code !== 'inbox_attempt_profile_held') throw error;
             await materialize({ action: 'attempt-held', error: error.message });
@@ -101,6 +101,12 @@ export async function synchronizeGenericInbox(store, options = {}) {
           continue;
         }
         if (!current()) throw new DOMException('Workspace changed', 'AbortError');
+        if (attempt && (authorized.id !== attempt.command.resourceId
+          || authorized.scope_id !== attempt.command.scopeId || authorized.channel_id !== attempt.command.channelId
+          || (authorized.workspace_id != null && authorized.workspace_id !== context.workspaceId))) {
+          await materialize({ action: 'attempt-held', error: 'The saved inbox change belongs to a different source or scope.' });
+          continue;
+        }
         if (BigInt(inboxCounter(authorized.activity_version)) < BigInt(op.command.activityVersion)) throw new Error('Observed activity is ahead of source');
         if (!attempt) {
           const response = await send(inboxNaturalKeyRequest(context, op.command.resourceType, op.command.resourceId));

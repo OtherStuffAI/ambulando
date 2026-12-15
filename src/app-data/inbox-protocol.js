@@ -1,3 +1,5 @@
+import { sha256 } from '@noble/hashes/sha2.js';
+import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
 import manifest from './generated/ambulando-app-data.release.v5.3.json';
 import legacyManifest from './generated/ambulando-app-data.release.v5.2.json';
 import { MappingError } from './mapping.js';
@@ -21,41 +23,88 @@ function base(ctx) {
 export function inboxRequest(ctx, suffix, method = 'GET', body = null) {
   return { method, path: `${base(ctx)}/${suffix}`, headers: { 'x-nstack-app-data-manifest-version': ctx.readProfile?.readVersion ?? '2' }, body: body === null ? null : JSON.stringify(body) };
 }
+const header = 'x-nstack-app-data-manifest-version';
+const samePair = (a, b) => ['readVersion', 'readChecksum', 'storageVersion', 'storageChecksum']
+  .every(key => typeof a?.[key] === 'string' && a[key] === b?.[key]);
+const supported = pair => ['2', '3', '5'].includes(pair?.readVersion)
+  && /^[a-f0-9]{64}$/.test(pair.readChecksum) && /^[a-f0-9]{64}$/.test(pair.storageChecksum)
+  && (pair.storageVersion === 'unnumbered' || /^[1-9][0-9]*$/.test(pair.storageVersion)
+    && (BigInt(pair.storageVersion) > BigInt(pair.readVersion)
+      || pair.storageVersion === pair.readVersion && pair.storageChecksum === pair.readChecksum));
+function verified(caps, version, checksum) {
+  return caps?.contract === 'app-data-v5' && caps.app_slug === 'ambulando' && caps.ready === true
+    && caps.manifest_version === version && caps.manifest_sha256 === checksum
+    && caps.read_profile?.version === version && caps.read_profile.verified === true
+    && caps.read_profile.selection === header && Array.isArray(caps.features)
+    && caps.features.includes('manifest_read_profiles_v1');
+}
 export function planInboxReadProfile(discovered, matrix = INBOX_COMPATIBILITY) {
-  // Discovery remains on the known legacy profile; never guess a newer header
-  // against old storage. The selected response must be verified separately.
-  if (discovered?.contract !== 'app-data-v5' || discovered.app_slug !== 'ambulando' || discovered.ready !== true
-    || discovered.manifest_version !== '1' || discovered.manifest_sha256 !== legacyManifest.checksum
-    || discovered.read_profile?.version !== '1' || discovered.read_profile.verified !== true) fail('inbox_discovery_mismatch');
-  const candidates = matrix.filter(pair => pair.storageVersion === discovered.storage_manifest_version && pair.storageChecksum === discovered.storage_manifest_sha256);
+  if (!verified(discovered, '1', legacyManifest.checksum)) fail('inbox_discovery_mismatch');
+  const candidates = matrix.filter(pair => supported(pair) && pair.storageVersion === discovered.storage_manifest_version
+    && pair.storageChecksum === discovered.storage_manifest_sha256);
   if (!candidates.length) fail('inbox_storage_held');
   return candidates.reduce((best, pair) => BigInt(pair.readVersion) > BigInt(best.readVersion) ? pair : best);
 }
-export function verifyInboxCapabilities(capabilities, matrix = INBOX_COMPATIBILITY) {
-  const pair = matrix.find(entry => entry.readVersion === capabilities?.manifest_version && entry.readChecksum === capabilities?.manifest_sha256
-    && entry.storageVersion === capabilities?.storage_manifest_version && entry.storageChecksum === capabilities?.storage_manifest_sha256);
-  if (capabilities?.contract !== 'app-data-v5' || capabilities.app_slug !== 'ambulando' || !capabilities.ready
-    || !pair || capabilities.read_profile?.version !== pair.readVersion || capabilities.read_profile?.verified !== true) fail('inbox_profile_mismatch');
-  for (const table of INBOX_TABLES) {
-    const row = capabilities.tables?.find(t => t.name === table);
-    if (row?.key_scope !== 'actor' || row?.policy_mode !== 'owner_only' || row?.binding?.state !== 'active' || row?.binding?.verified !== true) fail('inbox_binding_unavailable');
+const inboxBindings = INBOX_TABLES.map(name => ({ name, key_scope: 'actor', policy_mode: 'owner_only' }));
+export function verifyInboxCapabilities(caps, matrix = INBOX_COMPATIBILITY, bindings = inboxBindings) {
+  const pair = matrix.find(entry => supported(entry) && verified(caps, entry.readVersion, entry.readChecksum)
+    && entry.storageVersion === caps.storage_manifest_version && entry.storageChecksum === caps.storage_manifest_sha256);
+  if (!pair) fail('inbox_profile_mismatch');
+  if (!bindings.length || !Array.isArray(caps.tables)) fail('inbox_binding_unavailable');
+  for (const expected of bindings) {
+    const rows = caps.tables.filter(t => t?.name === expected.name);
+    const row = rows[0];
+    if (rows.length !== 1 || row.key_scope !== expected.key_scope || row.policy_mode !== expected.policy_mode
+      || row.binding?.state !== 'active' || row.binding.verified !== true) fail('inbox_binding_unavailable');
   }
   return true;
 }
-// Backend read-profile verification preserves every old column/policy, and its
-// receipt hash excludes storage version. Only this reviewed read2 upgrade may
-// cross a frozen storage pair; neither request bytes nor saved metadata change.
-export function verifyInboxAttemptCompatibility(attempt, profile, matrix = INBOX_COMPATIBILITY) {
-  const same = (a, b) => ['readVersion', 'readChecksum', 'storageVersion', 'storageChecksum'].every(key => a?.[key] === b?.[key]);
-  const known = (candidate, allowed) => allowed.some(pair => same(pair, candidate));
-  const prior = attempt.profile ?? INBOX_COMPATIBILITY[0]; // historical writers only emitted header2
-  const unchanged = known(prior, matrix) && same(prior, profile);
-  const forward = known(prior, INBOX_COMPATIBILITY) && known(profile, INBOX_COMPATIBILITY)
-    && prior.readVersion === '2' && profile.readVersion === '2' && prior.storageVersion === '2' && profile.storageVersion === '3';
-  if (!known(profile, matrix) || !unchanged && !forward
-    || attempt.request && attempt.request.headers?.['x-nstack-app-data-manifest-version'] !== profile.readVersion) {
+
+// Generation fences in-flight responses, but a restart may change it.
+export function inboxScope(ctx) {
+  const identity = [ctx.baseUrl, ctx.actorId, ctx.appNpub, ctx.workspaceId];
+  if (identity.some(value => typeof value !== 'string' || !value.trim())) fail('bad_context');
+  return JSON.stringify([...identity, ctx.key]);
+}
+const fingerprint = value => bytesToHex(sha256(utf8ToBytes(JSON.stringify(value))));
+export function freezeInboxRequest(ctx, profile, id, request) {
+  const scope = inboxScope(ctx);
+  return { scope, profile, id, request, requestDigest: fingerprint([scope, profile, id, request]) };
+}
+const productionEdge = [INBOX_COMPATIBILITY[0], INBOX_COMPATIBILITY[1]];
+export function verifyInboxAttemptCompatibility(attempt, profile, matrix = INBOX_COMPATIBILITY, edges = [], ctx, op) {
+  const known = candidate => supported(candidate) && matrix.some(pair => samePair(pair, candidate));
+  const prior = 'profile' in attempt ? attempt.profile : INBOX_COMPATIBILITY[0];
+  const hold = () => {
     throw Object.assign(new Error('A saved inbox change needs compatibility review. Its original request has been kept.'), { code: 'inbox_attempt_profile_held' });
+  };
+  if (!ctx || (!op && !attempt.request) || !known(prior) || !known(profile)) hold();
+  if (!samePair(prior, profile)) {
+    if (prior.readVersion !== profile.readVersion || prior.readChecksum !== profile.readChecksum
+      || prior.storageVersion === 'unnumbered'
+      || (profile.storageVersion !== 'unnumbered' && BigInt(prior.storageVersion) >= BigInt(profile.storageVersion))
+      || ![productionEdge, ...edges].some(([from, to]) => samePair(from, prior) && samePair(to, profile))) hold();
   }
+  const { request, plan, command } = attempt;
+  if (request && request.headers?.[header] !== prior.readVersion) hold();
+  // Old queue entries predate the fingerprint. Only accept them in their
+  // original Dexie partition with a complete matching command and plan.
+  if ('scope' in attempt || 'requestDigest' in attempt || 'id' in attempt) {
+    if (typeof attempt.id !== 'string' || !attempt.id || attempt.scope !== inboxScope(ctx) || attempt.requestDigest !== freezeInboxRequest(ctx, prior, attempt.id, request).requestDigest) hold();
+  } else if (!op || !INBOX_COMPATIBILITY.some(pair => samePair(pair, prior))) hold();
+  try {
+    if (op) {
+      if (op.id !== op.command.mutationId || (!op.rebases && command.mutationId !== op.id)
+        || command.resourceType !== op.command.resourceType || command.resourceId !== op.command.resourceId
+        || command.observedInboxVersion !== op.command.observedInboxVersion
+        || command.intent !== op.command.intent || command.activityVersion !== op.command.activityVersion
+        || (attempt.id !== undefined && command.mutationId !== attempt.id)) hold();
+      const expected = plan.op === 'conflict' ? null : inboxPlanRequest({ ...ctx, readProfile: prior }, plan);
+      if (JSON.stringify(request) !== JSON.stringify(expected) || request && plan.mutationId !== command.mutationId) hold();
+    }
+    if (request && (!['POST', 'PATCH'].includes(request.method) || !request.path.startsWith(base(ctx) + '/tables/')
+      || JSON.parse(request.body).client_mutation_id !== (attempt.id ?? command.mutationId))) hold();
+  } catch { hold(); }
   return true;
 }
 export function inboxPlanRequest(ctx, plan) {
@@ -70,7 +119,8 @@ export function inboxPlanRequest(ctx, plan) {
 // retries this exact path/body/id. Only an explicit CAS rejection may replan.
 export function prepareInboxAttempt(ctx, command, existing) {
   const plan = planInboxCommand({ ...command, existing });
-  return { command, plan, profile: ctx.readProfile ?? INBOX_COMPATIBILITY[0], request: ['noop', 'conflict'].includes(plan.op) ? null : inboxPlanRequest(ctx, plan) };
+  const request = ['noop', 'conflict'].includes(plan.op) ? null : inboxPlanRequest(ctx, plan);
+  return { command, plan, ...freezeInboxRequest(ctx, ctx.readProfile ?? INBOX_COMPATIBILITY[0], command.mutationId, request) };
 }
 export function rebaseInboxAttempt(ctx, previous, canonical, newMutationId) {
   if (!newMutationId || newMutationId === previous.command.mutationId) fail('rebase_requires_new_mutation_id');

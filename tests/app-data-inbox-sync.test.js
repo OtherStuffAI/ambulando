@@ -9,7 +9,7 @@ import legacyManifest from '../src/app-data/generated/ambulando-app-data.release
 import vectors from './fixtures/app-data/inbox-commands.v1.json';
 import { INBOX_PROFILE } from '../src/app-data/inbox-protocol.js';
 vi.mock('../src/app-data/inbox-store.js', async importOriginal => ({ ...await importOriginal(), genericInboxContext: store => store.testContext }));
-const context = { appNpub: 'npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5', key: 'actor-context', workspaceId: '2e5caefd-dd65-45d2-b747-ee874e8e5fc9', actorId: 'actor' };
+const context = { baseUrl: 'https://offline.invalid', appNpub: 'npub1hd37reqgfcnz3pvzj4grknd2nkzc94p9ercmunrxx22razr2rfxsw6dns5', key: 'actor-context', workspaceId: '2e5caefd-dd65-45d2-b747-ee874e8e5fc9', actorId: 'actor' };
 const vector = vectors.vectors.find(v => v.name === 'dismiss-preserves-read-and-override');
 const stored = extra => ({ ...vector.input.existing, workspace_id: context.workspaceId, created_by_actor_id: context.actorId, ...extra });
 const table = 'resource_view_states';
@@ -82,8 +82,8 @@ function harness(db, transport) {
   const store = { testContext: context, getTowerSyncService: () => service, workspaceDbKey: 'isolated', buildTowerPgMaterializationStoreSnapshot: () => ({}) };
   return { store, service, options: { db, transport, readSource: async () => ({ id: vector.input.resourceId, scope_id: vector.input.scopeId, channel_id: vector.input.channelId, activity_version: vector.input.activityVersion }) } };
 }
-const caps = { contract: 'app-data-v5', app_slug: 'ambulando', ready: true, manifest_version: '2', manifest_sha256: INBOX_PROFILE.checksum, storage_manifest_version: '2', storage_manifest_sha256: INBOX_PROFILE.checksum, read_profile: { version: '2', verified: true }, tables: ['resource_view_states', 'file_resource_view_states'].map(name => ({ name, key_scope: 'actor', policy_mode: 'owner_only', binding: { state: 'active', verified: true } })) };
-const preflight = request => request.path.endsWith('/capabilities') ? { status: 200, body: request.headers['x-nstack-app-data-manifest-version'] === '1' ? { ...caps, manifest_version: '1', manifest_sha256: legacyManifest.checksum, read_profile: { version: '1', verified: true } } : caps } : request.path.endsWith('/sync') ? { status: 200, body: { rows: [], cursor: 'server-cursor', has_more: false } } : null;
+const caps = { contract: 'app-data-v5', features: ['manifest_read_profiles_v1'], app_slug: 'ambulando', ready: true, manifest_version: '2', manifest_sha256: INBOX_PROFILE.checksum, storage_manifest_version: '2', storage_manifest_sha256: INBOX_PROFILE.checksum, read_profile: { selection: 'x-nstack-app-data-manifest-version', version: '2', verified: true }, tables: ['resource_view_states', 'file_resource_view_states'].map(name => ({ name, key_scope: 'actor', policy_mode: 'owner_only', binding: { state: 'active', verified: true } })) };
+const preflight = request => request.path.endsWith('/capabilities') ? { status: 200, body: request.headers['x-nstack-app-data-manifest-version'] === '1' ? { ...caps, manifest_version: '1', manifest_sha256: legacyManifest.checksum, read_profile: { selection: 'x-nstack-app-data-manifest-version', version: '1', verified: true } } : caps } : request.path.endsWith('/sync') ? { status: 200, body: { rows: [], cursor: 'server-cursor', has_more: false } } : null;
 
 describe('ordinary file inbox commands', () => {
   const fileCommand = vectors.vectors.find(v => v.name === 'file-partition').input;
@@ -214,7 +214,7 @@ function draftTransport(writes, { lose = false } = {}) {
     const header = request.headers['x-nstack-app-data-manifest-version'];
     if (request.path.endsWith('/capabilities')) return { status: 200, body: { ...caps,
       manifest_version: header, manifest_sha256: header === '1' ? legacyManifest.checksum : draftDigest,
-      storage_manifest_version: '3', storage_manifest_sha256: draftDigest, read_profile: { version: header, verified: true } } };
+      storage_manifest_version: '3', storage_manifest_sha256: draftDigest, read_profile: { selection: 'x-nstack-app-data-manifest-version', version: header, verified: true } } };
     expect(header).toBe('3');
     if (request.path.endsWith('/sync')) return { status: 200, body: { rows: [], cursor: 'draft-cursor', has_more: false } };
     if (request.path.endsWith('/query')) return { status: 200, body: { rows: [stored()] } };
@@ -314,7 +314,7 @@ it('supports exact read2/storage3 compatibility and never sends header3 to stora
     if (request.path.endsWith('/capabilities')) {
       const version = request.headers['x-nstack-app-data-manifest-version'];
       return { status: 200, body: { ...caps, manifest_version: version, manifest_sha256: version === '1' ? legacyManifest.checksum : INBOX_PROFILE.checksum,
-        storage_manifest_version: '3', storage_manifest_sha256: draftDigest, read_profile: { version, verified: true } } };
+        storage_manifest_version: '3', storage_manifest_sha256: draftDigest, read_profile: { selection: 'x-nstack-app-data-manifest-version', version, verified: true } } };
     }
     return { status: 200, body: { rows: [], cursor: 'read2-storage3', has_more: false } };
   });
