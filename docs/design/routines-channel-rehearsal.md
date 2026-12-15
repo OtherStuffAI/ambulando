@@ -33,7 +33,7 @@ active identity and review compatibility and exact manifest approval.
 The first two inputs are Sol's existing v5.2 and v5.3 releases. The isolated
 JSON fixtures preserve manifest, checksum, version and install edge from
 AmbulandoCore TypedInbox Resources and ChiefOfStaff Resources. Match the
-first two typed entries against Android core app-schema resources as well.
+three typed entries against Android core app-schema resources as well.
 Never regenerate these fixtures from the proposed builder.
 
 | Storage | Canonical SHA-256 | Projection at storage 5 and after the addition |
@@ -50,19 +50,59 @@ contains source_providers outside Tower's grammar. Sol v5.4
 `20134c7c260698fca28a896c02b8bcec4ddf3822cf72a770b947c078945b98dc`
 uses core resource.manage and collides with typed Inbox.
 
-| Client | Source compatibility | Rehearsal coverage |
-| --- | --- | --- |
-| Web | inbox-protocol.js admits generic read 2 on storage 2 or provider 3 only | Vitest negotiation and queue tests, real discovery held on 5 and test storage. No browser run |
-| Android | InboxProfiles.kt has the same generic pairs. Typed packages include 3 and 4 | Compared both manifests and edges. No Android runtime |
-| Mac | Shared AppDataRelease.swift generic pairs as above. Typed packages include 3, 4 and 5 | Package inputs exercised in PostgreSQL. No Mac app run |
-| iPhone | Same shared AmbulandoCore sources. Target inclusion and installed build require verification | No simulator or device run |
+## Offline consumer checks
 
-Server projection support alone cannot admit a client. Keep the original
-scope, profile, mutation ID and exact request bytes on uncertain retries.
-Hold unsafe or unverified responses. Native AppDataClient retains its legacy
-discovery result only on explicit 409 unsupported_read_profile. Never fall
-back on unsafe_read_profile. Rehearse each client's offline queue and reconnect
-against exact approved pairs before changing admission.
+With a dependency-ready NStack checkout at `6f32008`, run from Sol
+
+```sh
+NSTACK_TOWER_REPO=/path/to/tower bun --no-env-file scripts/test-routines-consumers.mjs
+```
+
+The script calls Tower’s `verifyReadProfile` on both manifests. Reads 2, 3
+and 5 preserve the old columns and policies. Read 4 fails even for an
+uncertain mutation with a prior receipt. Never retry it under header 5.
+For numbered storage 5 the script also exercises `requireReadPair`.
+The draft fingerprint covers only the unnumbered declaration. Its local
+label cannot be used in wire capabilities or an approval.
+
+| Client | Exact storage 5 | Minimum change for the successor |
+| --- | --- | --- |
+| Web | Generic Inbox read 2 is held. Production allows storage 2 and provider 3 only. No typed 3 or 5 route in this adapter. | Review storage 5 and the final successor independently. Extend discovery and frozen retry edges together. Injecting a pair allows same-pair replay but leaves 2→5 and 5→successor held. |
+| Android | `InboxProfiles` allows read 2 on 2, provider or typed 3, 4 and 5. Typed Inbox resolves 5 through Chief of Staff’s successor map to 3. Chief of Staff bundles 4 and 5 and selects 5. | Extend generic pairs and both typed resolvers separately from schema confirmation. Keep 3 and 5 as read headers. Fix confirmation and retry defects below. |
+| Mac | Shared `AppDataCompatibility` allows the same read 2 storage identities. `TypedInboxRuntime` supplies the Chief of Staff successor map for 3. Chief of Staff selects 5. | Extend the Swift pair list, Inbox successor map and Chief of Staff read resolution. Verify Mac queue recovery. |
+| iPhone | Same shared Swift path when both packages are included. | Apply shared changes and independently verify target resources, workspace switches and offline reconnect on iPhone. |
+
+Android and Swift typed installers check readiness and bindings on the
+selected response. Recheck the exact read and storage identities and verified
+profile there too. Discard stale discovery after scope changes. Android
+generic verification also needs to bind the selected pair to discovery,
+since another allowed storage identity may share the same header.
+Swift legacy fallback is limited to explicit 409 unsupported_read_profile.
+Never fall back on unsafe_read_profile.
+
+Android `RoutinesSchema.staged()` hashes one base checksum when nothing is
+staged. Tower `stagedManifests` uses UNION ALL for latest and approved, so
+equal heads contribute the same checksum twice. Correct the empty-stage
+vector before first confirmation. Both Android
+`ChiefOfStaffAPI.kt` and Swift `ChiefOfStaffService.swift` rebuild corrections
+from current cohort state and accept an existing ID or row on conflict.
+Compare the original payload and scope before reporting success. Explicitly
+hold unsafe profiles and mutation ID reuse before conflict reconciliation.
+
+Android `GenericInboxWrites` re-verifies the saved profile and Swift
+`AppDataWrites` suspends a frozen plan on a header change. Neither guard
+alone proves a typed correction can survive a lost reply.
+
+The script runs Sol’s real generic negotiation and attempt guards. Its typed
+requests and cross-storage retries are a reference model using opaque bodies.
+It checks scope, generation, bindings, mutation ID, header and exact bytes.
+It does not exercise native binaries, persistence, HTTP or receipt lookup.
+Before signing, verify inventory and final digests, then prove each client
+retains pending work across restart, disconnect and workspace switches.
+Replay only reviewed forward edges with the original origin, account, app,
+workspace, method, path, body and read identity. Test unsafe receipt rejection
+on the target server revision. A schema confirmation alone enables none of
+these consumer paths.
 
 ## Review and execution boundary
 
