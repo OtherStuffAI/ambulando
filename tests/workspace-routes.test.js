@@ -296,3 +296,26 @@ describe('buildSectionUrl', () => {
     expect(url).toBe('/be-free/workroom/room-123?scopeid=scope-1');
   });
 });
+
+describe('Reminders retirement compatibility', () => {
+  it('keeps reminders available as a workspace slug on Home and deep links', () => {
+    expect(parseRouteLocation('https://example.test/reminders')).toMatchObject({
+      workspaceSlug: 'reminders', section: 'status',
+    });
+    expect(parseRouteLocation('https://example.test/reminders/tasks?taskid=t')).toMatchObject({
+      workspaceSlug: 'reminders', section: 'tasks', params: { taskid: 't' },
+    });
+  });
+
+  it('uses the existing Home fallback for an unknown page within a workspace', () => {
+    expect(parseRouteLocation('https://example.test/team/reminders')).toMatchObject({
+      workspaceSlug: 'team', section: 'status',
+    });
+  });
+
+  it('preserves notification thread links in a workspace named reminders', () => {
+    expect(parseRouteLocation('https://example.test/reminders/notifications?channelid=c&threadid=t')).toMatchObject({
+      workspaceSlug: 'reminders', section: 'status', params: { channelid: 'c', threadid: 't' },
+    });
+  });
+});
