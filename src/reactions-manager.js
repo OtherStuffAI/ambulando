@@ -8,6 +8,7 @@ import {
   getTaskById,
   upsertReaction,
 } from './db.js';
+import { isSyncEncryptedWorkspace, newSyncRecordId, sealReaction } from './sync-encryption-runtime.js';
 import {
   createTowerPgReaction,
   deleteTowerPgReaction,
@@ -318,11 +319,18 @@ export const reactionsManagerMixin = {
           });
           accepted = result.reaction;
         } else {
-          const result = await createTowerPgReaction(this, context.workspaceId, {
-            target_type: target.target_type,
-            target_id: target.target_id,
-            emoji: canonicalEmoji,
-          }, {
+          let reactionBody = { target_type: target.target_type, target_id: target.target_id, emoji: canonicalEmoji };
+          if (await isSyncEncryptedWorkspace(context.workspaceId, { baseUrl: context.baseUrl, appNpub: context.appNpub })) {
+            // The real emoji lives in the envelope; encrypted reactions toggle by deleting our own reaction id.
+            const reactionId = newSyncRecordId();
+            reactionBody = {
+              id: reactionId,
+              enc: await sealReaction({ workspaceId: context.workspaceId, targetId: target.target_id, reactionId, emoji: canonicalEmoji }),
+              target_type: target.target_type,
+              target_id: target.target_id,
+            };
+          }
+          const result = await createTowerPgReaction(this, context.workspaceId, reactionBody, {
             baseUrl: context.baseUrl,
             appNpub: context.appNpub,
           });

@@ -377,6 +377,16 @@
       </div>
     </template>
     <p class="internal-reference-feedback" role="status" x-show="$store.chat.internalLinkOpening && !$store.chat.activeThreadId && !$store.chat.showTaskDetail && !$store.chat.selectedDocId" x-cloak>Opening linked record…</p>
+    <section class="sync-enc-invite-banner" role="dialog" aria-labelledby="sync-enc-invite-title" x-show="$store.chat.syncEncPendingInvite" x-cloak data-testid="sync-enc-invite">
+      <h2 id="sync-enc-invite-title">Join an encrypted workspace</h2>
+      <p>You were invited with a private link. Joining opens the workspace keys on this device only; the link's secret is never sent to the server.</p>
+      <p class="access-alert access-alert-error" role="alert" x-show="$store.chat.syncEncRedeemError" x-text="$store.chat.syncEncRedeemError"></p>
+      <p class="access-help" x-show="!$store.chat.session?.npub">Sign in first, then choose Join.</p>
+      <div class="access-inline-row">
+        <button type="button" class="btn-primary" @click="$store.chat.redeemPendingSyncEncryptionInvite()" :disabled="$store.chat.syncEncRedeeming || !$store.chat.session?.npub" x-text="$store.chat.syncEncRedeeming ? 'Joining…' : 'Join workspace'"></button>
+        <button type="button" class="btn-secondary" @click="$store.chat.dismissSyncEncryptionInvite()" :disabled="$store.chat.syncEncRedeeming">Not now</button>
+      </div>
+    </section>
     <template x-if="$store.chat.error">
       <div class="error-bar" role="alert">
         <span class="error-bar-message" x-text="$store.chat.error"></span>
@@ -1059,7 +1069,11 @@
                     x-text="$store.chat.connectWorkspaceRequestSummary()"
                   ></p>
                   <div class="connect-create-fields connect-v8-create-fields" :class="{ 'connect-hosted-fields': $store.chat.connectHostedConfig }">
-                    <label><span>New workspace name</span><input type="text" x-model="$store.chat.connectNewWorkspaceName" placeholder="My workspace" maxlength="80" autocomplete="off" /></label>
+                    <label x-show="!$store.chat.connectNewWorkspaceEncrypted"><span>New workspace name</span><input type="text" x-model="$store.chat.connectNewWorkspaceName" placeholder="My workspace" maxlength="80" autocomplete="off" /></label>
+                    <label class="connect-encrypt-option" x-show="!$store.chat.connectHostedConfig" data-testid="connect-encrypt-workspace">
+                      <input type="checkbox" x-model="$store.chat.connectNewWorkspaceEncrypted" :disabled="$store.chat.connectCreatingWorkspace" />
+                      <span>Encrypt this workspace end to end. Chosen now, it cannot be changed later. Messages, tasks, documents and files are encrypted on your device; the server keeps only structure. Names stay neutral ("Workspace", "General") and search is not available.</span>
+                    </label>
                     <label x-show="!$store.chat.connectHostedConfig"><span>Description</span><input type="text" x-model="$store.chat.connectNewWorkspaceDescription" placeholder="Optional" /></label>
                   </div>
                   <p class="connect-hosted-policy" x-show="$store.chat.connectHostedConfig">Hosting: USD $5 per decimal GB per 720 hours. One $5 welcome credit per customer, expiring after 30 days; shared across workspaces. Paid credits do not expire. Terms: hosted-usd-v1.</p>
@@ -10061,6 +10075,42 @@
                 </div>
                 <button type="button" id="access-member-add-toggle" class="btn-primary btn-compact" x-show="!$store.chat.pgWorkspaceMemberAddOpen" @click="$store.chat.togglePgWorkspaceMemberAdd(true)" :disabled="$store.chat.groupActionsLocked">Add member</button>
               </div>
+
+              <section class="access-card sync-enc-panel" x-show="$store.chat.syncEncEnabled" x-cloak x-init="$store.chat.refreshSyncEncryption({ force: true })" aria-label="Workspace encryption" data-testid="sync-enc-panel">
+                <div class="access-panel-header">
+                  <div>
+                    <h3>Encryption</h3>
+                    <p>End-to-end encrypted. Key generation <strong x-text="$store.chat.syncEnc.epoch"></strong>. The server stores structure only; content is encrypted on members' devices.</p>
+                  </div>
+                </div>
+                <p class="access-alert access-alert-error" role="alert" x-show="$store.chat.syncEncError" x-text="$store.chat.syncEncError"></p>
+                <p class="access-alert access-alert-success" role="status" x-show="$store.chat.syncEncNotice" x-text="$store.chat.syncEncNotice"></p>
+                <p class="access-alert access-alert-error" role="status" x-show="$store.chat.syncEnc.rotationRequired">A member was removed, so writing is paused until the key is rotated.</p>
+                <div class="access-inline-row" x-show="$store.chat.syncEncCanManage">
+                  <button type="button" class="btn-primary btn-compact" @click="$store.chat.rotateSyncEncryption()" :disabled="$store.chat.syncEncBusy" x-text="$store.chat.syncEnc.rotationRequired ? 'Rotate key now' : 'Rotate key'"></button>
+                  <button type="button" class="btn-secondary btn-compact" @click="$store.chat.createSyncEncryptionInvite()" :disabled="$store.chat.syncEncBusy || $store.chat.syncEnc.rotationRequired">Invite with a private link</button>
+                </div>
+                <div x-show="$store.chat.syncEncMembersMissingKey.length > 0">
+                  <p class="access-help">These members are waiting for the key and cannot read anything yet.</p>
+                  <ul class="access-member-list" aria-label="Members waiting for the key">
+                    <template x-for="member in $store.chat.syncEncMembersMissingKey" :key="member.npub">
+                      <li class="access-member-row">
+                        <div class="access-member-main"><span class="access-member-name" x-text="$store.chat.getPgWorkspaceMemberLabel(member)"></span> <span class="access-badge" x-show="member.kind === 'agent'">Agent</span><code class="access-member-npub" x-text="member.npub"></code></div>
+                        <button type="button" class="btn-secondary btn-compact" @click="$store.chat.shareSyncEncryptionKeys([member.npub])" :disabled="$store.chat.syncEncBusy">Share key</button>
+                      </li>
+                    </template>
+                  </ul>
+                </div>
+                <div x-show="$store.chat.syncEncInvite" class="access-card" data-testid="sync-enc-invite-link">
+                  <p class="access-help">Send this link only to the person you are inviting, by a private channel. Anyone who has it can join once; it is not stored anywhere and the server never sees it.</p>
+                  <input class="new-group-input" type="text" readonly :value="$store.chat.syncEncInvite?.link" aria-label="Private invitation link" @focus="$el.select()" />
+                  <div class="access-inline-row">
+                    <button type="button" class="btn-primary btn-compact" @click="$store.chat.copySyncEncryptionInvite()" x-text="$store.chat.syncEncInviteCopied ? 'Copied' : 'Copy link'"></button>
+                    <button type="button" class="btn-secondary btn-compact" @click="$store.chat.revokeSyncEncryptionInvite()" :disabled="$store.chat.syncEncBusy">Revoke</button>
+                    <button type="button" class="btn-secondary btn-compact" @click="$store.chat.clearSyncEncryptionInvite()">Hide</button>
+                  </div>
+                </div>
+              </section>
 
               <form class="access-card access-inline-form" x-show="$store.chat.pgWorkspaceMemberAddOpen"
                 x-effect="const open = $store.chat.pgWorkspaceMemberAddOpen; if (open !== $el.__wasOpen) { const opened = open, initial = $el.__wasOpen === undefined; $el.__wasOpen = open; if (!initial) requestAnimationFrame(() => (opened ? $el.querySelector('#access-member-npub') : document.getElementById('access-member-add-toggle'))?.focus()); }"

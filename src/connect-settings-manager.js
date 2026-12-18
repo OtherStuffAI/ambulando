@@ -18,6 +18,7 @@ import {
   getTowerPgWorkspaceDescriptor,
   getTowerPgWorkspaceMe,
   listTowerPgWorkspaces,
+  createTowerPgSyncEncryptedWorkspace,
 } from './api.js';
 import {
   createTowerPgAdminWorkspace,
@@ -1037,7 +1038,7 @@ export const connectSettingsManagerMixin = {
   connectPgCanContinue() {
     if (this.connectCreatingWorkspace) return false;
     if (this.connectHostedConfig) return Boolean(trimText(this.connectNewWorkspaceName)) && this.connectHostedTermsAccepted;
-    if (this.connectPgOnboardingStep === 2) return Boolean(trimText(this.connectNewWorkspaceName));
+    if (this.connectPgOnboardingStep === 2) return this.connectNewWorkspaceEncrypted === true || Boolean(trimText(this.connectNewWorkspaceName));
     if (this.connectPgOnboardingStep === 5) return this.connectPgBootstrapCounts().scopes > 0;
     return true;
   },
@@ -1539,7 +1540,10 @@ export const connectSettingsManagerMixin = {
       // The personal login is the creator; workspace/service signing keys are not.
       const creatorNpub = trimText(this.session?.npub);
       if (!creatorNpub) { this.connectWorkspacesError = 'Sign in first'; return; }
-      const name = String(this.connectNewWorkspaceName || '').trim();
+      // Encryption is chosen once, here, and cannot be added later. Its names must be neutral (contract 4.1):
+      // the workspace is created as "Workspace" with a "General" scope and "general" channel.
+      const encrypted = this.connectNewWorkspaceEncrypted === true;
+      const name = encrypted ? 'Workspace' : String(this.connectNewWorkspaceName || '').trim();
       if (!name) { this.connectWorkspacesError = 'Workspace name is required'; return; }
       const baseUrl = normalizeBackendUrl(this.connectHostUrl || this.backendUrl);
       if (!baseUrl) {
@@ -1557,12 +1561,14 @@ export const connectSettingsManagerMixin = {
         error: '',
       });
       try {
-        const result = await createTowerPgAdminWorkspace(this, {
-          creator_npub: creatorNpub,
-          workspace_name: name,
-          workspace_description: String(this.connectNewWorkspaceDescription || '').trim(),
-          app_npub: FLIGHT_DECK_PG_APP_NPUB,
-        }, { baseUrl, appNpub: FLIGHT_DECK_PG_APP_NPUB });
+        const result = encrypted
+          ? await createTowerPgSyncEncryptedWorkspace({ name, creatorNpub, baseUrl, appNpub: FLIGHT_DECK_PG_APP_NPUB })
+          : await createTowerPgAdminWorkspace(this, {
+            creator_npub: creatorNpub,
+            workspace_name: name,
+            workspace_description: String(this.connectNewWorkspaceDescription || '').trim(),
+            app_npub: FLIGHT_DECK_PG_APP_NPUB,
+          }, { baseUrl, appNpub: FLIGHT_DECK_PG_APP_NPUB });
         if (!result?.descriptor) throw new Error('Tower did not return a workspace descriptor');
         const descriptor = parsePgWorkspaceDescriptor({
           ...result.descriptor,
@@ -1582,7 +1588,8 @@ export const connectSettingsManagerMixin = {
           completed: 1,
           total: 1 + this.connectPgBootstrapCounts().scopes + this.connectPgBootstrapCounts().channels,
         });
-        await this.createConnectPgBootstrapSpaces(descriptor.workspaceId, {
+        // Starter spaces carry real names, which an encrypted workspace refuses; it already has General/general.
+        if (!encrypted) await this.createConnectPgBootstrapSpaces(descriptor.workspaceId, {
           baseUrl,
           appNpub: descriptor.appNpub || FLIGHT_DECK_PG_APP_NPUB,
           completed: 1,
@@ -1597,6 +1604,7 @@ export const connectSettingsManagerMixin = {
         this.showConnectModal = false;
         this.connectNewWorkspaceName = '';
         this.connectNewWorkspaceDescription = '';
+        this.connectNewWorkspaceEncrypted = false;
         this.resetConnectPgBootstrapState();
         return workspace;
       } catch (error) {

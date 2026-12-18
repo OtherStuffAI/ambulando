@@ -13,7 +13,9 @@
  * - Key wrap is NIP-44 v2 (nostr-tools `nip44.v2` for raw-secret use, the session signer otherwise).
  */
 
-import { nip19, nip44 } from 'nostr-tools';
+import { finalizeEvent, getPublicKey, nip19, nip44 } from 'nostr-tools';
+import { hmac } from '@noble/hashes/hmac.js';
+import { sha256 } from '@noble/hashes/sha2.js';
 
 export const SYNC_ENC_PROTOCOL = 'nstack-sync-v1';
 export const SYNC_ENC_ALG = 'A256GCM';
@@ -28,7 +30,11 @@ export const SYNC_ENC_MAX_RECORD_CT_BYTES = 1024 * 1024;
 export const SYNC_ENC_MAX_EPOCH = 2147483647;
 export const SYNC_ENC_BLOB_MAGIC = Uint8Array.from([0x4e, 0x53, 0x53, 0x59, 0x4e, 0x43, 0x31, 0x00]); // "NSSYNC1\0"
 export const SYNC_ENC_BLOB_HEADER_BYTES = SYNC_ENC_BLOB_MAGIC.length + 4 + SYNC_ENC_NONCE_BYTES;
-export const SYNC_ENC_TYPES = Object.freeze(['message', 'doc', 'task', 'file']);
+export const SYNC_ENC_TYPES = Object.freeze([
+  'message', 'doc', 'task', 'file', 'comment', 'thread', 'filemeta', 'folder', 'reaction', 'profile',
+]);
+export const SYNC_ENC_INVITE_PROOF_KIND = 33361;
+export const SYNC_ENC_INVITE_PROTOCOL = 'nstack-sync-v1-invite';
 
 export class SyncEncError extends Error {
   constructor(code, message, extra = {}) {
@@ -346,4 +352,84 @@ export function taskPlaintext({ title, description, metadata }) {
     description: description == null ? '' : String(description),
     metadata: metadata && typeof metadata === 'object' ? metadata : {},
   };
+}
+
+export function commentPlaintext({ body, metadata }) {
+  return { body: String(body ?? ''), metadata: metadata && typeof metadata === 'object' ? metadata : {} };
+}
+export function threadPlaintext({ title }) { return { title: String(title ?? '') }; }
+export function folderPlaintext({ title }) { return { title: String(title ?? '') }; }
+export function reactionPlaintext({ emoji }) { return { emoji: String(emoji ?? '') }; }
+export function profilePlaintext({ displayName }) { return { display_name: String(displayName ?? '') }; }
+/** Library file record: display name, description, mime, size and any other private descriptor fields. */
+export function filemetaPlaintext({ displayName, description, mime, size, metadata }) {
+  return {
+    display_name: String(displayName ?? ''),
+    description: description == null ? null : String(description),
+    mime: mime == null ? null : String(mime),
+    size: Number.isFinite(Number(size)) ? Number(size) : null,
+    ...(metadata && typeof metadata === 'object' && !Array.isArray(metadata) && Object.keys(metadata).length ? { metadata } : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Out-of-band invitations (contract 4.10). The secret and both derived secret keys never leave the client.
+// ---------------------------------------------------------------------------
+
+export function randomInviteSecret() {
+  return globalThis.crypto.getRandomValues(new Uint8Array(SYNC_ENC_KEY_BYTES));
+}
+
+/** HMAC-SHA256(secret, "nstack-sync-v1-invite-<wrap|proof>\n<workspace>\n<invite>") as a secp256k1 secret key. */
+export function deriveInviteSecretKey(secret, purpose, { workspaceId, inviteId }) {
+  if (purpose !== 'wrap' && purpose !== 'proof') throw new SyncEncError('invalid_sync_context', 'invite purpose must be wrap or proof');
+  if (!(secret instanceof Uint8Array) || secret.length !== SYNC_ENC_KEY_BYTES) throw new SyncEncError('invalid_sync_key', 'invite secret must be 32 bytes');
+  if (!isLowerUuid(workspaceId) || !isLowerUuid(inviteId)) throw new SyncEncError('invalid_sync_context', 'workspace and invite ids must be lowercase UUIDs');
+  return hmac(sha256, secret, encoder.encode(`${SYNC_ENC_PROTOCOL}-invite-${purpose}\n${workspaceId}\n${inviteId}`));
+}
+
+export function deriveInviteKeys(secret, ids) {
+  const wrapSecret = deriveInviteSecretKey(secret, 'wrap', ids);
+  const proofSecret = deriveInviteSecretKey(secret, 'proof', ids);
+  return { wrapSecret, proofSecret, wrapPubkey: getPublicKey(wrapSecret), proofPubkey: getPublicKey(proofSecret) };
+}
+
+/** Kind 33361 proof signed by the derived proof key; `actorNpub` is the redeemer. */
+export function buildInviteProofEvent(proofSecret, { workspaceId, inviteId, actorNpub, createdAt = Math.floor(Date.now() / 1000) }) {
+  return finalizeEvent({
+    kind: SYNC_ENC_INVITE_PROOF_KIND,
+    created_at: createdAt,
+    content: '',
+    tags: [['protocol', SYNC_ENC_INVITE_PROTOCOL], ['workspace_id', workspaceId], ['invite_id', inviteId], ['actor_npub', actorNpub]],
+  }, proofSecret);
+}
+
+/** Wrap K for the invite's wrap public key using the inviter's NIP-44 encryptor. */
+export async function wrapKeyForInvite({ encrypt, wrapPubkey, workspaceId, epoch, keyBytes }) {
+  return encrypt(wrapPubkey, wrapKeyPlaintext(workspaceId, epoch, keyBytes));
+}
+
+/** Invitee opens one invite wrap with the derived wrap secret key. Returns raw key bytes (caller zeroes). */
+export function openInviteWrap({ wrapSecret, wrapperNpub, workspaceId, epoch, wrappedKey }) {
+  let text;
+  try {
+    text = nip44.v2.decrypt(wrappedKey, nip44.v2.utils.getConversationKey(wrapSecret, npubToHex(wrapperNpub)));
+  } catch { throw new SyncEncError('invalid_wrapped_key', 'invite wrap did not authenticate'); }
+  return parseWrappedKeyPlaintext(text, { workspaceId, epoch });
+}
+
+/**
+ * Fragment-only invite link: the secret lives after "#" so a browser never sends it to any server.
+ * The Tower host (public) rides along so the invitee knows which backend to redeem against.
+ */
+export function buildInviteFragment({ workspaceId, inviteId, secret, towerUrl = '' }) {
+  return `#nssync-invite=${workspaceId}.${inviteId}.${b64urlEncode(secret)}${towerUrl ? `&tower=${encodeURIComponent(towerUrl)}` : ''}`;
+}
+export function parseInviteFragment(text) {
+  const match = /nssync-invite=([0-9a-f-]{36})\.([0-9a-f-]{36})\.([A-Za-z0-9_-]{43})(?:&tower=([^&#\s]*))?(?:$|&|#)/.exec(String(text || ''));
+  if (!match || !isLowerUuid(match[1]) || !isLowerUuid(match[2])) return null;
+  let towerUrl = '';
+  try { towerUrl = match[4] ? decodeURIComponent(match[4]) : ''; } catch { towerUrl = ''; }
+  if (towerUrl && !/^https?:\/\//i.test(towerUrl)) towerUrl = '';
+  return { workspaceId: match[1], inviteId: match[2], secret: b64urlDecode(match[3], 'invite secret'), towerUrl };
 }

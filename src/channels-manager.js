@@ -1305,6 +1305,9 @@ export const channelsManagerMixin = {
     }
     let members = [...byNpub.values()];
     if (!isCurrent()) return [];
+    // Encrypted workspace: names are sealed per workspace and opened here, before the local directory is written.
+    members = await this.overlaySyncEncryptionDisplayNames?.(members, { workspaceId, baseUrl, appNpub }) || members;
+    if (!isCurrent()) return [];
     if (hasWorkspaceDb()) {
       const existingMembers = await getWorkspaceMembers(workspaceId);
       if (!isCurrent()) return [];
@@ -1389,6 +1392,15 @@ export const channelsManagerMixin = {
     try {
       const { workspaceId, baseUrl, appNpub } = resolveTowerPgWorkspaceContext(this);
       if (!workspaceId || !baseUrl) throw new Error('Flight Deck PG workspace is not connected');
+      if (this.syncEncEnabled) {
+        // Encrypted workspace: the name is sealed per workspace and the global actor name is never written.
+        await this.saveSyncEncryptionProfile(member, displayName);
+        this.pgWorkspaceMembers = (this.pgWorkspaceMembers || []).map((candidate) =>
+          String(candidate?.actor_id || candidate?.id || '') === actorId ? { ...candidate, display_name: displayName } : candidate);
+        this.pgWorkspaceMemberProfileEditingActorId = '';
+        this.pgWorkspaceMemberProfileDraft = '';
+        return;
+      }
       const result = await updateTowerPgWorkspaceMemberProfile(this,
         workspaceId,
         actorId,
@@ -4453,6 +4465,13 @@ export const channelsManagerMixin = {
       }, { baseUrl, appNpub });
       this.pgWorkspaceMemberNpub = '';
       this.pgWorkspaceMemberAddNotice = 'Member added. Give them access with a group or channel access.';
+      if (this.syncEncEnabled) {
+        // Encrypted workspace: the new member sees nothing until a key holder wraps every retained epoch for them.
+        const shared = await this.shareSyncEncryptionKeys([memberNpub]);
+        this.pgWorkspaceMemberAddNotice = shared
+          ? 'Member added and given the workspace key. Give them access with a group or channel access.'
+          : 'Member added, but the workspace key was not shared yet. They will wait until you share it from Encryption.';
+      }
       this.scheduleGroupsRefresh({ force: true, minIntervalMs: 0 }, 'PG group write');
       Promise.resolve()
         .then(() => this.refreshTowerPgWorkspaceMembers?.({ reason: 'mutation', force: true, limit: 200 }))

@@ -54,7 +54,9 @@ import { canonicalDocumentAgentMentions } from './document-agent-mentions.js';
 import { canonicalActorMentions } from './mention-composer.js';
 import { canonicalAgentMentionsFromSelection } from './agent-direct-chat.js';
 import { createDiagnosticOperation, finishDiagnosticOperation, emitDiagnostic } from './diagnostics-events.js';
-import { isSyncEncryptedWorkspace, newSyncRecordId, sealMessage, sealTask } from './sync-encryption-runtime.js';
+import {
+  isSyncEncryptedWorkspace, newSyncRecordId, sealComment, sealDoc, sealFileMeta, sealFolder, sealMessage, sealTask, sealThread,
+} from './sync-encryption-runtime.js';
 import { isLowerUuid, parseSyncEnvelope } from './crypto/sync-encryption.js';
 
 function trimText(value) {
@@ -297,7 +299,7 @@ export async function createTowerPgDocFromLocal(store, document) {
   if (!context.workspaceId || !context.workspaceOwnerNpub || !context.baseUrl) throw new Error('Tower PG workspace is not ready');
   const { recordContext, channel } = resolveTowerPgChannelForRecord(store, document);
   if (!channel?.record_id) throw new Error('Selected PG channel does not match the document scope');
-  const body = {
+  let body = {
     title: document.title || 'Untitled document',
     storage_object_id: document.content_storage_object_id || document.storage_object_id,
     summary: document.content || null,
@@ -307,6 +309,16 @@ export async function createTowerPgDocFromLocal(store, document) {
     },
     mentions: canonicalDocumentAgentMentions(document.content),
   };
+  if (await isSyncEncryptedWorkspace(context.workspaceId, pgRequestOptions(context))) {
+    // The title is sealed; the body is the sealed storage object. Summary and metadata never travel.
+    const docId = newSyncRecordId();
+    body = {
+      id: docId,
+      enc: await sealDoc({ workspaceId: context.workspaceId, channelId: channel.record_id, docId, title: body.title }),
+      storage_object_id: body.storage_object_id,
+      mentions: structuralMentions(body.mentions),
+    };
+  }
   // A previous POST may have committed even when its response was lost. The
   // uploaded storage object is unique to this logical create, so reconcile it
   // before retrying and after ambiguous transport/server failures.
@@ -344,7 +356,8 @@ export async function updateTowerPgDocFromLocal(store, document, previousDocumen
   const context = resolveTowerPgWorkspaceContext(store);
   if (!context.workspaceId || !document?.record_id) throw new Error('Tower PG doc is not ready');
   const bodySave = Boolean(document.content_storage_object_id || document.storage_object_id);
-  const saveBody = {
+  const syncEncrypted = await isSyncEncryptedWorkspace(context.workspaceId, pgRequestOptions(context));
+  let saveBody = {
     row_version: document.pg_save_base_row_version ?? previousDocument?.version ?? document.version ?? undefined,
     ...(bodySave ? { base_available: document.pg_save_base_available !== false } : {}),
     ...(bodySave && document.pg_save_base_version_id ? { base_version_id: document.pg_save_base_version_id } : {}),
@@ -359,6 +372,22 @@ export async function updateTowerPgDocFromLocal(store, document, previousDocumen
     },
     mentions: canonicalDocumentAgentMentions(document.content),
   };
+  if (syncEncrypted) {
+    const channelId = trimText(document.pg_channel_id || document.channel_id)
+      || trimText(resolveTowerPgChannelForRecord(store, document).channel?.record_id);
+    if (!channelId) throw new Error('Tower PG doc channel is missing');
+    const { row_version: rowVersion, base_available: baseAvailable, base_version_id: baseVersionId,
+      base_body_sha256_hex: baseSha, storage_object_id: storageObjectId, mentions: docMentions } = saveBody;
+    saveBody = {
+      row_version: rowVersion,
+      ...(baseAvailable !== undefined ? { base_available: baseAvailable } : {}),
+      ...(baseVersionId ? { base_version_id: baseVersionId } : {}),
+      ...(baseSha ? { base_body_sha256_hex: baseSha } : {}),
+      enc: await sealDoc({ workspaceId: context.workspaceId, channelId, docId: document.record_id, title: document.title || 'Untitled document' }),
+      ...(storageObjectId ? { storage_object_id: storageObjectId } : {}),
+      mentions: structuralMentions(docMentions),
+    };
+  }
   const body = document.pg_save_requires_lease === false
     ? saveBody
     : addPgEditLeaseToSaveBody(store, previousDocument || document, 'document', saveBody);
@@ -403,6 +432,22 @@ export async function createTowerPgFileFromLocal(store, file) {
   if (!context.workspaceId || !context.workspaceOwnerNpub || !context.baseUrl) throw new Error('Tower PG workspace is not ready');
   const { recordContext, channel } = resolveTowerPgChannelForRecord(store, file);
   if (!channel?.record_id) throw new Error('Selected PG channel does not match the file scope');
+  if (await isSyncEncryptedWorkspace(context.workspaceId, pgRequestOptions(context))) {
+    const fileId = newSyncRecordId();
+    const sealedResult = await createTowerPgChannelFile(context.workspaceId, channel.record_id, {
+      id: fileId,
+      enc: await sealFileMeta({
+        workspaceId: context.workspaceId, channelId: channel.record_id, fileId,
+        displayName: file.display_name || file.title || '', description: file.description || file.content || null,
+        mime: file.content_type || file.content_storage_content_type || null,
+        size: file.size_bytes ?? file.content_size_bytes ?? null,
+        metadata: pgMetadataWithThread(pgFileMetadata(file), recordContext.threadId),
+      }),
+      storage_object_id: file.storage_object_id || file.content_storage_object_id,
+      ...(file.folder_id || file.pg_folder_id ? { folder_id: file.folder_id || file.pg_folder_id } : {}),
+    }, pgRequestOptions(context));
+    return mapPgFileToLocalDocument(sealedResult.file, { workspaceOwnerNpub: context.workspaceOwnerNpub });
+  }
   const result = await createTowerPgChannelFile(context.workspaceId, channel.record_id, {
     storage_object_id: file.storage_object_id || file.content_storage_object_id,
     folder_id: file.folder_id || file.pg_folder_id || null,
@@ -420,6 +465,19 @@ export async function updateTowerPgFileFromLocal(store, file, previous = null) {
   if (!channel?.record_id) throw new Error('Selected PG channel does not match the file scope');
   const snapshot = pgFileMetadata(file, previous);
   const metadata = pgMetadataWithThread(snapshot, recordContext.threadId);
+  if (await isSyncEncryptedWorkspace(context.workspaceId, pgRequestOptions(context))) {
+    const sealedResult = await updateTowerPgFile(context.workspaceId, file.record_id, {
+      row_version: previous?.version || file.version || undefined,
+      enc: await sealFileMeta({
+        workspaceId: context.workspaceId, channelId: channel.record_id, fileId: file.record_id,
+        displayName: file.display_name || file.title || '', description: file.description || file.content || null,
+        mime: file.content_type || file.content_storage_content_type || null,
+        size: file.size_bytes ?? file.content_size_bytes ?? null, metadata,
+      }),
+      folder_id: file.folder_id ?? file.pg_folder_id ?? null,
+    }, pgRequestOptions(context));
+    return mapPgFileToLocalDocument(sealedResult.file, { workspaceOwnerNpub: context.workspaceOwnerNpub });
+  }
   const result = await updateTowerPgFile(context.workspaceId, file.record_id, {
     row_version: previous?.version || file.version || undefined,
     channel_id: channel.record_id,
@@ -439,6 +497,15 @@ export async function createTowerPgFileFolderFromLocal(store, folder) {
     pg_channel_id: folder.channel_id,
   });
   if (!channel?.record_id) throw new Error('Selected PG channel does not match the folder scope');
+  if (await isSyncEncryptedWorkspace(context.workspaceId, pgRequestOptions(context))) {
+    const folderId = newSyncRecordId();
+    const sealedResult = await createTowerPgChannelFileFolder(context.workspaceId, channel.record_id, {
+      id: folderId,
+      enc: await sealFolder({ workspaceId: context.workspaceId, channelId: channel.record_id, folderId, title: folder.title }),
+      parent_folder_id: folder.parent_folder_id || null,
+    }, pgRequestOptions(context));
+    return mapPgFileFolderToLocal(sealedResult.folder);
+  }
   const result = await createTowerPgChannelFileFolder(context.workspaceId, channel.record_id, {
     title: folder.title,
     parent_folder_id: folder.parent_folder_id || null,
@@ -597,6 +664,18 @@ export async function createTowerPgTaskCommentFromLocal(store, comment, contextO
   if (clientRecordId) metadata.client_record_id = clientRecordId;
   const mentions = canonicalCommentMentions(comment.body);
   metadata.mentions = mentions;
+  if (await isSyncEncryptedWorkspace(context.workspaceId, pgRequestOptions(context))) {
+    const commentId = newSyncRecordId();
+    const sealedResult = await createTowerPgTaskComment(context.workspaceId, comment.target_record_id, {
+      id: commentId,
+      enc: await sealComment({ workspaceId: context.workspaceId, parentId: comment.target_record_id, commentId, body: comment.body, metadata }),
+      ...(comment.pg_thread_id ? { thread_id: comment.pg_thread_id } : {}),
+      mentions: structuralMentions(mentions),
+    }, pgRequestOptions(context));
+    return mapPgTaskCommentToLocal(sealedResult.comment, {
+      workspaceOwnerNpub: context.workspaceOwnerNpub, senderNpub: context.sessionNpub || store?.session?.npub,
+    });
+  }
   const result = await createTowerPgTaskComment(context.workspaceId, comment.target_record_id, {
     body: comment.body,
     ...(comment.pg_thread_id ? { thread_id: comment.pg_thread_id } : {}),
@@ -624,12 +703,22 @@ export async function createTowerPgDocCommentFromLocal(store, comment) {
   metadata.comment_status = comment.comment_status || metadata.comment_status || 'open';
   const mentions = canonicalCommentMentions(comment.body);
   metadata.mentions = mentions;
-  const body = {
+  let body = {
     body: comment.body,
     ...(comment.parent_comment_id ? { parent_comment_id: comment.parent_comment_id } : {}),
     mentions,
     metadata,
   };
+  if (await isSyncEncryptedWorkspace(context.workspaceId, pgRequestOptions(context))) {
+    // Anchors, quotes and the opening status are private; only the structural parent link and recipients travel.
+    const commentId = newSyncRecordId();
+    body = {
+      id: commentId,
+      enc: await sealComment({ workspaceId: context.workspaceId, parentId: comment.target_record_id, commentId, body: comment.body, metadata }),
+      ...(comment.parent_comment_id ? { parent_comment_id: comment.parent_comment_id } : {}),
+      mentions: structuralMentions(mentions),
+    };
+  }
   const result = await createTowerPgDocComment(context.workspaceId, comment.target_record_id, body, pgRequestOptions(context));
   return mapPgDocCommentToLocal(result.comment, {
     workspaceOwnerNpub: context.workspaceOwnerNpub,
@@ -878,10 +967,19 @@ export async function updateTowerPgThreadTitleFromLocal(store, threadRow, title)
   const intendedTitle = trimText(title);
   const diagnosticOperation = createDiagnosticOperation('thread-rename');
   const requestOptions = { ...pgRequestOptions(context), diagnosticOperation };
-  const updateTitle = (rowVersion) => updateTowerPgThread(context.workspaceId, threadId, {
-    title: intendedTitle,
-    ...(Number(rowVersion) > 0 ? { row_version: Number(rowVersion) } : {}),
-  }, requestOptions);
+  const syncEncrypted = await isSyncEncryptedWorkspace(context.workspaceId, pgRequestOptions(context));
+  const sealedThreadBody = async (rowVersion) => {
+    const channelId = trimText(threadRow?.channel_id || threadRow?.pg_channel_id);
+    if (!channelId) throw new Error('Thread channel is required to rename it in an encrypted workspace');
+    if (!(Number(rowVersion) > 0)) throw new Error('Thread revision is required to rename it in an encrypted workspace');
+    return {
+      enc: await sealThread({ workspaceId: context.workspaceId, channelId, threadId, title: intendedTitle }),
+      row_version: Number(rowVersion),
+    };
+  };
+  const updateTitle = async (rowVersion) => updateTowerPgThread(context.workspaceId, threadId, syncEncrypted
+    ? await sealedThreadBody(rowVersion)
+    : { title: intendedTitle, ...(Number(rowVersion) > 0 ? { row_version: Number(rowVersion) } : {}) }, requestOptions);
   let result;
   let recovered = false;
   try {
@@ -935,7 +1033,7 @@ export async function updateTowerPgMessageFromLocal(store, message, { body, ment
       body: sealed.signedBody, workspaceId: context.workspaceId, channelId, threadId, messageId, revision: rowVersion + 1,
     });
     const sealedResult = await updateTowerPgMessage(context.workspaceId, messageId, {
-      enc: sealed.enc, expected_row_version: rowVersion, message_signature: sealedSignature,
+      enc: sealed.enc, row_version: rowVersion, message_signature: sealedSignature,
     }, pgRequestOptions(context));
     const sealedThreads = new Map();
     if (threadId) sealedThreads.set(threadId, { id: threadId, source_message_id: trimText(message?.parent_message_id) || messageId });

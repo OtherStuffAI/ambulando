@@ -123,6 +123,12 @@ export const workspaceMemberAdminMixin = {
       // The acknowledged removal is already durable locally. Directory failure
       // is a refresh failure, never a failed removal or permission to retry it.
       const refreshed = await Promise.allSettled([this.refreshTowerPgWorkspaceMembers?.({ reason: 'mutation', force: true }), this.refreshGroups?.({ reason: 'mutation', force: true, minIntervalMs: 0 })]);
+      if (this.syncEncEnabled) {
+        // Removal protects only content written after the key changes: rotate at once. Writes are blocked
+        // by the server until then; on failure the Encryption panel keeps a manual Rotate button.
+        await this.refreshSyncEncryption?.({ force: true });
+        if (this.syncEnc?.rotationRequired) await this.rotateSyncEncryption?.();
+      }
       if (contextKey(resolveTowerPgWorkspaceContext(this)) === selected.contextKey && refreshed.some(result => result.status === 'rejected')) {
         this.pgWorkspaceMemberAddNotice += ' Some access details could not refresh; reconnect to update them.';
       }

@@ -76,14 +76,15 @@ describe('sync encryption runtime', () => {
   it('opens docs and tasks by trying types, and refuses an envelope moved to another record', async () => {
     const taskId = newSyncRecordId(); const docId = newSyncRecordId();
     const task = await sealTask({ workspaceId: WS, channelId: CHANNEL, taskId, title: `T ${MARKER}`, description: 'd', metadata: { board_order: 2 } });
-    const doc = await sealDoc({ workspaceId: WS, channelId: CHANNEL, docId, title: 'D', body: `body ${MARKER}` });
+    const doc = await sealDoc({ workspaceId: WS, channelId: CHANNEL, docId, title: `D ${MARKER}` });
     const out = await openSyncEncryptedPayload(path('/sync'), {
       tasks: [{ id: taskId, channel_id: CHANNEL, title: '[encrypted]', metadata: { sync_enc: task } }],
       docs: [{ id: docId, channel_id: CHANNEL, title: '[encrypted]', metadata: { sync_enc: doc } }],
       moved: [{ id: newSyncRecordId(), channel_id: CHANNEL, body: '[encrypted]', metadata: { sync_enc: task } }],
     });
     expect(out.tasks[0]).toMatchObject({ title: `T ${MARKER}`, description: 'd', metadata: { board_order: 2 } });
-    expect(out.docs[0]).toMatchObject({ title: 'D', summary: `body ${MARKER}` });
+    expect(out.docs[0]).toMatchObject({ title: `D ${MARKER}` });
+    expect(out.docs[0].summary).toBeUndefined(); // the body is a separate sealed blob (contract 4.7.1)
     expect(out.moved[0]).toMatchObject({ body: SYNC_UNREADABLE_BODY, sync_enc_state: 'unreadable' });
     expect(JSON.stringify(out.moved)).not.toContain('"ct"');
   });
@@ -161,8 +162,11 @@ describe('sync encryption runtime', () => {
       refused('POST', `/channels/${CHANNEL}/messages`, { id: 'not-a-uuid', enc });
       refused('POST', `/channels/${CHANNEL}/messages`, { id, enc, mentions: [{ type: 'agent', npub: 'n', label: MARKER }] });
       refused('POST', `/channels/${CHANNEL}/messages`, { id, enc, attachments: [{ storage_object_id: id, name: MARKER }] });
-      refused('PATCH', `/messages/${id}`, { enc, expected_row_version: 1, body: MARKER });
-      expect(() => assertSyncEncryptedRequest('PATCH', `/messages/${id}`, { enc, expected_row_version: 1 })).not.toThrow();
+      refused('PATCH', `/messages/${id}`, { enc, row_version: 1, body: MARKER });
+      expect(() => assertSyncEncryptedRequest('PATCH', `/messages/${id}`, { enc, row_version: 1 })).not.toThrow();
+      // Messages accept only row_version (interop review: the server rejects the expected_ alias here).
+      refused('PATCH', `/messages/${id}`, { enc, expected_row_version: 1 });
+      refused('PATCH', `/messages/${id}`, { enc });
     });
 
     it('requires sealed docs and tasks and rejects plaintext content fields', () => {
@@ -171,7 +175,9 @@ describe('sync encryption runtime', () => {
       refused('POST', `/channels/${CHANNEL}/tasks`, { id, enc, description: MARKER });
       refused('POST', `/channels/${CHANNEL}/tasks`, { title: MARKER, state: 'new' });
       refused('PATCH', `/docs/${id}`, { title: MARKER, row_version: 1 });
-      refused('POST', `/channels/${CHANNEL}/docs`, { id, enc, storage_object_id: id });
+      expect(() => assertSyncEncryptedRequest('POST', `/channels/${CHANNEL}/docs`, { id, enc, storage_object_id: id })).not.toThrow();
+      refused('POST', `/channels/${CHANNEL}/docs`, { id, enc, storage_object_id: id, title: MARKER });
+      refused('POST', `/channels/${CHANNEL}/docs`, { id, storage_object_id: id });
     });
 
     it('allows only neutral blob preparation', () => {
@@ -183,9 +189,9 @@ describe('sync encryption runtime', () => {
 
     it('refuses everything not explicitly supported, including search and raw v5 writes', () => {
       for (const [method, rest] of [
-        ['POST', `/docs/${id}/comments`], ['POST', `/tasks/${id}/comments`], ['POST', `/messages/${id}/reactions`],
-        ['POST', `/channels/${CHANNEL}/files`], ['POST', `/channels/${CHANNEL}/audio-notes`], ['POST', '/daily-notes'],
-        ['POST', '/canvases'], ['PATCH', `/threads/${id}`], ['PATCH', `/members/${id}/profile`], ['POST', '/groups'],
+        ['POST', `/messages/${id}/reactions`],
+        ['POST', `/channels/${CHANNEL}/audio-notes`], ['POST', '/daily-notes'],
+        ['POST', '/canvases'], ['PATCH', `/members/${id}/profile`], ['POST', '/groups'],
         ['POST', '/wapps'], ['PUT', '/anything'],
       ]) refused(method, rest, { text: MARKER }, SyncEncryptionUnsupportedError);
       refused('GET', '/search', undefined, SyncEncryptionUnsupportedError);

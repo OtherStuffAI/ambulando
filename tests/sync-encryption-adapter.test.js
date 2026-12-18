@@ -78,13 +78,13 @@ describe('adapter sealing in an encrypted workspace', () => {
   });
 
   it('re-seals an edit with existing private metadata and the expected row version', async () => {
-    mock.updateTowerPgMessage.mockImplementation(async (_w, id, body) => ({ message: serverRow(id, { metadata: { sync_enc: body.enc }, row_version: body.expected_row_version + 1 }) }));
+    mock.updateTowerPgMessage.mockImplementation(async (_w, id, body) => ({ message: serverRow(id, { metadata: { sync_enc: body.enc }, row_version: body.row_version + 1 }) }));
     const id = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
     await updateTowerPgMessageFromLocal(store(), { record_id: id, channel_id: CHANNEL, pg_thread_id: 'thread-1', version: 4, pg_metadata: { attachments: [{ name: MARKER }] } }, { body: `edit ${MARKER}` });
     const [, , sent] = mock.updateTowerPgMessage.mock.calls[0];
-    expect(Object.keys(sent).sort()).toEqual(['enc', 'expected_row_version', 'message_signature']);
+    expect(Object.keys(sent).sort()).toEqual(['enc', 'message_signature', 'row_version']);
     expect(JSON.stringify(sent)).not.toContain(MARKER);
-    expect(sent.expected_row_version).toBe(4);
+    expect(sent.row_version).toBe(4); // messages accept row_version only
     expect(sent.message_signature.nostr_event.tags).toEqual(expect.arrayContaining([['revision', '5']]));
   });
 

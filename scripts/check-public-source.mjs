@@ -48,6 +48,9 @@ const approvedSyntheticNpubs = new Set([
   join('npub1ujfahuwppkq0xkq7fyzfxzc5qnxxcyuspms8tpr5l222h6xye5fs', 'ccv64k'),
   join('npub1979aung6qusfx4d55ujs5hz39r5ghp9am3se4d7t4r2knvjqaljq', 'evzcrp'),
   join('npub1lluhh4t4tmh2ggz98g2r25346wp0v3e0s452rze0q4apgcpfw4tq', 'f7pfhd'),
+  // nstack-sync-v1 cross-client vector actors (public test values derived from published test secrets).
+  join('npub1fu64hh9hes90w2808n8tjc2ajp5yhddjef0ctx4s7zmsgp6cwx4qg', 'y4eg9'),
+  join('npub1gekhljh9v0jukzdq6xrshdvqx3yqgctc0xs5jjw0yg597xaw8uns4', '7vduw'),
 ]);
 const npubPattern = /\bnpub1[023456789acdefghjklmnpqrstuvwxyz]{58}\b/gi;
 const prohibitedSecretValues = [

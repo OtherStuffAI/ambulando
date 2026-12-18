@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest';
+import { nip19, verifyEvent } from 'nostr-tools';
 import vectors from './fixtures/workspace-sync-encryption-v1-vectors.json';
 import {
   SyncEncError, b64urlDecode, b64urlEncode, bytesToHex, canonicalEnvelopeJson, envelopeDigestHex, hexToBytes,
   importWorkspaceKey, openBlob, openEnvelope, openEnvelopeJson, parseSyncEnvelope, rawSecretNip44, sealBlob,
   sealBlobWithNonceForVectors, sealEnvelope, sealEnvelopeWithNonceForVectors, syncAad, syncSignedBody,
   unwrapWorkspaceKey, wrapKeyPlaintext, wrapWorkspaceKey, hasSyncBlobMagic, parseSyncBlobHeader,
+  SYNC_ENC_INVITE_PROOF_KIND, buildInviteFragment, buildInviteProofEvent, deriveInviteKeys, openInviteWrap, parseInviteFragment,
+  wrapKeyForInvite,
 } from '../src/crypto/sync-encryption.js';
 
 const key = () => importWorkspaceKey(hexToBytes(vectors.workspace_key_epoch_1_hex));
@@ -88,5 +91,65 @@ describe('workspace-sync-encryption-v1 cross-client vectors', () => {
     expect(b64urlEncode(b64urlDecode(vectors.message.envelope.ct))).toBe(vectors.message.envelope.ct);
     expect(() => parseSyncEnvelope({ ...vectors.message.envelope, extra: 1 })).toThrow(SyncEncError);
     expect(() => parseSyncEnvelope({ ...vectors.message.envelope, epoch: 0 })).toThrow(SyncEncError);
+  });
+
+  describe('record types (contract 2.2 table)', () => {
+    it.each(vectors.record_types.map((row) => [row.type, row]))('reproduces and opens the %s vector byte for byte', async (type, row) => {
+      const aad = { workspaceId: vectors.workspace_id, type, context: row.context };
+      expect(dec.decode(syncAad({ ...aad, epoch: row.epoch }))).toBe(row.aad_utf8);
+      const envelope = await sealEnvelopeWithNonceForVectors(await key(), row.epoch, row.plaintext_utf8, aad, hexToBytes(vectors.message.nonce_hex));
+      expect(envelope).toEqual(row.envelope);
+      expect(dec.decode(await openEnvelope(await key(), row.envelope, aad))).toBe(row.plaintext_utf8);
+      // The same ciphertext never opens as another type or under another context.
+      const other = type === 'task' ? 'comment' : 'task';
+      await expect(openEnvelope(await key(), row.envelope, { ...aad, type: other })).rejects.toMatchObject({ code: 'sync_decrypt_failed' });
+      await expect(openEnvelope(await key(), row.envelope, { ...aad, context: `${vectors.channel_id}:ffffffff-0000-4111-8222-333333333333` })).rejects.toMatchObject({ code: 'sync_decrypt_failed' });
+    });
+  });
+
+  describe('out-of-band invite (contract 4.10)', () => {
+    const inv = vectors.invite;
+    const ids = { workspaceId: vectors.workspace_id, inviteId: inv.invite_id };
+    const secret = hexToBytes(inv.secret_hex);
+
+    it('derives the contract wrap and proof public keys from the secret', () => {
+      const keys = deriveInviteKeys(secret, ids);
+      expect(keys.wrapPubkey).toBe(inv.wrap_pubkey);
+      expect(keys.proofPubkey).toBe(inv.proof_pubkey);
+      expect(keys.wrapPubkey).not.toBe(keys.proofPubkey);
+    });
+
+    it('builds a verifiable kind 33361 proof with the contract tags', () => {
+      const { proofSecret, proofPubkey } = deriveInviteKeys(secret, ids);
+      const event = buildInviteProofEvent(proofSecret, { ...ids, actorNpub: inv.redeemer_npub });
+      expect(event.kind).toBe(SYNC_ENC_INVITE_PROOF_KIND);
+      expect(event.kind).toBe(inv.proof_event_kind);
+      expect(event.tags).toEqual(inv.proof_event_tags);
+      expect(event.content).toBe('');
+      expect(event.pubkey).toBe(proofPubkey);
+      expect(verifyEvent(event)).toBe(true);
+    });
+
+    it('wraps K for the invite wrap key and opens it with the derived secret, bound to workspace and epoch', async () => {
+      const { wrapSecret, wrapPubkey } = deriveInviteKeys(secret, ids);
+      const alice = rawSecretNip44(hexToBytes(vectors.alice.secret_key_hex));
+      const raw = hexToBytes(vectors.workspace_key_epoch_1_hex);
+      const wrapped = await wrapKeyForInvite({ encrypt: alice.encrypt, wrapPubkey, workspaceId: vectors.workspace_id, epoch: 1, keyBytes: raw });
+      const opened = openInviteWrap({ wrapSecret, wrapperNpub: vectors.alice.npub, workspaceId: vectors.workspace_id, epoch: 1, wrappedKey: wrapped });
+      expect(bytesToHex(opened)).toBe(vectors.workspace_key_epoch_1_hex);
+      expect(() => openInviteWrap({ wrapSecret, wrapperNpub: vectors.alice.npub, workspaceId: vectors.workspace_id, epoch: 2, wrappedKey: wrapped })).toThrow(SyncEncError);
+      expect(() => openInviteWrap({ wrapSecret: deriveInviteKeys(new Uint8Array(32).fill(9), ids).wrapSecret, wrapperNpub: vectors.alice.npub, workspaceId: vectors.workspace_id, epoch: 1, wrappedKey: wrapped })).toThrow(SyncEncError);
+    });
+
+    it('keeps the secret in the URL fragment only and round-trips it', () => {
+      const fragment = buildInviteFragment({ ...ids, secret });
+      expect(fragment.startsWith('#nssync-invite=')).toBe(true);
+      expect(parseInviteFragment(`https://app.example/${fragment}`)).toEqual({ ...ids, secret, towerUrl: '' });
+      const withHost = buildInviteFragment({ ...ids, secret, towerUrl: 'https://tower.example:8443' });
+      expect(parseInviteFragment(withHost)).toEqual({ ...ids, secret, towerUrl: 'https://tower.example:8443' });
+      expect(parseInviteFragment(buildInviteFragment({ ...ids, secret, towerUrl: 'javascript:alert(1)' })).towerUrl).toBe('');
+      expect(parseInviteFragment('https://app.example/?nssync-invite=x')).toBeNull();
+      expect(nip19.decode(inv.redeemer_npub).type).toBe('npub');
+    });
   });
 });

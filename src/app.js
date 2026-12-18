@@ -78,6 +78,7 @@ import { textAttachmentViewerMixin } from './text-attachment-viewer.js';
 import { firstLinePreview } from './text-attachments.js';
 import { readAloudManagerMixin } from './read-aloud.js';
 import { reactionsManagerMixin } from './reactions-manager.js';
+import { syncEncryptionStoreMixin } from './sync-encryption-store.js';
 import { syncManagerMixin } from './sync-manager.js';
 import { peopleProfilesManagerMixin } from './people-profiles-manager.js';
 import { connectSettingsManagerMixin } from './connect-settings-manager.js';
@@ -695,6 +696,7 @@ export function initApp() {
     connectWorkspacesError: null,
     connectWorkspaceRequestDiagnostics: null,
     connectNewWorkspaceName: '',
+    connectNewWorkspaceEncrypted: false,
     connectNewWorkspaceDescription: '',
     connectCreatingWorkspace: false,
     connectHostedConfig: null,
@@ -2454,6 +2456,9 @@ export function initApp() {
         this.agentsEnabled = settings.agentsEnabled === true;
         this.contextEnabled = settings.contextEnabled === true;
       }
+      // A confidential encrypted-workspace invitation keeps its secret in the URL fragment: read it into
+      // memory once and strip it from the address bar before anything else can see it.
+      this.detectSyncEncryptionInviteLink?.();
       // Extract ?token= from URL (e.g. invite/share link) and bootstrap workspace
       if (typeof window !== 'undefined') {
         const invite = extractInviteToken(window.location.href);
@@ -10795,6 +10800,7 @@ export function initApp() {
     textAttachmentViewerMixin,
     readAloudManagerMixin,
     reactionsManagerMixin,
+    syncEncryptionStoreMixin,
     syncManagerMixin,
     driveManagerMixin,
     peopleProfilesManagerMixin,
