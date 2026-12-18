@@ -1,4 +1,6 @@
 import { liveQuery } from 'dexie';
+import { getTowerPgThread, updateTowerPgThread } from './api.js';
+import { hydrateTowerPgThreadMetadata } from './pg-read-hydrator.js';
 import Alpine from 'alpinejs';
 import { getWorkspaceDb } from './db.js';
 import { resolveTowerPgWorkspaceContext } from './pg-workspace-context.js';
@@ -21,6 +23,44 @@ export function readThreadArtefactMembers(metadata) {
     const member = { kind: item.kind, id: item.id.toLowerCase() };
     return [`${member.kind}:${member.id}`, member];
   })).values()];
+}
+
+// Remove one canonical identity, never replay a cached whole list or an uncertain write.
+export async function removeThreadArtefactMembership(member, { read, write, assertCurrent }) {
+  if (!member || !['doc', 'file'].includes(member.kind) || typeof member.id !== 'string' || !UUID.test(member.id)) throw new Error('Invalid attachment identity');
+  member = { kind: member.kind, id: member.id.toLowerCase() };
+  const contains = members => members?.some(item => item.kind === member.kind && item.id === member.id.toLowerCase());
+  const membersOf = row => {
+    if (row.metadata != null && !object(row.metadata)) throw new Error('Unsupported thread metadata');
+    return readThreadArtefactMembers(row.metadata || {});
+  };
+  for (let attempt = 0; attempt < 4; attempt++) {
+    assertCurrent();
+    const base = await read();
+    assertCurrent();
+    const members = membersOf(base);
+    if (members === null) throw new Error('Thread attachments are no longer initialized. Refresh before retrying.');
+    if (!contains(members)) return base;
+    if (base.can_write === false || base.archived_at || base.record_state === 'archived') throw new Error('This thread cannot be changed.');
+    const metadata = { ...base.metadata, ambulando_thread_artefacts: { version: 1,
+      items: members.filter(item => item.kind !== member.kind || item.id !== member.id.toLowerCase()) } };
+    try {
+      const saved = await write(base, metadata);
+      assertCurrent();
+      if (membersOf(saved) === null || contains(membersOf(saved))) throw new Error('Removal was not acknowledged.');
+      return saved;
+    } catch (error) {
+      assertCurrent();
+      if (error.status === 409) continue;
+      if (error.status >= 400 && error.status < 500) throw error;
+      const observed = await read();
+      assertCurrent();
+      const current = membersOf(observed);
+      if (current !== null && !contains(current)) return observed;
+      throw new Error('Removal could not be confirmed. Latest attachments were refreshed; retry explicitly if still wanted.', { cause: error });
+    }
+  }
+  throw new Error('Attachments changed repeatedly. Refresh and retry.');
 }
 
 function boundary(store) {
@@ -84,7 +124,7 @@ export const threadArtefactBrowserMixin = {
     if (!this.isTowerPgMode || !threadId || !channelId || !context.workspaceId || this.deckThreadComposerOpen) return;
     const control = { db: getWorkspaceDb(), boundary: boundary(this), threadId, channelId, workspaceId: context.workspaceId, request: 0, visitId: crypto.randomUUID() };
     controllers.set(this, control);
-    this.threadArtefactBrowser = { boundary: control.boundary, rows: [], version: null, confirmedVersion: null, busy: false, error: '', formatError: '', cacheError: '', status: 'Reading cached attachments…' };
+    this.threadArtefactBrowser = { boundary: control.boundary, rows: [], version: null, confirmedVersion: null, busy: false, removing: false, error: '', formatError: '', cacheError: '', status: 'Reading cached attachments…' };
     control.subscription = liveQuery(() => readList(control)).subscribe({
       next: list => {
         if (!active(this, control)) return;
@@ -123,9 +163,59 @@ export const threadArtefactBrowserMixin = {
       if (current()) this.threadArtefactBrowser.busy = false;
     }
   },
+  async removeThreadArtefactMember(member) {
+    const control = controllers.get(this);
+    if (!control || !active(this, control) || this.threadArtefactBrowser.busy || this.internalLinkOpening) return;
+    const assertCurrent = () => {
+      if (!active(this, control)) throw new Error('Thread attachment visit changed');
+      if (globalThis.navigator?.onLine === false) throw new Error('Offline. Removal requires a connection; nothing is queued.');
+    };
+    const context = resolveTowerPgWorkspaceContext(this);
+    const options = { baseUrl: context.baseUrl, appNpub: context.appNpub, beforeRequest: assertCurrent };
+    const hydrate = async request => {
+      assertCurrent();
+      let canonical;
+      await hydrateTowerPgThreadMetadata(this, control.threadId, { channelId: control.channelId,
+        isCurrent: () => active(this, control), getTowerPgThread: async () => {
+          assertCurrent();
+          const result = await request();
+          assertCurrent();
+          canonical = result?.thread || result;
+          return result;
+        } });
+      assertCurrent();
+      const accepted = await readList(control);
+      assertCurrent();
+      if (accepted.cacheError || accepted.version !== canonical.row_version) throw new Error('Canonical attachments were not accepted locally. Refresh before retrying.');
+      return canonical;
+    };
+    Object.assign(this.threadArtefactBrowser, { busy: true, removing: true, error: '', status: 'Removing attachment from thread…' });
+    try {
+      const saved = await removeThreadArtefactMembership(member, {
+        assertCurrent,
+        read: () => hydrate(() => getTowerPgThread(context.workspaceId, control.threadId, options)),
+        write: (base, metadata) => hydrate(async () => {
+          const result = await updateTowerPgThread(context.workspaceId, control.threadId, { row_version: base.row_version, metadata }, options);
+          if (!Number.isSafeInteger(result?.thread?.row_version) || result.thread.row_version <= base.row_version) throw new Error('Invalid removal acknowledgement');
+          return result;
+        }),
+      });
+      const list = await readList(control);
+      assertCurrent();
+      Object.assign(this.threadArtefactBrowser, { formatError: '' }, list, { confirmedVersion: saved.row_version,
+        status: list.version === saved.row_version && !list.cacheError && !list.formatError ? 'Removed from thread · source preserved' : 'Attachments changed again · refresh to confirm' });
+      (this.$nextTick || Alpine.nextTick)(() => {
+        if (active(this, control)) document.getElementById('thread-artefacts-heading')?.focus();
+      });
+    } catch (error) {
+      if (active(this, control)) Object.assign(this.threadArtefactBrowser, { error: error.message, status: 'Removal not confirmed · refresh or retry' });
+    } finally {
+      if (active(this, control)) Object.assign(this.threadArtefactBrowser, { busy: false, removing: false });
+    }
+  },
   async openThreadArtefactMember(member) {
     const control = controllers.get(this);
-    if (!control || !active(this, control)) return;
+    if (!control || !active(this, control) || this.threadArtefactBrowser.removing) return;
     try {
       const list = await readList(control);
       if (!active(this, control)) return;

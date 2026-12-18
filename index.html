@@ -4776,7 +4776,7 @@
                   <button type="button" class="btn-secondary" :disabled="$store.chat.threadArtefactBrowser?.busy" @click="$store.chat.refreshThreadArtefactBrowser()">Refresh attachments</button>
                   <button type="button" class="thread-close-btn" aria-label="Close artefact list" @click="$store.chat.closeThreadArtefactBrowser()">&times;</button>
                 </div>
-                <p>Attachments shared by this thread. Open in the existing viewer.</p>
+                <p>Attachments shared by this thread. Removing an attachment keeps its source and local edits.</p>
                 <p role="status" x-text="$store.chat.threadArtefactBrowser?.status"></p>
                 <p class="error-text" role="alert" x-show="$store.chat.threadArtefactBrowser?.error" x-text="$store.chat.threadArtefactBrowser?.error"></p>
                 <p class="error-text" role="alert" x-show="$store.chat.threadArtefactBrowser?.cacheError" x-text="$store.chat.threadArtefactBrowser?.cacheError"></p>
@@ -4784,7 +4784,7 @@
                 <p x-show="!$store.chat.threadArtefactBrowser?.rows.length && !$store.chat.threadArtefactBrowser?.formatError">No shared attachments in the available thread list.</p>
                 <ul>
                   <template x-for="member in ($store.chat.threadArtefactBrowser?.rows || [])" :key="member.key">
-                    <li><button type="button" class="thread-artefact-open" :disabled="$store.chat.internalLinkOpening" @click="$store.chat.openThreadArtefactMember(member)"><span x-text="member.title"></span><small x-text="member.kind === 'doc' ? 'Document' : 'File'"></small></button></li>
+                    <li><button type="button" class="thread-artefact-open" :disabled="$store.chat.internalLinkOpening || $store.chat.threadArtefactBrowser?.removing" @click="$store.chat.openThreadArtefactMember(member)"><span x-text="member.title"></span><small x-text="member.kind === 'doc' ? 'Document' : 'File'"></small></button><button type="button" class="btn-secondary thread-artefact-remove" :disabled="$store.chat.threadArtefactBrowser?.busy || $store.chat.internalLinkOpening" :aria-label="'Remove from thread: ' + member.title" @click="$store.chat.removeThreadArtefactMember(member)">Remove from thread</button></li>
                   </template>
                 </ul>
               </section>

@@ -150,3 +150,46 @@ describe('attachment list focus visits', () => {
     } finally { vi.unstubAllGlobals(); }
   });
 });
+
+describe('shared removal hydration', () => {
+  it('accepts canonical removal through the detached hold transaction and preserves source/draft/frozen message', async () => {
+    const api = await import('../src/api.js');
+    const { upsertDocumentDraft, getDocumentDraft } = await import('../src/db.js');
+    const { readPublicationHold } = await import('../src/docs/publication-holds.js');
+    const s=subject(); s.threadInput='unsent';
+    await getWorkspaceDb().documents.put({record_id:doc,pg_workspace_id:'ws',title:'source'});
+    await upsertDocumentDraft({workspace_id:'ws',document_id:doc,content:'dirty source',draft_status:'dirty'});
+    await getWorkspaceDb().chat_messages.put({record_id:'pending',pg_create_command:{body:'frozen',metadata:{original:true}}});
+    s.toggleThreadArtefactBrowser(); await ready(s);
+    const read=vi.spyOn(api,'getTowerPgThread').mockResolvedValue({thread:remote([ref()],2)});
+    const write=vi.spyOn(api,'updateTowerPgThread').mockImplementation(async(_w,_t,body)=>({thread:{...remote([],3),metadata:body.metadata}}));
+    try {
+      await s.removeThreadArtefactMember({kind:'doc',id:doc});
+      expect(write.mock.calls[0][2].row_version).toBe(2);
+      expect(s.threadArtefactBrowser.rows).toEqual([]); expect(s.threadArtefactBrowser.status).toMatch(/Removed from thread/);
+      expect((await readPublicationHold(getWorkspaceDb(),'ws',doc))?.generation).toBeTruthy();
+      expect((await getDocumentDraft('ws',doc)).content).toBe('dirty source');
+      expect(await getWorkspaceDb().documents.get(doc)).toBeTruthy(); expect(s.threadInput).toBe('unsent');
+      expect((await getWorkspaceDb().chat_messages.get('pending')).pg_create_command).toEqual({body:'frozen',metadata:{original:true}});
+    } finally {read.mockRestore();write.mockRestore();}
+  });
+  it.each(['activeThreadId','session','currentWorkspaceKey'])('does not send a mutation after %s changes during canonical read', async field => {
+    const api=await import('../src/api.js');const s=subject();s.toggleThreadArtefactBrowser();await ready(s);
+    let release;const read=vi.spyOn(api,'getTowerPgThread').mockImplementation(()=>new Promise(resolve=>{release=resolve;}));
+    const write=vi.spyOn(api,'updateTowerPgThread');
+    try {
+      const pending=s.removeThreadArtefactMember({kind:'doc',id:doc});await vi.waitFor(()=>expect(release).toBeTypeOf('function'));
+      s[field]=field==='session'?{npub:'other'}:'other'; release({thread:remote([],3)});await pending;
+      expect(write).not.toHaveBeenCalled();expect((await getWorkspaceDb().chat_messages.get('thread')).version).toBe(2);
+    } finally {read.mockRestore();write.mockRestore();}
+  });
+});
+
+it('refuses to mutate when a newer canonical cache prevents acceptance of the read', async () => {
+  const api=await import('../src/api.js');const s=subject();s.toggleThreadArtefactBrowser();await ready(s);
+  await getWorkspaceDb().chat_messages.put(local([ref()],9));
+  const read=vi.spyOn(api,'getTowerPgThread').mockResolvedValue({thread:remote([ref()],3)});
+  const write=vi.spyOn(api,'updateTowerPgThread');
+  try {await s.removeThreadArtefactMember({kind:'doc',id:doc});expect(write).not.toHaveBeenCalled();expect(s.threadArtefactBrowser.error).toMatch(/not accepted locally/);expect((await getWorkspaceDb().chat_messages.get('thread')).version).toBe(9);}
+  finally{read.mockRestore();write.mockRestore();}
+});

@@ -1,6 +1,6 @@
 # Shared thread attachment browsing on web
 
-Status: source and synthetic browser acceptance verified for the read-only list.
+Status: source and synthetic browser acceptance verified for the attachment list; shared removal is a bounded follow-up.
 Phone (390px) and desktop (1440px) coverage exercises empty/populated refresh,
 cache observation, denial/offline/unsupported formats, late-response fencing,
 opening heading focus, Close/Escape return focus, and a guarded cached Doc viewer
@@ -18,7 +18,7 @@ Android/Mac contract: at most 32 canonical Doc/File UUID identities, strict fiel
 case-normalized IDs and deduplication. Missing membership and initialized empty
 membership are distinct in the reader. Neither becomes an inferred list of links
 from messages. Unknown formats hide the list and explain the incompatibility.
-This browser never writes membership, so it cannot initialize or resurrect it.
+Remove reads canonical membership before PATCH and never initializes absent membership.
 
 The metadata read validates thread, workspace, channel and row version before
 an existing authority-checked hydration transaction accepts it. Existing newer
@@ -43,14 +43,33 @@ Opening uses the existing guarded internal-reference route and source viewers,
 including their local draft preservation and unavailable/denied handling. Thread
 membership grants no source access and does not select a historical revision or
 add Send context. Source labels use only readable local metadata; missing labels
-show distinct numbered type labels. The browser does not mount editors or add shared
-Add/Remove controls. Opening a source uses existing navigation rather than a
+show distinct numbered type labels. The browser does not mount editors or add shared Add controls. Opening a source uses existing navigation rather than a
 retained thread editor workspace.
 
-Retained editors, shared membership mutation, historical pins/viewports, canonical
+Retained editors, shared Add, historical pins/viewports, canonical
 save-before-Send/exact panel capture and complete voice delivery remain separate
 parity work. Existing frozen retries and composer recovery are unchanged.
 The browser spec exercises actual app/template interaction with synthetic local
 stores and metadata responses, with production guarded navigation for the cached
 Doc round trip. These checks do not establish live independent-client ACLs,
 source saving or agent-context receipt.
+
+
+## Remove from thread
+
+Each listed identity has a labelled Remove from thread control. It changes only
+shared membership, preserving the Doc/File, history, draft and frozen messages.
+It does not need source access. It requires an online canonical thread read and
+an acknowledged existing metadata PATCH with the actual row_version. There is
+no optimistic removal or offline queue. Unknown metadata blocks writes; removal
+of the last member retains initialized empty membership.
+
+The bounded intent retries at most four explicit 409 conflicts on fresh metadata,
+preserving unrelated fields and concurrent members. Other denials stop. A lost
+or invalid acknowledgement triggers canonical readback, never automatic replay;
+a differing outcome requires an explicit retry. Reads and acknowledged writes
+use the existing authority-checked hydration transaction and detached-Doc hold.
+An already-started server request cannot be recalled by navigation. Visit,
+account, backend, app and database changes fence subsequent requests, signing
+completion and local hydration. No source editor or future Send target is
+introduced by this list, and frozen retries retain their captured metadata.

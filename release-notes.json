@@ -6139,6 +6139,13 @@
       ]
     },
     {
+      "buildNumber": 2791,
+      "label": "Remove shared thread attachments",
+      "notes": [
+        "Remove an attachment from a thread while keeping its source and local edits. Changes use the current shared thread version and report connection or permission failures."
+      ]
+    },
+    {
       "buildNumber": 2792,
       "label": "Resumable file transfers",
       "notes": [

@@ -1664,3 +1664,18 @@ it('blocks a message when the signing account changes even before the store catc
     expect(fetchMock).not.toHaveBeenCalled();
   } finally { globalThis.fetch = originalFetch; getActiveSessionNpub.mockReturnValue('npub1session'); }
 });
+
+it.each(['getTowerPgThread', 'updateTowerPgThread'])('fences thread membership %s after signing', async method => {
+  const api = await import('../src/api.js');
+  const { createNip98AuthHeader } = await import('../src/auth/nostr.js');
+  let current = true;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = vi.fn();
+  createNip98AuthHeader.mockImplementationOnce(async () => { current = false; return 'late-NIP98'; });
+  const options = { baseUrl: 'http://127.0.0.1:3100', beforeRequest: () => { if (!current) throw new Error('Attachment visit changed during signing'); } };
+  try {
+    const args = method === 'getTowerPgThread' ? ['w', 't', options] : ['w', 't', {row_version: 1, metadata: {}}, options];
+    await expect(api[method](...args)).rejects.toThrow('Attachment visit changed');
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  } finally { globalThis.fetch = originalFetch; }
+});

@@ -1292,14 +1292,14 @@ export async function markTowerPgResourcesViewed(workspaceId, resources, { baseU
   return json(resp, { requestUrl, method: 'POST', prefix: 'Tower PG API' });
 }
 
-export async function getTowerPgThread(workspaceId, threadId, { baseUrl = _baseUrl, appNpub = FLIGHT_DECK_PG_APP_NPUB, diagnosticOperation } = {}) {
+export async function getTowerPgThread(workspaceId, threadId, { baseUrl = _baseUrl, appNpub = FLIGHT_DECK_PG_APP_NPUB, diagnosticOperation, beforeRequest } = {}) {
   const encodedWorkspaceId = encodeURIComponent(String(workspaceId || '').trim());
   const encodedThreadId = encodeURIComponent(String(threadId || '').trim());
   if (!encodedWorkspaceId) throw new Error('Tower PG workspace id is required');
   if (!encodedThreadId) throw new Error('Tower PG thread id is required');
   const requestPath = `/api/v4/flightdeck-pg/workspaces/${encodedWorkspaceId}/threads/${encodedThreadId}`;
   const requestUrl = resolveTowerPgUrl(requestPath, baseUrl);
-  const resp = await signedTowerPgFetch(requestPath, { baseUrl, appNpub, diagnosticOperation });
+  const resp = await signedTowerPgFetch(requestPath, { baseUrl, appNpub, diagnosticOperation, beforeRequest });
   return json(resp, { requestUrl, method: 'GET', prefix: 'Tower PG API' });
 }
 
@@ -1314,14 +1314,14 @@ export async function getTowerPgMessage(workspaceId, messageId, { baseUrl = _bas
   return json(resp, { requestUrl, method: 'GET', prefix: 'Tower PG API' });
 }
 
-export async function updateTowerPgThread(workspaceId, threadId, body, { baseUrl = _baseUrl, appNpub = FLIGHT_DECK_PG_APP_NPUB, diagnosticOperation } = {}) {
+export async function updateTowerPgThread(workspaceId, threadId, body, { baseUrl = _baseUrl, appNpub = FLIGHT_DECK_PG_APP_NPUB, diagnosticOperation, beforeRequest } = {}) {
   const encodedWorkspaceId = encodeURIComponent(String(workspaceId || '').trim());
   const encodedThreadId = encodeURIComponent(String(threadId || '').trim());
   if (!encodedWorkspaceId) throw new Error('Tower PG workspace id is required');
   if (!encodedThreadId) throw new Error('Tower PG thread id is required');
   const requestPath = `/api/v4/flightdeck-pg/workspaces/${encodedWorkspaceId}/threads/${encodedThreadId}`;
   const requestUrl = resolveTowerPgUrl(requestPath, baseUrl);
-  const resp = await signedTowerPgFetch(requestPath, { method: 'PATCH', body, baseUrl, appNpub, diagnosticOperation });
+  const resp = await signedTowerPgFetch(requestPath, { method: 'PATCH', body, baseUrl, appNpub, diagnosticOperation, beforeRequest });
   return json(resp, { requestUrl, method: 'PATCH', prefix: 'Tower PG API' });
 }
 
