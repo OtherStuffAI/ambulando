@@ -3,6 +3,7 @@ import { applyPgRecordChanges, recordDeltaCursorKey, validatePgRecordPage, PG_RE
 import { assertDeviceLease, canonicalClientId, validateBoundedHandover } from './pg-device-checkpoints.js';
 import { resolveTowerPgWorkspaceContext } from './pg-read-hydrator.js';
 import { sha256 } from '@noble/hashes/sha2.js';
+import { openSyncEncryptedPayload } from './sync-encryption-runtime.js';
 
 const KEY = 'record-large-assembly';
 const chunkKey = index => `${KEY}:chunk:${index}`;
@@ -88,7 +89,11 @@ export async function materializeLargeRecord(store, action, options = {}) {
   const change = envelope.change, manifest = assembly.manifest;
   if (change?.family !== manifest.family || change.id !== manifest.id || change.version !== manifest.version
     || !Array.isArray(envelope.actors)) throw new Error('Large record envelope differs from manifest');
-  return applyPgRecordChanges(store, { ...assembly.page, changes: [change], actors: envelope.actors, large_records: [] }, {
+  // Sealed records are opened before they can reach the local database (no-op for plaintext workspaces).
+  const context = resolveTowerPgWorkspaceContext(store);
+  const opened = await openSyncEncryptedPayload(
+    `${String(context.baseUrl || '').replace(/\/+$/, '')}/api/v4/flightdeck-pg/workspaces/${encodeURIComponent(context.workspaceId)}/record-sync`, change);
+  return applyPgRecordChanges(store, { ...assembly.page, changes: [opened], actors: envelope.actors, large_records: [] }, {
     ...options, verifiedLargeRecord: true, boundedExtension: 'bounded_snapshot_v1',
     largeRecordReceipts: [{ manifest_id: manifest.manifest_id, sha256: digest }],
     beforeCommit: async () => {

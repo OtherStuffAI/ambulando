@@ -4,7 +4,7 @@ import { readMembershipDirectory } from './membership-freshness.js';
  * The UI never calls these directly; the worker or explicit user actions do.
  */
 
-import { towerFetch as fetch, resolveTowerSigningUrl, nativeTowerFetch, getTowerTransport, normalizeTowerConnectionResponse } from './tower-transport.js';
+import { towerFetch as rawTowerFetch, resolveTowerSigningUrl, nativeTowerFetch, getTowerTransport, normalizeTowerConnectionResponse } from './tower-transport.js';
 import { SuperbasedClient, SuperbasedHttpError } from '@nostr-superbased/core/client';
 import { createNip98AuthHeader, createNip98AuthHeaderForSecret } from './auth/nostr.js';
 import { getActiveSessionNpub } from './crypto/group-keys.js';
@@ -12,8 +12,30 @@ import { getActiveWorkspaceKeyNpub, getActiveWorkspaceKeySecretForAuth } from '.
 import { buildFlightDeckSyncRequest } from './superbased/sync-request.js';
 import { FLIGHT_DECK_PG_APP_NPUB } from './app-identity.js';
 import { emitDiagnostic, markDiagnosticRequest, diagnosticOperationMetadata, createDiagnosticOperation, finishDiagnosticOperation } from './diagnostics-events.js';
+import { personalDecryptFromNpub, personalEncryptForNpub } from './auth/nostr.js';
+import {
+  SyncEncryptionUnsupportedError, assertSyncUploadBytes, buildKeyWraps, provideSyncEncryptionDefaults,
+  getSyncEncryptionStatus, guardSyncEncryptedRequest, noteSyncEncryptionDescriptor, openFileBytes,
+  openSyncEncryptedPayload, prepareNewWorkspaceKey, prepareRotation, registerSyncPreparedObject, sealFileBytes,
+  syncStoragePrepareBody,
+} from './sync-encryption-runtime.js';
+import { SYNC_ENC_BLOB_MAGIC, hasSyncBlobMagic } from './crypto/sync-encryption.js';
 
 let _baseUrl = '';
+
+// Every request this module makes passes through here. In a sync-encrypted workspace only sealed or
+// known-structural writes may leave the client, so a call site that bypasses signedTowerPgFetch
+// (search, transfers, direct fetches) still fails closed. Legacy workspaces are untouched.
+async function fetch(requestUrl, init = {}) {
+  const method = init?.method || 'GET';
+  let body;
+  let rawBody = false;
+  if (typeof init?.body === 'string') {
+    try { body = JSON.parse(init.body); } catch { rawBody = true; }
+  } else if (init?.body != null) rawBody = true;
+  await guardSyncEncryptedRequest(String(requestUrl), method, body, { rawBody });
+  return rawTowerFetch(requestUrl, init);
+}
 
 const DEFAULT_FETCH_TIMEOUT_MS = 20_000;
 const UPLOAD_FETCH_TIMEOUT_MS = 60_000;
@@ -207,7 +229,9 @@ async function json(resp, requestMeta = {}) {
   if (!resp.ok) {
     throw await buildApiError(resp, requestMeta);
   }
-  return resp.json();
+  const payload = await resp.json();
+  // Sealed records are opened here, before any caller can map them into the local database.
+  return requestMeta.requestUrl ? openSyncEncryptedPayload(requestMeta.requestUrl, payload) : payload;
 }
 
 async function signedFetch(path, { method = 'GET', body } = {}, options = {}) {
@@ -373,6 +397,10 @@ async function signedTowerPgFetch(pathOrUrl, {
   const start = performance.now();
   let stage = 'signing';
   try {
+    assertCurrent();
+    // Fail closed before signing or any network I/O: encrypted workspaces accept only sealed or
+    // known-structural writes, and an undeterminable workspace status never degrades to plaintext.
+    await guardSyncEncryptedRequest(requestUrl, method, body, { rawBody });
     assertCurrent();
     const headers = {
       Authorization: await createApiAuthHeader(requestUrl, method, body ?? null, { authTimeoutMs, useWorkspaceKey, freshContent: retryableRead }),
@@ -1928,6 +1956,90 @@ export async function prepareTowerPgStorageObject(workspaceId, body, { baseUrl =
   return json(resp, { requestUrl, method: 'POST', prefix: 'Tower PG API' });
 }
 
+// --- Workspace sync encryption v1 (contract: workspace-sync-encryption-v1) ---
+
+function syncEncPath(workspaceId, suffix = '') {
+  const id = encodeURIComponent(String(workspaceId || '').trim());
+  if (!id) throw new Error('Tower PG workspace id is required');
+  return `/api/v4/flightdeck-pg/workspaces/${id}/sync-encryption${suffix}`;
+}
+
+/** Resolves to null on a server without the route (legacy plaintext). Other failures propagate (fail closed). */
+export async function getTowerPgSyncEncryptionState(workspaceId, { baseUrl = _baseUrl, appNpub = FLIGHT_DECK_PG_APP_NPUB } = {}) {
+  const requestPath = syncEncPath(workspaceId);
+  const requestUrl = resolveTowerPgUrl(requestPath, baseUrl);
+  const resp = await signedTowerPgFetch(requestPath, { baseUrl, appNpub });
+  if (resp.status === 404) return null;
+  const payload = await resp.ok ? await resp.json() : await json(resp, { requestUrl, method: 'GET', prefix: 'Tower PG API' });
+  return payload;
+}
+
+export async function publishTowerPgSyncEncryptionKeys(workspaceId, epoch, npubs, { baseUrl = _baseUrl, appNpub = FLIGHT_DECK_PG_APP_NPUB } = {}) {
+  const keys = await buildKeyWraps(String(workspaceId).toLowerCase(), epoch, npubs);
+  const requestPath = syncEncPath(workspaceId, '/keys');
+  const requestUrl = resolveTowerPgUrl(requestPath, baseUrl);
+  const resp = await signedTowerPgFetch(requestPath, { method: 'POST', body: { epoch, keys }, baseUrl, appNpub });
+  return json(resp, { requestUrl, method: 'POST', prefix: 'Tower PG API' });
+}
+
+/** Rotate to epoch+1 wrapping a fresh key to exactly `memberNpubs` (every current member and agent). */
+export async function rotateTowerPgSyncEncryption(workspaceId, memberNpubs, { baseUrl = _baseUrl, appNpub = FLIGHT_DECK_PG_APP_NPUB } = {}) {
+  const rotation = await prepareRotation(String(workspaceId).toLowerCase(), memberNpubs);
+  const requestPath = syncEncPath(workspaceId, '/rotate');
+  const requestUrl = resolveTowerPgUrl(requestPath, baseUrl);
+  const resp = await signedTowerPgFetch(requestPath, {
+    method: 'POST', body: { expected_epoch: rotation.expected_epoch, epoch: rotation.epoch, keys: rotation.keys }, baseUrl, appNpub,
+  });
+  const result = await json(resp, { requestUrl, method: 'POST', prefix: 'Tower PG API' });
+  await rotation.commit();
+  await getSyncEncryptionStatus(workspaceId, { refresh: true });
+  return result;
+}
+
+/** Create a fresh encrypted workspace. Encryption can only be chosen at creation. */
+export async function createTowerPgSyncEncryptedWorkspace({ name = 'Workspace', creatorNpub = getActiveSessionNpub(), baseUrl = _baseUrl, appNpub = FLIGHT_DECK_PG_APP_NPUB } = {}) {
+  const workspaceId = globalThis.crypto.randomUUID().toLowerCase();
+  const { keys } = await prepareNewWorkspaceKey(workspaceId, creatorNpub);
+  const requestPath = '/api/v4/flightdeck-pg/workspaces/sync-encrypted';
+  const requestUrl = resolveTowerPgUrl(requestPath, baseUrl);
+  const resp = await signedTowerPgFetch(requestPath, {
+    method: 'POST', baseUrl, appNpub,
+    body: { workspace_id: workspaceId, name, initial_scope_name: 'General', initial_channel_name: 'general', keys },
+  });
+  const result = await json(resp, { requestUrl, method: 'POST', prefix: 'Tower PG API' });
+  noteSyncEncryptionDescriptor(workspaceId, { enabled: true, epoch: result?.encryption?.epoch || 1 });
+  return result;
+}
+
+/** Prepare, seal and upload file bytes for an encrypted workspace; descriptors belong in the sealed message. */
+export async function uploadTowerPgSyncEncryptedFile(workspaceId, bytes, { baseUrl = _baseUrl, appNpub = FLIGHT_DECK_PG_APP_NPUB, signal } = {}) {
+  const id = String(workspaceId).toLowerCase();
+  if (!(await getSyncEncryptionStatus(id)).enabled) throw new Error('Workspace is not encrypted');
+  // The sealed container adds a fixed header and tag; size_bytes is the container size.
+  const sealedSize = bytes.byteLength + 8 + 4 + 12 + 16;
+  const prepared = await prepareTowerPgStorageObject(id, syncStoragePrepareBody(sealedSize), { baseUrl, appNpub, signal });
+  registerSyncPreparedObject(prepared.object_id, id);
+  const blob = await sealFileBytes(id, prepared.object_id, bytes);
+  await uploadStorageObject(prepared, blob, 'application/octet-stream', { baseUrl, signal });
+  await completeStorageObject(prepared.object_id, {}, { baseUrl, signal });
+  return { storage_object_id: prepared.object_id, size_bytes: bytes.byteLength };
+}
+
+export async function downloadTowerPgSyncEncryptedFile(workspaceId, objectId) {
+  const requestPath = `/api/v4/storage/${objectId}/content`;
+  const { response: resp, requestUrl } = await signedFetchWithFallbackMeta(requestPath);
+  if (!resp.ok) throw await buildApiError(resp, { requestUrl, method: 'GET' });
+  return openFileBytes(String(workspaceId).toLowerCase(), objectId, new Uint8Array(await resp.arrayBuffer()));
+}
+
+provideSyncEncryptionDefaults({
+  fetchState: (workspaceId, transport = {}) => getTowerPgSyncEncryptionState(workspaceId,
+    { ...(transport.baseUrl ? { baseUrl: transport.baseUrl } : {}), ...(transport.appNpub ? { appNpub: transport.appNpub } : {}) }),
+  viewerNpub: () => getActiveSessionNpub() || '',
+  nip44Encrypt: (npub, plaintext) => personalEncryptForNpub(npub, plaintext),
+  nip44Decrypt: (npub, payload) => personalDecryptFromNpub(npub, payload),
+});
+
 export async function getTowerPgEditLease(workspaceId, { entityType, entityId, baseUrl = _baseUrl, appNpub = FLIGHT_DECK_PG_APP_NPUB } = {}) {
   const encodedWorkspaceId = encodeURIComponent(String(workspaceId || '').trim());
   if (!encodedWorkspaceId) throw new Error('Tower PG workspace id is required');
@@ -2604,6 +2716,7 @@ export async function prepareStorageObject(body, options = {}) {
 }
 
 export async function uploadStorageObject(prepared, bytes, contentType = 'application/octet-stream', options = {}) {
+  assertSyncUploadBytes(prepared?.object_id, bytes);
   const operation = diagnosticOperationMetadata(options.diagnosticOperation).correlation
     ? options.diagnosticOperation : createDiagnosticOperation('upload');
   try {
@@ -2703,7 +2816,9 @@ export async function downloadStorageObject(objectId) {
   if (!resp.ok) {
     throw await buildApiError(resp, { requestUrl, method: 'GET' });
   }
-  return new Uint8Array(await resp.arrayBuffer());
+  const bytes = new Uint8Array(await resp.arrayBuffer());
+  if (hasSyncBlobMagic(bytes)) throw new SyncEncryptionUnsupportedError('This file is encrypted. Open it from its encrypted workspace.');
+  return bytes;
 }
 
 export async function downloadStorageObjectBlob(objectId, options = {}) {
@@ -2720,13 +2835,19 @@ export async function downloadStorageObjectBlob(objectId, options = {}) {
     if (!resp.ok) {
       throw await buildApiError(resp, { requestUrl, method: 'GET' });
     }
-    return resp.blob();
+    return assertNotSyncSealedBlob(await resp.blob());
   }
   const { response: resp, requestUrl } = await signedFetchWithFallbackMeta(requestPath);
   if (!resp.ok) {
     throw await buildApiError(resp, { requestUrl, method: 'GET' });
   }
-  return resp.blob();
+  return assertNotSyncSealedBlob(await resp.blob());
+}
+
+async function assertNotSyncSealedBlob(blob) {
+  const head = new Uint8Array(await blob.slice(0, SYNC_ENC_BLOB_MAGIC.length).arrayBuffer());
+  if (hasSyncBlobMagic(head)) throw new SyncEncryptionUnsupportedError('This file is encrypted. Open it from its encrypted workspace.');
+  return blob;
 }
 
 // --- Records heartbeat ---

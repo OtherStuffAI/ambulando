@@ -1,5 +1,9 @@
 import 'fake-indexeddb/auto';
 import { beforeEach, vi } from 'vitest';
+import { configureSyncEncryption } from '../src/sync-encryption-runtime.js';
+
+// Unit tests model a legacy server (no sync-encryption route) unless a test configures otherwise.
+configureSyncEncryption({ fetchState: async () => null });
 
 if (!globalThis.crypto?.randomUUID) {
   globalThis.crypto = {

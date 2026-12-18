@@ -1,5 +1,6 @@
 import { requestTransfer } from '../api.js';
 import { fail } from './engine.js';
+import { getSyncEncryptionStatus } from '../sync-encryption-runtime.js';
 
 function segment(value) {
   if (!value || value === '.' || value === '..') fail('Missing storage destination.');
@@ -32,6 +33,8 @@ export function storageClient(ctx, job, signal, request = requestTransfer) {
   const multipart = base + '/multipart';
   const object = id => multipart + '/' + segment(id);
   const json = async (path, body, method = body ? 'POST' : 'GET') => {
+    // Multipart transfers upload plaintext parts straight to object storage; never for an encrypted workspace.
+    if ((await getSyncEncryptionStatus(ctx.workspaceId)).enabled) fail('File transfers are not available in an encrypted workspace yet.');
     const response = await request(path, ctx, { body, method, signal: AbortSignal.any([signal, AbortSignal.timeout(90000)]) });
     check(response);
     return response.json();

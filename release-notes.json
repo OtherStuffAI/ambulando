@@ -6172,6 +6172,12 @@
       "label": "Routines storage contract",
       "notes": [],
       "noUserVisibleChanges": true
+    },
+    {
+      "buildNumber": 2797,
+      "label": "Encrypted workspace foundations",
+      "notes": [],
+      "noUserVisibleChanges": true
     }
   ]
 }

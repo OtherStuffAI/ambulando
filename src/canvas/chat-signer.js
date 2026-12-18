@@ -1,6 +1,7 @@
 import { verifyEvent } from 'nostr-tools';
 import { getStoredCredentials } from '../auth/secure-store.js';
 import { getExtensionPublicKey, signEventWithExtension } from '../auth/nostr.js';
+import { getSyncEncryptionStatus } from '../sync-encryption-runtime.js';
 
 const REQUEST = 'ambulando-canvas-chat-sign';
 const RESPONSE = 'ambulando-canvas-chat-signed';
@@ -75,6 +76,11 @@ export function attachCanvasChatSigner({ element, host = window, context, getPub
       let result = state.pubkey;
       if (data.method === 'signEvent') {
         const event = data.event;
+        // An embedded chat builds plaintext writes itself. In a sync-encrypted workspace it may only read.
+        if ((await getSyncEncryptionStatus(state.workspaceId)).enabled
+          && !(event?.kind === 27235 && ['GET', 'HEAD'].includes(event.tags?.find?.((tag) => tag[0] === 'method')?.[1]))) {
+          throw fail('Embedded chat cannot send plaintext in an encrypted workspace.');
+        }
         validateChatSigningEvent(event, state);
         const expected = structuredClone(event);
         result = await signEvent(event, { assertCurrent: () => { check(); return checkSession(); } });

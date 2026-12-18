@@ -54,6 +54,8 @@ import { canonicalDocumentAgentMentions } from './document-agent-mentions.js';
 import { canonicalActorMentions } from './mention-composer.js';
 import { canonicalAgentMentionsFromSelection } from './agent-direct-chat.js';
 import { createDiagnosticOperation, finishDiagnosticOperation, emitDiagnostic } from './diagnostics-events.js';
+import { isSyncEncryptedWorkspace, newSyncRecordId, sealMessage, sealTask } from './sync-encryption-runtime.js';
+import { isLowerUuid, parseSyncEnvelope } from './crypto/sync-encryption.js';
 
 function trimText(value) {
   return String(value ?? '').trim();
@@ -61,6 +63,17 @@ function trimText(value) {
 
 // Comments share chat's actor types. Task/document body helpers intentionally
 // use the older agent-only contract and must not relabel a person comment tag.
+// Structural mention recipients only. Labels live inside the sealed plaintext.
+function structuralMentions(mentions) {
+  const seen = new Set();
+  return (Array.isArray(mentions) ? mentions : []).flatMap((mention) => {
+    const npub = trimText(mention?.npub);
+    if (!npub || seen.has(npub)) return [];
+    seen.add(npub);
+    return [{ type: mention?.type === 'person' ? 'person' : 'agent', npub }];
+  });
+}
+
 function canonicalCommentMentions(body) {
   return canonicalAgentMentionsFromSelection(body, canonicalActorMentions(body));
 }
@@ -250,6 +263,22 @@ export async function createTowerPgTaskFromLocal(store, task) {
   });
   if (!channel?.record_id) throw new Error('Selected PG channel does not match the task scope');
   const mentions = canonicalTaskAgentMentions(task.description);
+  if (await isSyncEncryptedWorkspace(context.workspaceId, pgRequestOptions(context))) {
+    const taskId = newSyncRecordId();
+    const enc = await sealTask({
+      workspaceId: context.workspaceId, channelId: channel.record_id, taskId,
+      title: task.title, description: task.description || '', metadata: pgTaskMetadata(task),
+    });
+    const sealedResult = await createTowerPgChannelTask(context.workspaceId, channel.record_id, {
+      id: taskId,
+      enc,
+      state: task.state || 'new',
+      priority: task.priority || 'sand',
+      thread_id: recordContext.threadId || null,
+      mentions: structuralMentions(mentions),
+    }, pgRequestOptions(context));
+    return mapPgTaskToLocal(sealedResult.task, { workspaceOwnerNpub: context.workspaceOwnerNpub });
+  }
   const result = await createTowerPgChannelTask(context.workspaceId, channel.record_id, {
     title: task.title,
     description: task.description || null,
@@ -478,6 +507,30 @@ export async function updateTowerPgTaskFromLocal(store, task, previousTask = nul
   const patchBody = {
     row_version: acceptedTask?.version || body.row_version,
   };
+  if (await isSyncEncryptedWorkspace(context.workspaceId, pgRequestOptions(context))) {
+    // Private fields are one sealed unit: any title/description/metadata change re-seals all three.
+    const sealsContent = ['title', 'description'].some((key) => Object.prototype.hasOwnProperty.call(patch, key))
+      || assignmentPatch || isMetadataTaskPatch(patch);
+    if (sealsContent) {
+      const channelId = trimText(task.pg_channel_id || task.channel_id) || trimText(resolveTowerPgTaskChannel(store, task)?.record_id);
+      if (!channelId) throw new Error('Tower PG task channel is missing');
+      patchBody.enc = await sealTask({
+        workspaceId: context.workspaceId, channelId, taskId: task.record_id,
+        title: task.title, description: task.description || '', metadata: pgTaskMetadata(task),
+      });
+      if (Object.prototype.hasOwnProperty.call(patch, 'description')) patchBody.mentions = structuralMentions(canonicalTaskAgentMentions(task.description));
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'priority')) patchBody.priority = task.priority || 'sand';
+    if (Object.keys(patchBody).length > 1) {
+      const { row_version: expectedRowVersion, ...sealedPatch } = patchBody;
+      const sealedResult = await updateTowerPgTask(context.workspaceId, task.record_id,
+        { ...sealedPatch, expected_row_version: expectedRowVersion }, pgRequestOptions(context));
+      acceptedTask = mapPgTaskToLocal(sealedResult.task, { workspaceOwnerNpub: context.workspaceOwnerNpub });
+    } else if (!acceptedTask) {
+      acceptedTask = previousTask || task;
+    }
+    return acceptedTask;
+  }
   if (Object.prototype.hasOwnProperty.call(patch, 'title')) patchBody.title = task.title;
   if (Object.prototype.hasOwnProperty.call(patch, 'description')) {
     patchBody.description = task.description || null;
@@ -654,6 +707,9 @@ export async function createTowerPgMessageFromLocal(store, message, options = {}
   }
   const clientRecordId = trimText(message?.pg_client_record_id || message?.record_id);
   if (clientRecordId) metadata.client_record_id = clientRecordId;
+  // Status is resolved before the command is frozen. Unknown status (transport failure) throws:
+  // never fall back to plaintext.
+  const syncEncrypted = await isSyncEncryptedWorkspace(context.workspaceId, pgRequestOptions(context));
   const clientRequestId = trimText(message?.pg_client_request_id);
   const threadTitle = trimText(message?.pg_thread_title);
   // Ordinary chat rows are the durable outbox. Freeze JSON (including the
@@ -669,6 +725,20 @@ export async function createTowerPgMessageFromLocal(store, message, options = {}
       throw new Error('Saved message command does not match this account or destination. Retry in its original workspace.');
     }
     const payload = JSON.parse(command.json);
+    if (syncEncrypted || payload.enc) {
+      // Sealed command: ciphertext only. A plaintext command can never be delivered to an encrypted
+      // workspace, and a sealed command is never delivered to a legacy one.
+      if (!syncEncrypted || !payload.enc || 'body' in payload || 'metadata' in payload || 'thread_title' in payload) {
+        throw new Error('Saved message command does not match this workspace encryption. Recovery is required.');
+      }
+      parseSyncEnvelope(payload.enc);
+      if (!isLowerUuid(payload.id) || (payload.client_request_id || '') !== clientRequestId
+        || (payload.thread_id || '') !== threadId || (!threadId && payload.create_thread !== true)
+        || (threadId && payload.create_thread) || !payload.message_signature || typeof payload.message_signature !== 'object') {
+        throw new Error('Saved message command differs from its original message. Recovery is required.');
+      }
+      return payload;
+    }
     if ((payload.client_request_id || '') !== clientRequestId || payload.body !== messageBody
       || (payload.thread_id || '') !== threadId
       || (!threadId && payload.create_thread !== true)
@@ -694,6 +764,27 @@ export async function createTowerPgMessageFromLocal(store, message, options = {}
     assertSource();
     assertPendingRow(row);
     command = row.pg_create_command || command;
+  }
+  if (!command && syncEncrypted) {
+    // Seal once and freeze: a retry resends the same envelope and id, never a fresh nonce.
+    const messageId = newSyncRecordId();
+    const sealed = await sealMessage({
+      workspaceId: context.workspaceId, channelId: message.channel_id, messageId, body: messageBody, metadata,
+    });
+    const messageSignature = await buildAgentInstructionSignature({
+      body: sealed.signedBody, workspaceId: context.workspaceId, channelId: message.channel_id, threadId, messageId,
+    });
+    assertSource();
+    const mentions = structuralMentions(metadata.mentions);
+    command = { version: 1, ...identity, json: JSON.stringify({
+      id: messageId,
+      enc: sealed.enc,
+      message_signature: messageSignature,
+      ...(mentions.length ? { mentions } : {}),
+      ...(attachments.length ? { attachments: attachments.map((item) => ({ storage_object_id: trimText(item.storage_object_id) })) } : {}),
+      ...(clientRequestId ? { client_request_id: clientRequestId } : {}),
+      ...(threadId ? { thread_id: threadId } : { create_thread: true }),
+    }) };
   }
   if (!command) {
     const messageSignature = await buildAgentInstructionSignature({
@@ -834,6 +925,24 @@ export async function updateTowerPgMessageFromLocal(store, message, { body, ment
   const revisedBody = trimText(body);
   if (!context.workspaceId || !messageId || !channelId) throw new Error('Tower PG message is not ready');
   if (!Number.isInteger(rowVersion) || rowVersion < 1) throw new Error('Tower PG message revision is missing');
+  if (await isSyncEncryptedWorkspace(context.workspaceId, pgRequestOptions(context))) {
+    // Re-seal at the current epoch with the existing private metadata; only structural fields travel in clear.
+    const sealed = await sealMessage({
+      workspaceId: context.workspaceId, channelId, messageId, body: revisedBody,
+      metadata: message?.pg_metadata && typeof message.pg_metadata === 'object' ? message.pg_metadata : {},
+    });
+    const sealedSignature = await buildAgentInstructionSignature({
+      body: sealed.signedBody, workspaceId: context.workspaceId, channelId, threadId, messageId, revision: rowVersion + 1,
+    });
+    const sealedResult = await updateTowerPgMessage(context.workspaceId, messageId, {
+      enc: sealed.enc, expected_row_version: rowVersion, message_signature: sealedSignature,
+    }, pgRequestOptions(context));
+    const sealedThreads = new Map();
+    if (threadId) sealedThreads.set(threadId, { id: threadId, source_message_id: trimText(message?.parent_message_id) || messageId });
+    return mapPgMessageToLocal(sealedResult.message, {
+      workspaceOwnerNpub: context.workspaceOwnerNpub, senderNpub: store?.session?.npub, threadById: sealedThreads,
+    });
+  }
   const messageSignature = await buildAgentInstructionSignature({
     body: revisedBody,
     workspaceId: context.workspaceId,
