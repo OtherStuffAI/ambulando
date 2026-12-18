@@ -184,3 +184,13 @@ Before declaring build/test work complete, remove the disposable outputs created
 ## Ambulando project skill
 
 Before designing, implementing or reviewing changes to Ambulando, read the installed `building-on-ambulando` skill (`SKILL.md`) and its affected-client references. It owns the shared local-first responsiveness rules, system boundaries and evolving-design guidance. If unavailable locally, read the canonical source at https://github.com/OtherStuffAI/wm-skills/blob/main/building-on-ambulando/SKILL.md and its linked references; do not silently skip it. Repository-specific instructions still apply.
+
+
+<!-- worktree-lifecycle:v1 -->
+## Agent worktrees
+
+- Create temporary Git worktrees under `~/.worktrees/<project>/<repo>-<task-id>/` with a unique task ID. For Ambulando use `~/.worktrees/ambulando/`. Keep `~/code/ambulando/` limited to the primary `android`, `native-ip` and `sol` repositories. Keep temporary clones and checkouts outside the project tree.
+- At task completion, automatically remove the task's linked checkout with `git worktree remove` once its changes are merged into the intended integration branch. Check for staged, unstaged, untracked and ignored files first. Preserve deliverables, handoffs and local configuration. Never delete a branch as part of checkout cleanup.
+- During housekeeping, inventory linked checkouts with `git worktree list --porcelain`. Remove abandoned worktrees older than seven days (168 hours from checkout creation, not commit age). Verify the creation time from the linked checkout's Git metadata. Exclude primary repositories, locked worktrees and live builds, processes or sessions. Flag uncertain age or ownership for review.
+- Flag outstanding edits or unmerged commits for owner review. Before retiring an abandoned checkout, preserve its HEAD in a durable local recovery ref and verify a private recovery archive outside the project containing the index, local changes and any unique files. If recovery or inactivity cannot be verified, leave it in place. Report removals, retained paths, ages and recovery locations.
+<!-- /worktree-lifecycle:v1 -->
