@@ -54,7 +54,7 @@ it drafts only on an already enrolled binding that the owner offers in `agent_ma
 
 The workspace owner creates an `agent_grants` row naming another member with `can_read` and `can_write`. The engine
 refuses self-grants, lets only the grantor see or tombstone it, and resets synced delegated rows when it changes.
-`ownerDelegates` accepts only live grants created by the workspace owner with both flags. That is the **only** Chief
+`ownerDelegates` accepts only live grants created by the workspace owner with both flags, to a current workspace member; the member set is required (no member set, no delegates). That is the **only** Chief
 of Staff signal. Instructors never gain settings rights, and nobody else can delegate or re-delegate.
 
 A delegate drafts only for machines the owner offers. The owner session on each machine keeps one `agent_machines`

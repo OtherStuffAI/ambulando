@@ -156,8 +156,12 @@ describe('Agents contract rules', () => {
       { grantee_id: 'x', created_by_actor_id: 'w', can_read: true, can_write: true, deleted_at: null },
       { grantee_id: 'y', created_by_actor_id: 'o', can_read: true, can_write: true, deleted_at: '2026-12-20T00:00:00Z' },
     ];
-    const delegates = ownerDelegates(grants, 'o');
+    const members = new Set(['o', 'r', 'v', 'x', 'y']);
+    const delegates = ownerDelegates(grants, 'o', members);
     expect([...delegates]).toEqual(['r']);
+    // Membership is mandatory: no member set, no delegates (fail closed).
+    expect(() => ownerDelegates(grants, 'o')).toThrow(/member/);
+    expect(() => ownerDelegates(grants, 'o', ['o', 'r'])).toThrow(/member/);
     // A grantee who left the workspace is no longer a delegate.
     expect(ownerDelegates(grants, 'o', new Set(['o'])).size).toBe(0);
     expect([...ownerDelegates(grants, 'o', new Set(['o', 'r']))]).toEqual(['r']);

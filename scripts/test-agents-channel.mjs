@@ -239,8 +239,15 @@ async function exercise(sql) {
   // Another member's grant opens only that member's own records.
   await insert('writer', 'agent_grants', id(), { grantee_id: actors.delegate.id, can_read: true, can_write: true });
   const grants = (await service.query(as('owner'), 'agent_grants', {})).rows;
-  const delegates = ownerDelegates(grants, owner);
+  const memberIds = async () => new Set((await sql`SELECT actor_id::text FROM flightdeck_pg_workspace_memberships WHERE workspace_id=${ws.id}`)
+    .map(r => r.actor_id));
+  const delegates = ownerDelegates(grants, owner, await memberIds());
   assert.deepEqual([...delegates], [actors.delegate.id]);
+  // A grantee who is not a current member is never a delegate, whatever grant remains.
+  const withoutDelegate = await memberIds();
+  withoutDelegate.delete(actors.delegate.id);
+  assert.equal(ownerDelegates(grants, owner, withoutDelegate).size, 0);
+  assert.throws(() => ownerDelegates(grants, owner), /member/);
 
   // Machine offer: written by the owner session only; grantees read it, nobody else does.
   const offer = id();
@@ -282,7 +289,7 @@ async function exercise(sql) {
   await insert('owner', 'agent_editions', sibling, edition({ kind: 'edit', revision_no: 2, base_edition_id: created, name: 'Sibling' }));
   const history = async (role, agent = agentId) => (await service.query(as(role), 'agent_editions', { where: [{ column: 'owner_id', op: 'eq', value: owner },
     { column: 'agent_id', op: 'eq', value: agent }], order: [{ column: 'id', direction: 'asc' }], limit: 200 })).rows;
-  const live = async () => ownerDelegates((await service.query(as('owner'), 'agent_grants', {})).rows, owner);
+  const live = async () => ownerDelegates((await service.query(as('owner'), 'agent_grants', {})).rows, owner, await memberIds());
   const authorityFrom = set => e => authorAuthority(e.created_by_actor_id, owner, set);
   // The machine applied the delegate's revision 2; the delegate's widening revision 3 is requested but not applicable.
   let requested = requestedEdition(await history('delegate'), owner, agentId, { authority: authorityFrom(delegates), appliedEditionId: edit });

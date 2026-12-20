@@ -78,12 +78,14 @@ export function expandsAccess(applied, next) {
 
 /**
  * Actor ids explicitly delegated by the workspace owner: live agent_grants rows
- * created by the owner with can_read and can_write. Grants issued by anyone else
- * never count. Pass the current workspace member ids to drop former members.
+ * created by the owner with can_read and can_write, whose grantee is a current
+ * workspace member. `memberActorIds` (a Set of the current members' actor ids)
+ * is required: without it nobody is a delegate (fail closed).
  */
 export function ownerDelegates(grants, ownerActorId, memberActorIds) {
+  if (!(memberActorIds instanceof Set)) throw new Error('ownerDelegates requires the current workspace member actor ids');
   return new Set(grants.filter(g => g.created_by_actor_id === ownerActorId && !g.deleted_at && g.can_read && g.can_write
-    && (memberActorIds === undefined || memberActorIds.has(g.grantee_id))).map(g => g.grantee_id));
+    && memberActorIds.has(g.grantee_id)).map(g => g.grantee_id));
 }
 
 /** 'owner', 'delegate' or null. Instructors, roles and channel grants never qualify. */
