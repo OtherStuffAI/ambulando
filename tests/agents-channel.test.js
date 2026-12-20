@@ -323,6 +323,20 @@ describe('Agents contract rules', () => {
     expect(kept.map(c => c.id)).toEqual([id(1), id(2), id(4)]);
   });
 
+  it('counts only current workspace members as delegates per the shared vectors', () => {
+    expect(vectors.delegates.map(v => v.name)).toEqual(expect.arrayContaining(['removed member keeps no active grant', 'member set missing']));
+    for (const v of vectors.delegates) {
+      const run = () => [...ownerDelegates(v.grants, v.owner_id, v.members === null ? undefined : new Set(v.members))].sort();
+      if (v.expected === 'error') expect(run, v.name).toThrow(/member/);
+      else expect([v.name, run()]).toEqual([v.name, [...v.expected].sort()]);
+    }
+  });
+
+  it('deduplicates consents by exact assignment per the shared vectors', () => {
+    expect(vectors.consent_dedup.length).toBe(10);
+    for (const v of vectors.consent_dedup) expect([v.name, dedupeConsents(v.consents).map(c => c.id)]).toEqual([v.name, v.expected]);
+  });
+
   it('allows storage 7 only once every live machine runs a host that accepts it', () => {
     for (const v of vectors.activation_ready) expect([v.name, activationReady(v.devices)]).toEqual([v.name, v.ready]);
   });

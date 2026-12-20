@@ -109,7 +109,7 @@ bases, server-recorded authors (`created_by_actor_id`) and server times (`create
   row at `2147483647` changes nothing. An edition whose base is not the head it extends is stale: a surfaced conflict,
   or ignored.
 - **Shared vectors.** `tests/fixtures/agents-channel/vectors.json` `selection` (chain, outcome lists and next save),
-  `status_selection` (forged status) and `access_rules` (folders and instructors). Every client consumes them.
+  `status_selection` (forged status), `access_rules` (folders and instructors), `delegates` (current-member grants only) and `consent_dedup` (exact assignment). Every client consumes them.
 
 **Revocation.** Revoking a grant never rolls back: applied revisions stay on the path whoever wrote them. Delegate
 editions that were not yet applied are `rejected` (not authorised now). The owner continues from the applied

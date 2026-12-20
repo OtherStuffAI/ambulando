@@ -126,8 +126,36 @@ const accessRules = [
   { name: 'duplicate instructors are invalid', applied: settings([]), next: settings([], [NPUB_A, NPUB_A]), expected: 'invalid' },
 ];
 
+// Delegates: live owner-created grants with read and write, to a current workspace member only.
+// members null means the caller has no member set: no delegates (fail closed, "error").
+const grant = (n, grantee, over = {}) => ({ id: id(n), grantee_id: grantee, created_by_actor_id: OWNER, can_read: true, can_write: true, deleted_at: null, ...over });
+const delegateCases = [
+  { name: 'current member with a live owner grant', owner_id: OWNER, members: [OWNER, DELEGATE], grants: [grant(30, DELEGATE)], expected: [DELEGATE] },
+  { name: 'removed member keeps no active grant', owner_id: OWNER, members: [OWNER], grants: [grant(30, DELEGATE)], expected: [] },
+  { name: 'member set missing', owner_id: OWNER, members: null, grants: [grant(30, DELEGATE)], expected: 'error' },
+  { name: 'grant from anyone but the owner', owner_id: OWNER, members: [OWNER, DELEGATE, STRANGER], grants: [grant(30, DELEGATE, { created_by_actor_id: STRANGER })], expected: [] },
+  { name: 'read-only grant', owner_id: OWNER, members: [OWNER, DELEGATE], grants: [grant(30, DELEGATE, { can_write: false })], expected: [] },
+  { name: 'tombstoned grant', owner_id: OWNER, members: [OWNER, DELEGATE], grants: [grant(30, DELEGATE, { deleted_at: '2026-12-20T00:00:00Z' })], expected: [] },
+  { name: 'only current members of several grantees', owner_id: OWNER, members: [OWNER, DELEGATE], grants: [grant(30, DELEGATE), grant(31, STRANGER)], expected: [DELEGATE] },
+];
+
+// Consent dedup: one consent per owner, author and exact assignment pins (channel, routine, version, decision,
+// binding, payload_sha256); the earliest by server time, then id, is kept.
+const consentBase = { owner_id: OWNER, created_by_actor_id: DELEGATE, channel_id: id(40), routine_id: id(41), version_id: id(42),
+  decision_id: id(43), binding_id: BINDING, payload_sha256: 'f'.repeat(64) };
+const consent = (n, second, over = {}) => ({ ...consentBase, id: id(n), created_at: `2026-12-20T00:02:${String(second).padStart(2, '0')}Z`, ...over });
+const consentDedup = [
+  { name: 'equal consents keep the earliest', consents: [consent(50, 3), consent(51, 1), consent(52, 2)], expected: [id(51)] },
+  { name: 'equal time keeps the lower id', consents: [consent(52, 1), consent(51, 1)], expected: [id(51)] },
+  ...['channel_id', 'routine_id', 'version_id', 'decision_id', 'binding_id'].map(pin => ({
+    name: `different ${pin} is a different assignment`, consents: [consent(50, 1), consent(51, 2, { [pin]: id(49) })], expected: [id(50), id(51)] })),
+  { name: 'different payload_sha256 is a different edition', consents: [consent(50, 1), consent(51, 2, { payload_sha256: 'e'.repeat(64) })], expected: [id(50), id(51)] },
+  { name: 'different author is kept', consents: [consent(50, 1), consent(51, 2, { created_by_actor_id: OWNER })], expected: [id(50), id(51)] },
+  { name: 'different owner is kept', consents: [consent(50, 1), consent(51, 2, { owner_id: OTHER_OWNER })], expected: [id(50), id(51)] },
+];
+
 const file = process.argv[2];
 const vectors = JSON.parse(readFileSync(file, 'utf8'));
-Object.assign(vectors, { contract: 'ambulando-agents-r3 draft 5 (frozen schema), C1 rules, selection draft 3', selection, status_selection: statusSelection, access_rules: accessRules });
+Object.assign(vectors, { contract: 'ambulando-agents-r3 draft 5 (frozen schema), C1 rules, selection draft 3', selection, status_selection: statusSelection, access_rules: accessRules, delegates: delegateCases, consent_dedup: consentDedup });
 writeFileSync(file, `${JSON.stringify(vectors, null, 2)}\n`);
 console.log(`selection ${selection.length}, status_selection ${statusSelection.length}, access_rules ${accessRules.length}`);

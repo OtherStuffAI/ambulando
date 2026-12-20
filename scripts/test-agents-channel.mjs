@@ -8,7 +8,7 @@ import { createHash, randomUUID as id, randomBytes } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { finalizeEvent, generateSecretKey, getPublicKey, nip19 } from 'nostr-tools';
-import { activationReady, admission, authorAuthority, consentEvent, currentStatus, modelUsable, nextEdition, offeredBindings, ownerDelegates, requestedEdition }
+import { activationReady, admission, authorAuthority, consentEvent, currentStatus, dedupeConsents, modelUsable, nextEdition, offeredBindings, ownerDelegates, requestedEdition }
   from '../src/app-data/agents-contract.js';
 import { checksum } from '../src/app-data/grammar.js';
 import inbox from '../tests/fixtures/routines-channel/shipped-3.json' with { type: 'json' };
@@ -361,6 +361,22 @@ async function exercise(sql) {
     assert.equal(row.created_by_actor_id, actors[signer].id);
     // No new disclosure to channel readers.
     for (const role of ['reader', 'writer']) await assert.rejects(read(role, 'routine_trigger_consents', rowId), unavailable);
+  }
+  { // Equal consents on stored rows: exactly one per author and exact assignment; another decision is kept.
+    const decision = id(), other = id();
+    const written = [];
+    for (const d of [decision, decision, other]) {
+      const { rowId, data } = consentRow('delegate', { decision_id: d });
+      await insert('delegate', 'routine_trigger_consents', rowId, data);
+      written.push(rowId);
+    }
+    const stored = [];
+    for (const d of [decision, other]) stored.push(...(await service.query(as('owner'), 'routine_trigger_consents', { where: [
+      { column: 'owner_id', op: 'eq', value: owner }, { column: 'decision_id', op: 'eq', value: d }] })).rows);
+    assert.equal(stored.length, 3);
+    const kept = dedupeConsents(stored).map(c => c.id).sort();
+    const first = stored.filter(c => c.decision_id === decision).sort((x, y) => x.created_at.localeCompare(y.created_at) || x.id.localeCompare(y.id))[0].id;
+    assert.deepEqual(kept, [first, written[2]].sort());
   }
   { // Signed by someone else than the NIP-98 author.
     const { rowId, data } = consentRow('owner');
