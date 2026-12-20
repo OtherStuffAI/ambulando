@@ -163,27 +163,44 @@ export function currentStatus(rows, ownerActorId, agentId) {
     && r.agent_id === agentId && r.payload.agent_id === agentId) ?? null;
 }
 
-/** Exact tags and content of a routine trigger consent (signed by its author). */
-export function consentEvent({ workspaceId, appNpub, recordId, ownerId, channelId, routineId, versionId, decisionId, bindingId, payloadSha256 }) {
+/** Exact tags and content of a routine trigger consent (signed by its author, the requester). */
+export function consentEvent({ workspaceId, appNpub, recordId, ownerId, channelId, routineId, versionId, decisionId, bindingId, triggerKey, payloadSha256 }) {
   return {
     kind: TRIGGER_CONSENT_KIND, content: TRIGGER_CONSENT,
     tags: [['workspace', workspaceId.toLowerCase()], ['app', appNpub], ['record', recordId.toLowerCase()],
       ['owner', ownerId.toLowerCase()], ['channel', channelId.toLowerCase()], ['routine', routineId.toLowerCase()],
       ['version', versionId.toLowerCase()], ['decision', decisionId.toLowerCase()], ['binding', bindingId.toLowerCase()],
-      ['sha', payloadSha256]],
+      ['trigger', triggerKey], ['sha', payloadSha256]],
   };
 }
 
 /**
- * Whether a stored consent replaces the local enable of an execution
- * assignment. It requires a reviewed edition (an existing routine decision)
- * and leaves every existing execution check in place.
+ * Whether a stored consent replaces the local enable of one trigger of an
+ * existing execution assignment. Nothing here assigns, approves or signs for
+ * anyone: the assignment must already be the current one in the execution
+ * ledger (made through existing assign rights, which are human-only), and the
+ * host still runs every existing execution check as the assigned executor.
+ *
+ * `assignment`: {current, channel_id, routine_id, version_id, decision_id,
+ * binding_id, payload_sha256, trigger_keys, edition_author_actor_id}, read by
+ * the host from the ledger head and the reviewed edition.
+ * A delegate's consent never activates an edition the delegate wrote, so no
+ * one can approve and then activate their own edition through consent.
  */
 export function consentEnables(consent, assignment, authority, ownerActorId) {
-  return authority !== null && consent.consent === TRIGGER_CONSENT && consent.owner_id === ownerActorId
-    && assignment.reviewed === true
-    && consent.channel_id === assignment.channel_id
-    && consent.routine_id === assignment.routine_id && consent.version_id === assignment.version_id
-    && consent.decision_id === assignment.decision_id && consent.binding_id === assignment.binding_id
-    && consent.payload_sha256 === assignment.payload_sha256;
+  if (authority === null || consent.consent !== TRIGGER_CONSENT || consent.owner_id !== ownerActorId) return false;
+  if (assignment.current !== true || !assignment.trigger_keys.includes(consent.trigger_key)) return false;
+  if (authority === 'delegate' && consent.created_by_actor_id === assignment.edition_author_actor_id) return false;
+  return ['channel_id', 'routine_id', 'version_id', 'decision_id', 'binding_id', 'payload_sha256']
+    .every(key => consent[key] === assignment[key]);
+}
+
+/**
+ * Storage 7 may be installed only when every live machine in the workspace runs
+ * a host that accepts storage 6 and 7. Only such hosts report model_ids, so
+ * every non-revoked device must have reported (models_reported_at not null).
+ */
+export function activationReady(devices) {
+  const live = devices.filter(d => !d.revoked);
+  return live.every(d => typeof d.models_reported_at === 'string' && d.models_reported_at !== '');
 }

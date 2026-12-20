@@ -1,6 +1,6 @@
 {
   "manifest_version": 7,
-  "manifest_sha256": "2ab2003e2a4ec6eca74598be63bf9f889925e124aa3c52f420fb3e6860a163f9",
+  "manifest_sha256": "af836e3493c355dea04a05d67872f98001a920b120a0f4ba5c44d8509e6926f7",
   "install_from": [
     {
       "manifest_version": 6,
@@ -3493,6 +3493,11 @@
             "type": "uuid",
             "immutable": true
           },
+          "trigger_key": {
+            "type": "text",
+            "max_len": 64,
+            "immutable": true
+          },
           "payload_sha256": {
             "type": "text",
             "max_len": 64,
@@ -3544,6 +3549,9 @@
               },
               "binding": {
                 "column": "binding_id"
+              },
+              "trigger": {
+                "column": "trigger_key"
               },
               "sha": {
                 "column": "payload_sha256"

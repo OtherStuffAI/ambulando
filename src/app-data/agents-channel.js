@@ -123,13 +123,15 @@ export function channelAgentsDeclaration(base) {
         payload: { type: 'json', max_bytes: 4096, schema: statusSchema() },
       },
     },
-    // Durable signed consent that one exact execution assignment runs without a
-    // local enable. Distinct from edition review; execution checks unchanged.
+    // The requester's own signed consent that one trigger of one existing
+    // execution assignment runs without a local enable. Never an approval or an
+    // assignment; distinct from edition review; execution checks unchanged.
     routine_trigger_consents: {
       profile: 'IH', indexes: [['owner_id', 'decision_id']], policy: personal(true),
       columns: {
         id: uuid, owner_id: reference, channel_id: reference, routine_id: reference, version_id: reference,
         decision_id: reference, binding_id: reference,
+        trigger_key: { type: 'text', max_len: 64, immutable: true },
         payload_sha256: { type: 'text', max_len: 64, immutable: true },
         consent: { type: 'text', max_len: 128, enum: [TRIGGER_CONSENT], immutable: true },
         proof: { type: 'text', max_len: 8192, immutable: true },
@@ -140,7 +142,7 @@ export function channelAgentsDeclaration(base) {
           workspace: { context: 'workspace_id' }, app: { context: 'app_npub' }, record: { context: 'record_id' },
           owner: { column: 'owner_id' }, channel: { column: 'channel_id' }, routine: { column: 'routine_id' },
           version: { column: 'version_id' }, decision: { column: 'decision_id' }, binding: { column: 'binding_id' },
-          sha: { column: 'payload_sha256' },
+          trigger: { column: 'trigger_key' }, sha: { column: 'payload_sha256' },
         },
       }],
     },

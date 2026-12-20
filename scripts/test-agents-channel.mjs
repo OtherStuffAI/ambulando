@@ -261,10 +261,10 @@ async function exercise(sql) {
   const consentRow = (signer, over = {}, signed = {}) => {
     const rowId = id();
     const pins = { owner_id: owner, channel_id: channel.id, routine_id: proposal.routine_id, version_id: routineEdition, decision_id: id(),
-      binding_id: proposal.assigned_device_id, payload_sha256: digest(proposal), ...over };
+      binding_id: proposal.assigned_device_id, trigger_key: 'morning', payload_sha256: digest(proposal), ...over };
     const template = consentEvent({ workspaceId: workspace, appNpub: app, recordId: rowId, ownerId: pins.owner_id, channelId: pins.channel_id,
       routineId: pins.routine_id, versionId: pins.version_id, decisionId: pins.decision_id, bindingId: pins.binding_id,
-      payloadSha256: pins.payload_sha256, ...signed });
+      triggerKey: pins.trigger_key, payloadSha256: pins.payload_sha256, ...signed });
     const proof = JSON.stringify(finalizeEvent({ ...template, created_at: Math.floor(Date.now() / 1000) }, secrets[signer]));
     return { rowId, data: { ...pins, consent: template.content, proof } };
   };
@@ -280,7 +280,7 @@ async function exercise(sql) {
     const { rowId, data } = consentRow('owner');
     await assert.rejects(insert('delegate', 'routine_trigger_consents', rowId, data), /invalid_signed_envelope/);
   }
-  for (const signed of [{ decisionId: id() }, { channelId: other.id }, { ownerId: actors.writer.id }, { payloadSha256: 'f'.repeat(64) }, { workspaceId: id() }]) {
+  for (const signed of [{ decisionId: id() }, { channelId: other.id }, { ownerId: actors.writer.id }, { triggerKey: 'evening' }, { payloadSha256: 'f'.repeat(64) }, { workspaceId: id() }]) {
     const { rowId, data } = consentRow('owner', {}, signed);
     await assert.rejects(insert('owner', 'routine_trigger_consents', rowId, data), /signed_envelope_binding_mismatch/);
   }
@@ -307,6 +307,20 @@ async function exercise(sql) {
     await assert.rejects(service.mutate(as(role), 'routine_decisions', id(), { client_mutation_id: id(), expected_row_version: '0',
       container_id: channel.id, data: { grant_id: id(), version_id: routineEdition, payload_sha256: digest(proposal) } }, 'insert'), unavailable);
   assert.deepEqual((await service.read(v6('writer'), 'routine_editions', routineEdition)).row, before.row);
+
+  // No self-approval: even with an explicit v6 review assignment, the delegate cannot
+  // approve its own routine edition, while approving someone else's is unchanged.
+  const reviewer = id();
+  await service.mutate(as('owner'), 'routine_assignments', reviewer, { client_mutation_id: id(), expected_row_version: '0',
+    container_id: channel.id, data: { grantee_id: actors.delegate.id } }, 'insert');
+  const own = id(), ownProposal = { ...proposal, routine_id: id(), version_id: own };
+  await service.mutate(as('delegate'), 'routine_editions', own, { client_mutation_id: id(), expected_row_version: '0',
+    container_id: channel.id, data: { payload: ownProposal } }, 'insert');
+  const decide = (version, payload) => service.mutate(as('delegate'), 'routine_decisions', id(), { client_mutation_id: id(),
+    expected_row_version: '0', container_id: channel.id, data: { grant_id: reviewer, version_id: version, payload_sha256: digest(payload) } }, 'insert');
+  await assert.rejects(decide(own, ownProposal), unavailable);
+  await decide(routineEdition, proposal);
+  await service.mutate(as('owner'), 'routine_assignments', reviewer, { client_mutation_id: id(), expected_row_version: '1' }, 'delete');
 
   // Revoking the grant ends the delegate's access at once; the owner's records remain.
   await write('owner', 'agent_grants', grant, undefined, 'delete', '1');

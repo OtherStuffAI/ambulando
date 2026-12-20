@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import Ajv from 'ajv';
 import { agentsRelease, channelAgentsDeclaration, STORAGE_SIX } from '../src/app-data/agents-channel.js';
 import { admission, authorAuthority, consentEnables, consentEvent, currentStatus, expandsAccess, modelChoices, modelUsable, offeredBindings,
-  ownerDelegates, payloadDigest, requestedEdition } from '../src/app-data/agents-contract.js';
+  activationReady, ownerDelegates, payloadDigest, requestedEdition } from '../src/app-data/agents-contract.js';
 import { channelRoutinesDeclaration } from '../src/app-data/routines-channel.js';
 import { checksum } from '../src/app-data/grammar.js';
 import five from './fixtures/routines-channel/shipped-5.json';
@@ -108,7 +108,7 @@ describe('Agents storage 7', () => {
     const { tables } = agentsRelease(six.manifest);
     const [rule] = tables.routine_trigger_consents.signed_envelopes;
     expect(rule.kind).toBe(33358);
-    expect(Object.keys(rule.tags)).toEqual(['workspace', 'app', 'record', 'owner', 'channel', 'routine', 'version', 'decision', 'binding', 'sha']);
+    expect(Object.keys(rule.tags)).toEqual(['workspace', 'app', 'record', 'owner', 'channel', 'routine', 'version', 'decision', 'binding', 'trigger', 'sha']);
     for (const column of Object.values(tables.routine_trigger_consents.columns).slice(1)) expect(column.immutable).toBe(true);
   });
 });
@@ -259,15 +259,24 @@ describe('Agents contract rules', () => {
     expect(currentStatus([real, status(3)], OWNER, id(1)).id).toBe(id(3));
   });
 
-  it('builds the exact consent event and enables only a reviewed, pinned assignment', () => {
+  it('builds the exact consent event and enables only one trigger of a current assignment', () => {
     expect(consentEvent(vectors.consent_event.input)).toEqual(vectors.consent_event.event);
     const pins = { channel_id: id(6), routine_id: id(1), version_id: id(2), decision_id: id(3), binding_id: id(4), payload_sha256: 'f'.repeat(64) };
-    const consent = { ...pins, owner_id: OWNER, consent: 'ambulando.routine-trigger-consent.v1' };
-    const assignment = { ...pins, reviewed: true };
-    expect(consentEnables(consent, assignment, 'owner', OWNER)).toBe(true);
+    const consent = { ...pins, trigger_key: 'morning', owner_id: OWNER, created_by_actor_id: DELEGATE, consent: 'ambulando.routine-trigger-consent.v1' };
+    const assignment = { ...pins, current: true, trigger_keys: ['morning', 'evening'], edition_author_actor_id: OWNER };
+    expect(consentEnables(consent, assignment, 'delegate', OWNER)).toBe(true);
     expect(consentEnables(consent, assignment, null, OWNER)).toBe(false);
-    expect(consentEnables(consent, { ...assignment, reviewed: false }, 'owner', OWNER)).toBe(false);
-    expect(consentEnables({ ...consent, owner_id: id(8) }, assignment, 'owner', OWNER)).toBe(false);
+    // No assignment yet, or no longer the current one: consent never creates or revives one.
+    expect(consentEnables(consent, { ...assignment, current: false }, 'delegate', OWNER)).toBe(false);
+    expect(consentEnables({ ...consent, trigger_key: 'other' }, assignment, 'delegate', OWNER)).toBe(false);
+    expect(consentEnables({ ...consent, owner_id: id(8) }, assignment, 'delegate', OWNER)).toBe(false);
     for (const key of Object.keys(pins)) expect(consentEnables(consent, { ...assignment, [key]: 'other' }, 'delegate', OWNER)).toBe(false);
+    // No self-approval: a delegate cannot activate an edition it wrote; the owner's own consent equals a local enable.
+    expect(consentEnables(consent, { ...assignment, edition_author_actor_id: DELEGATE }, 'delegate', OWNER)).toBe(false);
+    expect(consentEnables({ ...consent, created_by_actor_id: OWNER }, assignment, 'owner', OWNER)).toBe(true);
+  });
+
+  it('allows storage 7 only once every live machine runs a host that accepts it', () => {
+    for (const v of vectors.activation_ready) expect([v.name, activationReady(v.devices)]).toEqual([v.name, v.ready]);
   });
 });
