@@ -1,5 +1,5 @@
 {
-  "contract": "ambulando-agents-r3 draft 6",
+  "contract": "ambulando-agents-r3 draft 5 (frozen schema) with C1 rules",
   "expands_access": [
     {
       "name": "same settings",
@@ -211,8 +211,7 @@
       "decisionId": "44444444-4444-4444-8444-444444444444",
       "bindingId": "55555555-5555-4555-8555-555555555555",
       "payloadSha256": "687eda7ca74f4dc323fb5510400b199b7c4d39afc58ce043bd33050fa91e724c",
-      "ownerId": "77777777-7777-4777-8777-77777777777A",
-      "triggerKey": "morning"
+      "ownerId": "77777777-7777-4777-8777-77777777777A"
     },
     "event": {
       "kind": 33358,
@@ -253,10 +252,6 @@
         [
           "binding",
           "55555555-5555-4555-8555-555555555555"
-        ],
-        [
-          "trigger",
-          "morning"
         ],
         [
           "sha",

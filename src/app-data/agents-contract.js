@@ -30,11 +30,12 @@ export function expandsAccess(applied, next) {
 
 /**
  * Actor ids explicitly delegated by the workspace owner: live agent_grants rows
- * created by the owner with can_write. Grants issued by anyone else never count.
+ * created by the owner with can_read and can_write. Grants issued by anyone else
+ * never count. Pass the current workspace member ids to drop former members.
  */
-export function ownerDelegates(grants, ownerActorId) {
-  return new Set(grants.filter(g => g.created_by_actor_id === ownerActorId && !g.deleted_at && g.can_read && g.can_write)
-    .map(g => g.grantee_id));
+export function ownerDelegates(grants, ownerActorId, memberActorIds) {
+  return new Set(grants.filter(g => g.created_by_actor_id === ownerActorId && !g.deleted_at && g.can_read && g.can_write
+    && (memberActorIds === undefined || memberActorIds.has(g.grantee_id))).map(g => g.grantee_id));
 }
 
 /** 'owner', 'delegate' or null. Instructors, roles and channel grants never qualify. */
@@ -164,35 +165,52 @@ export function currentStatus(rows, ownerActorId, agentId) {
 }
 
 /** Exact tags and content of a routine trigger consent (signed by its author, the requester). */
-export function consentEvent({ workspaceId, appNpub, recordId, ownerId, channelId, routineId, versionId, decisionId, bindingId, triggerKey, payloadSha256 }) {
+export function consentEvent({ workspaceId, appNpub, recordId, ownerId, channelId, routineId, versionId, decisionId, bindingId, payloadSha256 }) {
   return {
     kind: TRIGGER_CONSENT_KIND, content: TRIGGER_CONSENT,
     tags: [['workspace', workspaceId.toLowerCase()], ['app', appNpub], ['record', recordId.toLowerCase()],
       ['owner', ownerId.toLowerCase()], ['channel', channelId.toLowerCase()], ['routine', routineId.toLowerCase()],
       ['version', versionId.toLowerCase()], ['decision', decisionId.toLowerCase()], ['binding', bindingId.toLowerCase()],
-      ['trigger', triggerKey], ['sha', payloadSha256]],
+      ['sha', payloadSha256]],
   };
 }
 
+const CONSENT_PINS = ['channel_id', 'routine_id', 'version_id', 'decision_id', 'binding_id', 'payload_sha256'];
+
 /**
- * Whether a stored consent replaces the local enable of one trigger of an
- * existing execution assignment. Nothing here assigns, approves or signs for
- * anyone: the assignment must already be the current one in the execution
- * ledger (made through existing assign rights, which are human-only), and the
- * host still runs every existing execution check as the assigned executor.
+ * Whether a stored consent replaces the local enable of an existing execution
+ * assignment. Nothing here assigns, approves or signs for anyone: the
+ * assignment must already be the current one in the execution ledger (made
+ * through existing assign rights, which are human-only), and the host still
+ * runs every existing execution check as the assigned executor. The pinned
+ * digest fixes the reviewed edition, including exactly its approved triggers.
  *
+ * `authority` must come from ownerDelegates with current members.
  * `assignment`: {current, channel_id, routine_id, version_id, decision_id,
- * binding_id, payload_sha256, trigger_keys, edition_author_actor_id}, read by
- * the host from the ledger head and the reviewed edition.
+ * binding_id, payload_sha256, edition_author_actor_id}, read by the host from
+ * the ledger head and the reviewed edition.
  * A delegate's consent never activates an edition the delegate wrote, so no
  * one can approve and then activate their own edition through consent.
  */
 export function consentEnables(consent, assignment, authority, ownerActorId) {
   if (authority === null || consent.consent !== TRIGGER_CONSENT || consent.owner_id !== ownerActorId) return false;
-  if (assignment.current !== true || !assignment.trigger_keys.includes(consent.trigger_key)) return false;
+  if (assignment.current !== true) return false;
   if (authority === 'delegate' && consent.created_by_actor_id === assignment.edition_author_actor_id) return false;
-  return ['channel_id', 'routine_id', 'version_id', 'decision_id', 'binding_id', 'payload_sha256']
-    .every(key => consent[key] === assignment[key]);
+  return CONSENT_PINS.every(key => consent[key] === assignment[key]);
+}
+
+/**
+ * One consent per author and exact pins: the earliest (server time, id).
+ * Hosts act once per assignment however many equal consents exist; clients
+ * check for an equal consent before writing another.
+ */
+export function dedupeConsents(consents) {
+  const seen = new Map();
+  for (const c of [...consents].sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id))) {
+    const key = [c.owner_id, c.created_by_actor_id, ...CONSENT_PINS.map(k => c[k])].join('|');
+    if (!seen.has(key)) seen.set(key, c);
+  }
+  return [...seen.values()];
 }
 
 /**

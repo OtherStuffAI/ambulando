@@ -14,7 +14,7 @@ Two pieces only:
 
 Source: `src/app-data/agents-channel.js` (declaration), `src/app-data/agents-contract.js` (reference rules),
 `tests/fixtures/agents-channel/release-7.json` (canonical release, SHA-256
-`af836e3493c355dea04a05d67872f98001a920b120a0f4ba5c44d8509e6926f7`) and `tests/fixtures/agents-channel/vectors.json`
+`2ab2003e2a4ec6eca74598be63bf9f889925e124aa3c52f420fb3e6860a163f9`) and `tests/fixtures/agents-channel/vectors.json`
 (shared vectors for native ports). Like the storage 6 builder, these are offline only and absent from `compile.js`.
 
 ## Storage 7 tables
@@ -103,23 +103,24 @@ status. Clients show the newest owner-written row per `agent_id` (`currentStatus
 
 ### Trigger consent (Phase 3)
 
-Columns: `owner_id, channel_id, routine_id, version_id, decision_id, binding_id, trigger_key, payload_sha256,
-consent, proof`, all immutable. `consent` is `ambulando.routine-trigger-consent.v1`. `proof` is a Nostr event of
+Columns: `owner_id, channel_id, routine_id, version_id, decision_id, binding_id, payload_sha256, consent, proof`, all
+immutable (schema frozen). `consent` is `ambulando.routine-trigger-consent.v1`. `proof` is a Nostr event of
 kind 33358 signed by the requester, who is the row's NIP-98 author. Its content equals `consent`, and its tags are
-exactly `workspace, app, record (row id), owner, channel, routine, version, decision, binding, trigger, sha`. NStack
+exactly `workspace, app, record (row id), owner, channel, routine, version, decision, binding, sha`. NStack
 verifies the signature and every binding on write (`consentEvent` builds the template). The row keeps the
 requester's own identity (`created_by_actor_id`) and signature. Nobody signs on anyone else's behalf. Consents are
 private to the owner and grantees, so channel readers learn nothing new.
 
-A consent replaces only the local enable of **one trigger** of **one existing** execution assignment.
+A consent replaces only the local enable of **one existing** execution assignment. The pinned digest fixes the reviewed
+edition, so the triggers it enables are exactly that edition's approved triggers.
 
 - **It is never an approval, an assignment or a proxy.** The routine edition is approved through the existing v6
   path: direct `assign` by a human holding the existing `channel.grants.manage` right on that channel. Agents are
   refused, and stored review decisions refuse the edition's author. The assignment's `decision_id` must already be
   the current one in the execution ledger.
 - **Only the assigned host acts.** The enrolled executor, under that existing assignment and its checks, runs only the
-  pinned edition, binding (target) and trigger. A consent cannot create, extend or revive an assignment, and cannot
-  move it to another edition, machine or trigger.
+  pinned edition, binding (target) and that edition's approved triggers. A consent cannot create, extend or revive
+  an assignment, and cannot move it to another edition, machine or trigger set.
 - **The owner never signs for a delegate.** The owner session does not assign or sign on a delegate's behalf. Without
   a current assignment, a delegate's consent does nothing until an authorised human assigns through the existing
   flow.
@@ -158,11 +159,14 @@ The engine already limits who can write each table. The owner session rechecks a
    without a local enable only when all of these hold:
    - the assignment is the current one in the ledger (made through existing human assign rights) and passed the
      existing checks;
-   - a consent row in the owner's scope, authored by the owner or a live explicit delegate, pins the same channel,
-     routine, version, decision, binding, trigger and recomputed edition digest;
+   - a consent row in the owner's scope, authored by the owner or a live explicit delegate who is still a workspace
+     member (`ownerDelegates` with current members), pins the same channel, routine, version, decision, binding and
+     recomputed edition digest;
    - for a delegate, the delegate did not write that edition.
 
    Otherwise the existing local enable remains. The host never assigns, re-signs or relays anything for a delegate.
+   Equal consents (same author and pins) are deduplicated (`dedupeConsents`). The host acts once per assignment, and
+   clients look for an equal consent before writing another.
 6. **Model IDs**: the host reports through `models` only identifiers it can use now, at start and whenever that set
    changes. NStack appends nothing for an unchanged list. The host updates its `agent_machines` offer only when the
    list, label or `offered` actually changes (compare before writing). There is no other model write.
@@ -232,7 +236,7 @@ service. It checks that the storage 6 profile and rows are unchanged. It then ex
 - no rollback on revocation, with unapplied delegate edits rejected;
 - widening blocked for delegates;
 - adoption;
-- signed consents (forged, mismatched, other-trigger and ungranted writes refused) that create no review decision;
+- signed consents (forged, mismatched and ungranted writes refused) that create no review decision;
 - no self-approval: a delegate with a v6 review assignment cannot decide its own routine edition;
 - revocation.
 

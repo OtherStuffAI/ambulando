@@ -261,10 +261,10 @@ async function exercise(sql) {
   const consentRow = (signer, over = {}, signed = {}) => {
     const rowId = id();
     const pins = { owner_id: owner, channel_id: channel.id, routine_id: proposal.routine_id, version_id: routineEdition, decision_id: id(),
-      binding_id: proposal.assigned_device_id, trigger_key: 'morning', payload_sha256: digest(proposal), ...over };
+      binding_id: proposal.assigned_device_id, payload_sha256: digest(proposal), ...over };
     const template = consentEvent({ workspaceId: workspace, appNpub: app, recordId: rowId, ownerId: pins.owner_id, channelId: pins.channel_id,
       routineId: pins.routine_id, versionId: pins.version_id, decisionId: pins.decision_id, bindingId: pins.binding_id,
-      triggerKey: pins.trigger_key, payloadSha256: pins.payload_sha256, ...signed });
+      payloadSha256: pins.payload_sha256, ...signed });
     const proof = JSON.stringify(finalizeEvent({ ...template, created_at: Math.floor(Date.now() / 1000) }, secrets[signer]));
     return { rowId, data: { ...pins, consent: template.content, proof } };
   };
@@ -280,7 +280,7 @@ async function exercise(sql) {
     const { rowId, data } = consentRow('owner');
     await assert.rejects(insert('delegate', 'routine_trigger_consents', rowId, data), /invalid_signed_envelope/);
   }
-  for (const signed of [{ decisionId: id() }, { channelId: other.id }, { ownerId: actors.writer.id }, { triggerKey: 'evening' }, { payloadSha256: 'f'.repeat(64) }, { workspaceId: id() }]) {
+  for (const signed of [{ decisionId: id() }, { channelId: other.id }, { ownerId: actors.writer.id }, { payloadSha256: 'f'.repeat(64) }, { workspaceId: id() }]) {
     const { rowId, data } = consentRow('owner', {}, signed);
     await assert.rejects(insert('owner', 'routine_trigger_consents', rowId, data), /signed_envelope_binding_mismatch/);
   }
