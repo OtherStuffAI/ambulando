@@ -63,6 +63,12 @@ uniqueness. An empty string means "none" (`base_edition_id` for revision 1; `app
 status) or, for `model_id`, the harness CLI default. Consumers check identifier shapes and uniqueness. There is no
 harness version, skills, purpose, personality, `AGENTS.md`, memory, file content, key or credential.
 
+**Consumer checks** (`settingsProblem`; an edition failing them is dropped, as by a client that cannot parse it):
+`name` 1–80 characters, trimmed, without control characters; `model_id` empty or
+`[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}`; `instructors` distinct lowercase npubs with a valid bech32 checksum; `folders`
+absolute paths of 1–1024 UTF-8 bytes without NUL, `.` or `..` components, distinct after canonicalisation
+(`canonicalFolderPath`: repeated and trailing slashes collapse, so `//a/b/` is `/a/b`). Paths are case-sensitive.
+
 **Revisions (nothing can be reserved).** No storage 7 table declares a unique constraint, so no write can reserve
 an agent or revision. Each save is a full snapshot whose `base_edition_id` names the edition the author read and whose
 `revision_no` is that base's revision + 1 (1 without a base). Rows with any other number, including
@@ -80,6 +86,19 @@ bases, server-recorded authors (`created_by_actor_id`) and server times (`create
   binding and home.
 - **Concurrent saves** become siblings. The owner's save wins; the other is shown as superseded, and its author can
   re-base it. No save is ever refused for a number another writer already used.
+- **Outcome.** `requestedEdition` returns the `path` (ids from the first root or backup to the head), the requested
+  `edition` (the head once a root exists), the `baseline`, and three disjoint lists:
+  - `rejected`: children that follow the chain but whose author is not authorised now;
+  - `conflicts`: `{id, base_edition_id, winner_id}` for authorised children that lost to a sibling (stale siblings).
+    Clients surface them as superseded and never apply or silently retry them;
+  - `ignored`: every other row in the owner's scope (wrong number, unknown or losing base, wrong kind or binding).
+  Rows outside the owner's scope and rows failing `settingsProblem` are dropped before selection.
+- **Next save.** `nextEdition(result)` gives the base and revision of the next edition: the head of the valid chain
+  and its revision + 1, or no base and 1. Rejected, conflicting, ignored, invalid and foreign rows never count, so a
+  row at `2147483647` changes nothing. An edition whose base is not the head it extends is stale: a surfaced conflict,
+  or ignored.
+- **Shared vectors.** `tests/fixtures/agents-channel/vectors.json` `selection` (chain, outcome lists and next save),
+  `status_selection` (forged status) and `access_rules` (folders and instructors). Every client consumes them.
 
 **Revocation.** Revoking a grant never rolls back: applied revisions stay on the path whoever wrote them. Delegate
 editions that were not yet applied are `rejected` (not authorised now). The owner continues from the applied
@@ -151,7 +170,9 @@ The engine already limits who can write each table. The owner session rechecks a
 4. **No widening from delegated rights** (`expandsAccess`): compared with the `baseline` (the last edition on the
    path that was applied or written by the owner), a delegate's edition
    may keep or narrow `internet` (`off < 24h < 7d < always`), `folders` (remove a path or `read_write → read_only`)
-   and `instructors` (remove). A new folder, `read_only → read_write`, more internet or a new instructor is blocked
+   and `instructors` (remove or reorder). Folders compare by canonical path exactly: there is no prefix coverage, so a
+   sub-folder or parent of an applied folder is a new folder. Instructors compare by exact lowercase npub, so
+   replacing one is a new instructor. A new folder, `read_only → read_write`, more internet or a new instructor is blocked
    with `owner_approval_required` until the owner saves it. Owner expansions still pass every existing host check.
    An owner editor basing a save on a delegate's pending widening must show that widening against the baseline before
    saving, because the owner's save authorises it.
@@ -230,7 +251,7 @@ channel workspaces only; others fail closed.
 
 ```sh
 bun scripts/generate-agents-release.mjs --check
-bun run test tests/agents-channel.test.js tests/routines-channel.test.js
+bun run test tests/agents-channel.test.js tests/routines-channel.test.js tests/routines-manifest.test.js
 NSTACK_TOWER_REPO=/path/to/tower bun --no-env-file scripts/test-agents-channel.mjs   # PostgreSQL 16 on PATH
 ```
 
@@ -242,6 +263,8 @@ after staging and after approval of storage 7, and that staging reserves version
 - owner-only machine offers and status (grantee and foreign-owner spoofing refused);
 - revisions that nobody can reserve (squatting, maximum integer, wrong numbers, foreign rows);
 - no rollback on revocation, with unapplied delegate edits rejected;
+- sibling conflicts surfaced and the next save based on the valid chain head;
+- a revoked machine refused for model reports, its models hidden, never blocking activation;
 - widening blocked for delegates;
 - adoption;
 - signed consents (forged, mismatched and ungranted writes refused) that create no review decision;

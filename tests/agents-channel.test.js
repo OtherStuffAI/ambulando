@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import Ajv from 'ajv';
 import { agentsRelease, channelAgentsDeclaration, STORAGE_SIX } from '../src/app-data/agents-channel.js';
 import { admission, authorAuthority, consentEnables, consentEvent, currentStatus, expandsAccess, modelChoices, modelUsable, offeredBindings,
-  activationReady, dedupeConsents, ownerDelegates, payloadDigest, requestedEdition } from '../src/app-data/agents-contract.js';
+  activationReady, dedupeConsents, nextEdition, ownerDelegates, payloadDigest, requestedEdition, settingsProblem } from '../src/app-data/agents-contract.js';
 import { channelRoutinesDeclaration } from '../src/app-data/routines-channel.js';
 import { checksum } from '../src/app-data/grammar.js';
 import five from './fixtures/routines-channel/shipped-5.json';
@@ -118,6 +118,37 @@ describe('Agents contract rules', () => {
     for (const v of vectors.expands_access) expect([v.name, expandsAccess(v.applied, v.next)]).toEqual([v.name, v.expands]);
   });
 
+  it('canonicalises folders and validates instructors per the shared access rules', () => {
+    expect(vectors.access_rules.length).toBe(15);
+    for (const v of vectors.access_rules) {
+      const settings = s => ({ name: 'x', model_id: '', ...s });
+      expect(settingsProblem(settings(v.applied))).toBeNull();
+      const outcome = settingsProblem(settings(v.next)) ? 'invalid' : expandsAccess(v.applied, v.next);
+      expect([v.name, outcome]).toEqual([v.name, v.expected]);
+    }
+  });
+
+  it('selects the valid chain and next revision per the shared selection vectors', () => {
+    const valid = new Ajv({ strict: true }).compile(agentsRelease(six.manifest).tables.agent_editions.columns.payload.schema);
+    expect(vectors.selection.map(v => v.name)).toEqual(expect.arrayContaining(
+      ['max-int untrusted', 'revoke after applied', 'stale sibling', 'stale base', 'foreign and invalid rows']));
+    for (const v of vectors.selection) {
+      for (const e of v.editions) expect([v.name, e.id, valid(e.payload)]).toEqual([v.name, e.id, true]);
+      const delegates = new Set(v.delegates);
+      const result = requestedEdition(v.editions, v.owner_id, v.agent_id,
+        { authority: e => authorAuthority(e.created_by_actor_id, v.owner_id, delegates), appliedEditionId: v.applied_edition_id });
+      expect([v.name, {
+        edition: result.edition?.id ?? '', path: result.path, rejected: result.rejected, conflicts: result.conflicts,
+        ignored: result.ignored, baseline: result.baseline?.id ?? '', next: nextEdition(result),
+      }]).toEqual([v.name, v.expected]);
+    }
+  });
+
+  it('shows only the owner-written status per the shared forged-status vectors', () => {
+    for (const v of vectors.status_selection)
+      expect([v.name, currentStatus(v.rows, v.owner_id, v.agent_id)?.id ?? '']).toEqual([v.name, v.expected]);
+  });
+
   it('recognises only the owner and grants the owner issued', () => {
     const grants = [
       { grantee_id: 'r', created_by_actor_id: 'o', can_read: true, can_write: true, deleted_at: null },
@@ -158,7 +189,9 @@ describe('Agents contract rules', () => {
     // The delegate's earlier revision 2 loses to the owner's later sibling; wrong numbers are ignored.
     const result = walk([root, ...squat, ownerEdit]);
     expect(result.edition).toBe(ownerEdit);
-    expect(result.ignored.sort()).toEqual([id(5), id(6), id(7)].sort());
+    expect(result.conflicts).toEqual([{ id: id(5), base_edition_id: id(1), winner_id: id(9) }]);
+    expect(result.ignored.sort()).toEqual([id(6), id(7)].sort());
+    expect(nextEdition(result)).toEqual({ base_edition_id: id(9), revision_no: 3 });
     // Rows a revoked or foreign author left behind reserve nothing either.
     const revoked = e => (e.created_by_actor_id === OWNER ? 'owner' : null);
     const next = row(8, edition({ kind: 'edit', revision_no: 3, base_edition_id: id(9) }));

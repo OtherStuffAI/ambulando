@@ -2,6 +2,7 @@
 // (docs/design/agents-remote-config.md). Pure functions shared as vectors with
 // the Mac host and Android ports. The engine already limits who can read or
 // write; these rules decide what a client shows and what the machine applies.
+import { nip19 } from 'nostr-tools';
 import { checksum } from './grammar.js';
 import { INTERNET_MODES, TRIGGER_CONSENT, TRIGGER_CONSENT_KIND } from './agents-channel.js';
 
@@ -16,14 +17,61 @@ const newest = (a, b) => b.created_at.localeCompare(a.created_at) || b.id.locale
 export const payloadDigest = payload => checksum(payload);
 
 /**
+ * Canonical form of an absolute folder path, or null when invalid: absolute,
+ * 1..1024 UTF-8 bytes, no NUL and no "." or ".." component. Repeated and
+ * trailing slashes collapse ("//a/b/" is "/a/b"). Paths then compare exactly:
+ * a sub-folder of an applied folder is a new folder (no prefix coverage).
+ */
+export function canonicalFolderPath(path) {
+  if (typeof path !== 'string' || !path.startsWith('/') || path.includes('\0')) return null;
+  const bytes = new TextEncoder().encode(path).length;
+  if (bytes < 1 || bytes > 1024) return null;
+  const parts = path.split('/').filter(Boolean);
+  if (parts.some(part => part === '.' || part === '..')) return null;
+  return `/${parts.join('/')}`;
+}
+
+const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$/;
+const isNpub = value => {
+  if (typeof value !== 'string' || value !== value.toLowerCase()) return false;
+  try { return nip19.decode(value).type === 'npub'; } catch { return false; }
+};
+
+/**
+ * Consumer checks the engine schema cannot express (no pattern/uniqueItems):
+ * null, or 'agent_settings_invalid'. An invalid edition is dropped before
+ * selection, exactly as a client that cannot parse it.
+ *  - name: 1..80 characters, trimmed, no control characters;
+ *  - model_id: '' or [A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127};
+ *  - instructors: distinct lowercase npubs with a valid checksum;
+ *  - folders: valid paths, distinct after canonicalFolderPath.
+ */
+export function settingsProblem(payload) {
+  const invalid = 'agent_settings_invalid';
+  const { name, model_id: model, instructors, folders } = payload;
+  const chars = [...name];
+  if (chars.length < 1 || chars.length > 80 || name !== name.trim() || /\p{Cc}/u.test(name)) return invalid;
+  if (model !== '' && !MODEL_ID.test(model)) return invalid;
+  if (new Set(instructors).size !== instructors.length || !instructors.every(isNpub)) return invalid;
+  const paths = folders.map(f => canonicalFolderPath(f.path));
+  if (paths.includes(null) || new Set(paths).size !== paths.length) return invalid;
+  return null;
+}
+
+/**
  * Whether `next` grants broader access than the applied settings: a new
- * folder, read_only -> read_write, a more permissive internet mode or a new
- * instructor. Removal and narrowing are not expansions.
+ * folder (canonical paths compare exactly, so a sub-folder is new),
+ * read_only -> read_write, a more permissive internet mode or a new
+ * instructor (exact lowercase npub). Removal, narrowing and reordering are not
+ * expansions.
  */
 export function expandsAccess(applied, next) {
   if (rank(next.internet) > rank(applied.internet)) return true;
-  const current = new Map(applied.folders.map(f => [f.path, f.mode]));
-  if (next.folders.some(f => !current.has(f.path) || (current.get(f.path) === 'read_only' && f.mode === 'read_write'))) return true;
+  const current = new Map(applied.folders.map(f => [canonicalFolderPath(f.path), f.mode]));
+  if (next.folders.some(f => {
+    const path = canonicalFolderPath(f.path);
+    return path === null || !current.has(path) || (current.get(path) === 'read_only' && f.mode === 'read_write');
+  })) return true;
   const instructors = new Set(applied.instructors);
   return next.instructors.some(npub => !instructors.has(npub));
 }
@@ -65,13 +113,16 @@ const OWNER_ONLY = ['adopt', 'promote'];
  * then the earliest server time and id. A child is eligible only when it is on
  * the applied path or its author is authorised now (adopt and promote: owner
  * only). Pending children whose author is not authorised now are `rejected`;
- * other non-chosen rows are `ignored`.
+ * eligible children that lost to the chosen one (stale siblings) are
+ * `conflicts` ({id, base_edition_id, winner_id}) for clients to surface; every
+ * other non-chosen row (wrong number, unknown or losing base, wrong kind) is
+ * `ignored`. Rows failing settingsProblem are dropped before selection.
  *
  * `baseline` is the last edition on the path that was applied or written by the
  * owner: the reference for "no widening without owner authority".
  */
 export function requestedEdition(editions, ownerActorId, agentId, { authority, appliedEditionId = '' }) {
-  const scoped = editions.filter(e => inOwnerScope(e, ownerActorId) && e.payload.agent_id === agentId);
+  const scoped = editions.filter(e => inOwnerScope(e, ownerActorId) && e.payload.agent_id === agentId && !settingsProblem(e.payload));
   const byId = new Map(scoped.map(e => [e.id, e]));
   const trusted = new Set();
   for (let a = byId.get(appliedEditionId); a && !trusted.has(a.id); a = byId.get(a.payload.base_edition_id)) trusted.add(a.id);
@@ -94,13 +145,14 @@ export function requestedEdition(editions, ownerActorId, agentId, { authority, a
     for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return x[i] - y[i];
     return a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id);
   };
-  const rejected = new Set(), path = [];
+  const rejected = new Set(), path = [], conflicts = [];
   let head = null, root = null;
   for (;;) {
     const children = scoped.filter(e => e.payload.base_edition_id === (head ? head.id : '') && !path.includes(e) && follows(head, root, e));
     for (const e of children) if (!allowed(e)) rejected.add(e.id);
-    const next = children.filter(allowed).sort(better)[0];
+    const [next, ...losers] = children.filter(allowed).sort(better);
     if (!next) break;
+    for (const e of losers) conflicts.push({ id: e.id, base_edition_id: e.payload.base_edition_id, winner_id: next.id });
     path.push(next);
     head = next;
     if (ROOTS.includes(next.payload.kind)) root = next;
@@ -108,9 +160,20 @@ export function requestedEdition(editions, ownerActorId, agentId, { authority, a
   const edition = root ? path[path.length - 1] : null;
   const baseline = [...path].reverse().find(e => root && path.indexOf(e) >= path.indexOf(root)
     && (trusted.has(e.id) || authority(e) === 'owner')) ?? null;
-  const onPath = new Set(path.map(e => e.id));
-  return { edition, root, baseline, path: path.map(e => e.id), rejected: [...rejected],
-    ignored: scoped.filter(e => !onPath.has(e.id) && !rejected.has(e.id)).map(e => e.id) };
+  const onPath = new Set(path.map(e => e.id)), lost = new Set(conflicts.map(c => c.id));
+  return { edition, root, baseline, head: path[path.length - 1] ?? null, path: path.map(e => e.id), rejected: [...rejected], conflicts,
+    ignored: scoped.filter(e => !onPath.has(e.id) && !rejected.has(e.id) && !lost.has(e.id)).map(e => e.id) };
+}
+
+/**
+ * Base and revision for the next edition a writer creates: the head of the
+ * valid chain + 1 (or no base and 1). Rejected, conflicting, ignored, invalid
+ * and foreign rows never count, so a maximum-integer squat changes nothing.
+ * A reader treats any edition whose base is not the head it extends as stale:
+ * it is a sibling conflict (surfaced, never applied) or ignored.
+ */
+export function nextEdition({ head }) {
+  return head ? { base_edition_id: head.id, revision_no: head.payload.revision_no + 1 } : { base_edition_id: '', revision_no: 1 };
 }
 
 /**

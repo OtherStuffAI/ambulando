@@ -8,7 +8,7 @@ import { createHash, randomUUID as id, randomBytes } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { finalizeEvent, generateSecretKey, getPublicKey, nip19 } from 'nostr-tools';
-import { activationReady, admission, authorAuthority, consentEvent, currentStatus, modelUsable, offeredBindings, ownerDelegates, requestedEdition }
+import { activationReady, admission, authorAuthority, consentEvent, currentStatus, modelUsable, nextEdition, offeredBindings, ownerDelegates, requestedEdition }
   from '../src/app-data/agents-contract.js';
 import { checksum } from '../src/app-data/grammar.js';
 import inbox from '../tests/fixtures/routines-channel/shipped-3.json' with { type: 'json' };
@@ -177,7 +177,23 @@ async function exercise(sql) {
   await assert.rejects(report(six.manifest_sha256, ['pi']), unavailableError);
   const upgradedReport = await report(seven.manifest_sha256, ['claude_code/claude-sonnet-5-5', 'pi']);
   assert.deepEqual((await listed()).find(d => d.binding_id === machineBinding).model_ids, upgradedReport.model_ids);
-  console.log('Rollout: machine signs only the approved digest across stage (6) and approve (7); version 7 reserved by staging');
+  // A revoked machine can no longer report and its models disappear; it never blocks activation.
+  const stray = await manageDevices(manager, { intent: { action: 'challenge' } });
+  const revokedKey = generateSecretKey(), secondHex = getPublicKey(revokedKey);
+  const enrollSecond = { ...enroll, public_key: secondHex, name: 'Revoked Mac', nonce: stray.nonce,
+    verified_fingerprint: createHash('sha256').update(Buffer.from(secondHex, 'hex')).digest('hex') };
+  const secondBinding = (await manageDevices(manager, { intent: enrollSecond, proof: finalizeEvent({ kind: 27236, created_at: now(), tags: [],
+    content: executionDigest(manager, key('tower'), enrollSecond) }, revokedKey) })).devices.find(d => d.signer_npub === nip19.npubEncode(secondHex)).binding_id;
+  assert.ok(!activationReady(await listed()), 'a live machine that never reported blocks storage 7');
+  await manageDevices(manager, { intent: { action: 'revoke', binding_id: secondBinding } });
+  const revokedReport = intent => deviceRequest(workspace, app, { intent, proof: finalizeEvent({ kind: 27236, created_at: now(), tags: [],
+    content: digest(['nstack.device.v1', key('tower'), workspace, app, nip19.npubEncode(secondHex), intent]) }, revokedKey) });
+  await assert.rejects(revokedReport({ binding_id: secondBinding, nonce: randomBytes(32).toString('hex'), manifest_sha256: seven.manifest_sha256,
+    path: 'models', body: { model_ids: ['pi'] } }), unavailableError);
+  const revokedRow = (await listed()).find(d => d.binding_id === secondBinding);
+  assert.deepEqual([revokedRow.revoked, revokedRow.model_ids, revokedRow.models_reported_at], [true, null, null]);
+  assert.ok(activationReady(await listed()), 'a revoked machine never blocks activation');
+  console.log('Rollout: machine signs only the approved digest across stage (6) and approve (7); version 7 reserved by staging; revoked machine refused');
   for (const header of [6, 7]) requireReadPair(await service.capabilities(ctx('writer', header)), 'ambulando',
     header === 6 ? pin(six) : pin(seven), pin(seven));
   assert.deepEqual((await service.read(v6('writer'), 'routine_editions', routineEdition)).row, before.row);
@@ -257,7 +273,10 @@ async function exercise(sql) {
   let requested = requestedEdition(await history('delegate'), owner, agentId, { authority: authorityFrom(delegates), appliedEditionId: edit });
   assert.deepEqual(requested.path, [created, edit, third]);
   assert.equal(requested.baseline.id, edit);
-  assert.ok(requested.ignored.includes(maxInt) && requested.ignored.includes(wrong) && requested.ignored.includes(sibling));
+  assert.ok(requested.ignored.includes(maxInt) && requested.ignored.includes(wrong));
+  // The owner's sibling of the applied edition is a surfaced conflict, never applied.
+  assert.deepEqual(requested.conflicts, [{ id: sibling, base_edition_id: created, winner_id: edit }]);
+  assert.deepEqual(nextEdition(requested), { base_edition_id: third, revision_no: 4 });
   assert.equal(admission({ edition: requested.edition, authority: 'delegate', offeredBindings: offeredBindings(offers, owner),
     knownLocalAgent: true, baseline: requested.baseline.payload }), 'owner_approval_required');
   assert.ok(!modelUsable(offerPayload.model_ids, 'claude_code', ''));
@@ -267,6 +286,8 @@ async function exercise(sql) {
   await insert('owner', 'agent_editions', ownerThird, edition({ kind: 'edit', revision_no: 3, base_edition_id: edit, model_id: 'claude-opus-5-5' }));
   requested = requestedEdition(await history('owner'), owner, agentId, { authority: authorityFrom(delegates), appliedEditionId: edit });
   assert.equal(requested.edition.id, ownerThird);
+  assert.deepEqual(requested.conflicts.map(c => [c.id, c.winner_id]), [[sibling, edit], [third, ownerThird]]);
+  assert.deepEqual(nextEdition(requested), { base_edition_id: ownerThird, revision_no: 4 });
   assert.equal(admission({ edition: requested.edition, authority: 'owner', offeredBindings: new Set(), knownLocalAgent: true,
     baseline: requested.baseline.payload }), null);
   // A delegate edit still pending when the grant is revoked (checked after revocation below).
