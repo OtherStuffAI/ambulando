@@ -120,6 +120,7 @@ export const toolboxMixin = {
   },
 
   get visibleApps() {
+    if (this.initLibrary) return this.activeLibraryApps;
     if (!this.appPlacementPartition) return [];
     return this.toolboxApps.filter(entry => {
       const placement = this.appPlacement(entry);

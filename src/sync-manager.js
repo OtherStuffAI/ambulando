@@ -1,3 +1,4 @@
+import { syncApps } from './apps/sync.js';
 import { synchronizeGenericInbox } from './app-data/inbox-sync.js';
 import { readRuntimeTarget, readRuntimeBundleTarget } from './napplets/runtime-sync.js';
 import { readNappletTarget } from './napplets/generic-reads.js';
@@ -395,6 +396,7 @@ export const syncManagerMixin = {
       workspaceKey,
       families: {
         'hosting-billing': { freshMs: 60000, load: (_id, options) => hydrateHostingBilling(this, options), materialize: result => result },
+        'personal-apps': { trackFreshness: false, load: () => syncApps(this) },
         'private-preferences': { trackFreshness: false, load: () => synchronizePrivatePreferences(this) },
         'thread-pins': { trackFreshness: false, load: () => synchronizeThreadPins(this) },
         'generic-inbox': { trackFreshness: false, load: () => synchronizeGenericInbox(this) },
@@ -1052,6 +1054,7 @@ export const syncManagerMixin = {
         this.activateAttentionTypes?.();
         this.activateNotificationInbox?.();
         this.activateGenericInbox?.();
+        void syncApps(this).catch(() => {});
         await synchronizePrivatePreferences(this).catch(() => {});
         void synchronizeNotificationInbox(this).catch(() => {}); // cold start must not delay startup
         this.finishStartupSyncProgress(null, { waitingForTab: result?.waitingForTab === true });
@@ -3267,6 +3270,7 @@ export const syncManagerMixin = {
     }
 
     if (status === 'connected') {
+      void syncApps(this).catch(() => {});
       void this.requestTowerSyncFamily?.('private-preferences').catch(() => {});
       if (message?.serverTime) {
         recordAgentActivityServerTime(resolveTowerPgWorkspaceContext(this).baseUrl || this.backendUrl || '',
@@ -3380,6 +3384,7 @@ export const syncManagerMixin = {
           messageIds: events.filter((event) => event?.entity_type === 'message').map((event) => event?.entity_id).filter(Boolean),
         });
         if (events.some(e => ['org_data','workspace_member','group','channel_grant','scope_access'].includes(e?.entity_type))) {
+          if (this.navSection === 'toolbox' && this.appsTab === 'Workspace') void this.refreshOffers?.();
           if (this.orgDataOpen) await this.syncOrgData?.();
           else await this.loadOrgDataInstallations?.({ force: true });
         }
@@ -3599,6 +3604,7 @@ export const syncManagerMixin = {
         this.ensureBackgroundSync(true);
         if (!isBrowserOffline()) {
           void this.refreshTowerPgResourceViewStates?.({ readOnly: true });
+          void syncApps(this).catch(() => {});
           void this.requestTowerSyncFamily?.('private-preferences').catch(() => {});
         }
         if (event?.type === 'online') {
@@ -3625,6 +3631,11 @@ export const syncManagerMixin = {
   },
 
   async backgroundSyncTick() {
+    if (!isBrowserOffline() && Date.now() - (this.lastAppsRead || 0) >= 60000) {
+      this.lastAppsRead = Date.now();
+      void syncApps(this).catch(() => {});
+      if (this.navSection === 'toolbox' && this.appsTab === 'Workspace') void this.refreshOffers?.();
+    }
     // Safety net while the stream is not delivering hints.
     if (this.sseStatus !== 'connected') void synchronizeNotificationInbox(this).catch(() => {});
     // Generic rows have one journal and use the existing owner cadence even with SSE.

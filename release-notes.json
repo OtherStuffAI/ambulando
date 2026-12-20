@@ -6186,6 +6186,14 @@
         "New workspaces can be created end-to-end encrypted: choose it once when creating, it cannot be added later. Messages, tasks, documents, files, comments, reactions and thread titles are encrypted on your device.",
         "Encrypted workspaces add key sharing for new members and agents, key rotation after a removal, and private single-use invitation links. Search is not available and names stay neutral."
       ]
+    },
+    {
+      "buildNumber": 2799,
+      "label": "Personal Apps library",
+      "notes": [
+        "Choose apps from links, files and workspace offers. Edit names and thumbnails, reorder cards, archive or remove apps without deleting their data.",
+        "Personal choices sync privately across workspaces on the same service. Review conflicting changes before saving."
+      ]
     }
   ]
 }

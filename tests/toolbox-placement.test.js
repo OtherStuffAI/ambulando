@@ -75,7 +75,7 @@ it('keeps Toolbox as a reloadable workspace route and titled page', () => {
     section: 'toolbox', workspaceSlug: 'team', params: { scopeid: 'scope' },
   });
   expect(parseRouteLocation('https://deck.invalid/toolbox').section).toBe('toolbox');
-  expect(buildFlightDeckDocumentTitle({ section: 'toolbox', workspaceLabel: 'Team' })).toContain('Toolbox | Team');
+  expect(buildFlightDeckDocumentTitle({ section: 'toolbox', workspaceLabel: 'Team' })).toContain('Apps | Team');
 });
 
 it('retains the saved placement when storage fails and can retry', async () => {

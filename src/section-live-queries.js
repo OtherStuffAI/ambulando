@@ -415,7 +415,7 @@ function buildSharedSpecs() {
       key: 'app-placements',
       equals: sameLogicalValue,
       query: async () => (await getSettings())?.appPlacements || {},
-      onNext: preferences => { this.appPlacementPreferences = preferences; },
+      onNext: preferences => { this.appPlacementPreferences = preferences; this.appPlacementsReady = true; },
     },
     {
       key: 'address-book',

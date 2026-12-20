@@ -1,3 +1,4 @@
+import { applyLibrary } from '../apps/store.js';
 import { applyGenericInboxOperation } from '../app-data/inbox-store.js';
 import { applyPrivatePreferenceOperation } from '../private-preference-store.js';
 import { applyThreadPinOperation } from '../thread-pin-store.js';
@@ -58,6 +59,7 @@ async function applyBundle(message) {
   }
   boundWorkspaceKey = workspaceKey;
   openWorkspaceDb(workspaceDbKey);
+  if (message.bundle?.apps_operation) return applyLibrary(message.bundle.apps_operation);
   if (message.bundle?.private_preference_operation) return applyPrivatePreferenceOperation(message.bundle.private_preference_operation);
   if (message.bundle?.generic_inbox_operation) return applyGenericInboxOperation(message.bundle.generic_inbox_operation);
   if (message.bundle?.notification_inbox_operation) return applyNotificationInboxOperation(message.bundle.notification_inbox_operation);

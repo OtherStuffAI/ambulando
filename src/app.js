@@ -1,3 +1,4 @@
+import { appsMixin } from './apps/manager.js';
 import { genericInboxManagerMixin } from './app-data/inbox-manager.js';
 import { workspaceReportMixin } from './napplets/workspace-report-app.js';
 import { threadArtefactBrowserMixin } from './thread-artefact-browser.js';
@@ -10836,6 +10837,7 @@ export function initApp() {
     orgDataMixin,
     hostingBillingMixin,
     toolboxMixin,
+    appsMixin,
     towerUsageMixin,
     wappPublishingManagerMixin,
     wappImageManagerMixin,
@@ -10860,7 +10862,10 @@ export function initApp() {
     registerCanvasHtml(Alpine, { name: 'artefact-html', assetStore: () => Alpine.store('chat').artefactAssetStore(), dataHost: () => Alpine.store('chat').artefactDataHost() });
   }
   Alpine.store('chat', storeObj);
-  if (typeof Alpine.effect === 'function') installTransfers(Alpine);
+  if (typeof Alpine.effect === 'function') {
+    installTransfers(Alpine);
+    Alpine.store('chat')?.initLibrary?.(Alpine.effect);
+  }
   Alpine.store('chat')?.installCanvasChatLifecycle?.();
   if (typeof window !== 'undefined') {
     const storeAccessor = Alpine.store.bind(Alpine);

@@ -47,7 +47,7 @@ describe('mobile views outside the drawer', () => {
       ['files', 'Files'],
       ['agents', 'Agents'],
       ['context', 'Context'],
-      ['toolbox', 'Toolbox'],
+      ['toolbox', 'Apps'],
     ]) {
       expect(mobileSwitcher).toContain(`navigateTo('${section}')`);
       const currentCondition = section === 'status'

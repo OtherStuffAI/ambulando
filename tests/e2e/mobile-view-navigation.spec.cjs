@@ -23,7 +23,7 @@ for (const width of [320, 390, 768, 1440]) {
     await expect(mobile ? desktop : bottom).toBeHidden();
     await expect(nav.getByRole('button', { name: 'Agents', exact: true })).toBeHidden();
     await expect(nav.getByRole('button', { name: 'Context', exact: true })).toBeHidden();
-    for (const name of ['Deck', 'Chat', 'Tasks', 'Docs', 'Files', 'Toolbox']) {
+    for (const name of ['Deck', 'Chat', 'Tasks', 'Docs', 'Files', 'Apps']) {
       const button = nav.getByRole('button', { name, exact: true });
       await button.scrollIntoViewIfNeeded();
       await button.click();
