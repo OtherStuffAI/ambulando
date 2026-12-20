@@ -218,6 +218,17 @@ async function exercise(sql) {
     await assert.rejects(insert('reader', 'routine_trigger_consents', rowId, data), /unavailable/);
   }
 
+  // Consent replaces only the local activation step. It is not edition review:
+  // no decision exists, and a consenting delegate (or the owner) cannot record a
+  // routine decision without a live routine_assignments grant.
+  const decisions = await service.query(as('owner'), 'routine_decisions',
+    { where: [{ column: 'version_id', op: 'eq', value: routineEdition }], order: [{ column: 'version_id', direction: 'asc' }] });
+  assert.equal(decisions.rows.length, 0);
+  for (const role of ['owner', 'delegate'])
+    await assert.rejects(insert(role, 'routine_decisions', id(),
+      { grant_id: id(), version_id: routineEdition, payload_sha256: digest(proposal) }), { code: "unavailable", status: 404 });
+  assert.deepEqual((await service.read(v6('writer'), 'routine_editions', routineEdition)).row, before.row);
+
   // Revoking the delegation leaves history; consumers re-check it live.
   await service.mutate(as('owner'), 'agent_delegations', delegation, { client_mutation_id: id(), expected_row_version: '1' }, 'delete');
   await assert.rejects(service.read(as('reader'), 'agent_delegations', delegation), /unavailable/);
