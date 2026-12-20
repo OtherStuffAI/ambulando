@@ -96,6 +96,26 @@ App Data cannot express "owner or delegate", so the Mac host enforces it at appl
 6. **Model IDs**: the host reports through `models` only identifiers it can use now with its configured credentials
    and installed runners, and reports again when that set changes. Selectors offer only these.
 
+## Multiple workspaces and portability (spec rows 16–19)
+
+No further schema is needed; these use `agent_editions` kinds in the relevant workspace's channel.
+
+- **Back up / refresh** (row 17): in another workspace where the agent is a member, an authorised author (that
+  workspace's owner or a live delegate there) saves `kind:backup` with `home_workspace_id` = the current home, the
+  applied portable settings and the same `agent_id` and `machine_binding_id`. A refresh is a new backup whose
+  `base_edition_id` names the previous backup. Machines never apply backups. Clients show them as passive and
+  possibly stale (`created_at`).
+- **Make home** (row 18): the owner of the target workspace (never a delegate) saves `kind:promote` there with
+  `home_workspace_id` = that workspace and `base_edition_id` = the confirmed backup it starts from, or `""` to take
+  the machine's current applied settings (preferred). The machine shows the owner a local preview of the applied
+  portable settings, with no local files or secrets, and switches only after local owner approval. It then records the
+  new home locally, writes status there, and ignores later editions from the old home (they show as unauthorised).
+  The promoted revision is `revision_no` 1 of a new chain in the new home.
+- **Copy agent** (row 19): the client pre-fills a new `kind:create` with selected portable settings, a fresh
+  `agent_id` and the chosen machine. Normal creation gives it a fresh identity, independent memory and permissions,
+  and a locally set purpose. The original is untouched.
+- **Memberships** (row 16): joining another workspace changes nothing at home. Each workspace keeps its own grants.
+
 ## Activation order
 
 Every current Mac host pins the storage 6 digest. Installing storage 7 before hosts accept it stops their Routines
