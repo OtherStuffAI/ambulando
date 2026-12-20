@@ -1,6 +1,7 @@
-// Reference rules for Ambulando Agents remote configuration (contract.md §C, B4).
-// Pure functions shared as vectors with the Mac host and Android ports.
-// App Data cannot express "owner or explicit delegate", so consumers enforce it.
+// Reference rules for Ambulando Agents remote configuration
+// (docs/design/agents-remote-config.md). Pure functions shared as vectors with
+// the Mac host and Android ports. The engine already limits who can read or
+// write; these rules decide what a client shows and what the machine applies.
 import { checksum } from './grammar.js';
 import { INTERNET_MODES, TRIGGER_CONSENT, TRIGGER_CONSENT_KIND } from './agents-channel.js';
 
@@ -9,72 +10,144 @@ const rank = mode => {
   if (index < 0) throw new Error(`unknown internet mode ${mode}`);
   return index;
 };
+const newest = (a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id);
 
 /** App Data digest of an edition payload, as recorded in decisions and consents. */
 export const payloadDigest = payload => checksum(payload);
 
 /**
- * Whether `next` grants broader filesystem or internet access than the applied
- * settings. A new path, read_only -> read_write or a more permissive internet
- * mode is an expansion; removal and narrowing are not.
+ * Whether `next` grants broader access than the applied settings: a new
+ * folder, read_only -> read_write, a more permissive internet mode or a new
+ * instructor. Removal and narrowing are not expansions.
  */
 export function expandsAccess(applied, next) {
   if (rank(next.internet) > rank(applied.internet)) return true;
   const current = new Map(applied.folders.map(f => [f.path, f.mode]));
-  return next.folders.some(f => !current.has(f.path) || (current.get(f.path) === 'read_only' && f.mode === 'read_write'));
+  if (next.folders.some(f => !current.has(f.path) || (current.get(f.path) === 'read_only' && f.mode === 'read_write'))) return true;
+  const instructors = new Set(applied.instructors);
+  return next.instructors.some(npub => !instructors.has(npub));
 }
 
 /**
- * Classifies an edition author. `ownerActorId` is the workspace owner;
- * `delegates` holds grantee actor ids of live agent_delegations rows in the
- * edition's channel. Instructors, roles and channel write never qualify.
+ * Actor ids explicitly delegated by the workspace owner: live agent_grants rows
+ * created by the owner with can_write. Grants issued by anyone else never count.
  */
+export function ownerDelegates(grants, ownerActorId) {
+  return new Set(grants.filter(g => g.created_by_actor_id === ownerActorId && !g.deleted_at && g.can_read && g.can_write)
+    .map(g => g.grantee_id));
+}
+
+/** 'owner', 'delegate' or null. Instructors, roles and channel grants never qualify. */
 export function authorAuthority(authorActorId, ownerActorId, delegates) {
   if (authorActorId === ownerActorId) return 'owner';
   return delegates.has(authorActorId) ? 'delegate' : null;
 }
 
+/** Rows outside the workspace owner's records are never shown or applied. */
+export const inOwnerScope = (row, ownerActorId) => row.owner_id === ownerActorId;
+
 /**
- * Picks the requested edition for one agent from authorised editions
- * ({id, created_at, payload, authority}). It follows the base_edition_id chain
- * from revision 1. A sibling with the same base is a conflict; the earliest
- * (created_at, id) wins and the others are reported.
+ * The requested edition of one agent in one workspace. `editions` are rows
+ * ({id, owner_id, revision_no, created_at, payload}). Revisions are unique per
+ * owner and agent, so the chain is linear: it runs from revision 1 while each
+ * revision is contiguous, self-consistent and names its predecessor as base
+ * (a promote may also use "" for "the machine's applied settings"). The latest
+ * create, adopt or promote is the root; only edits may follow it, and they
+ * keep its machine binding and home. The result never contains a backup.
  */
-export function requestedEdition(editions) {
-  const sorted = [...editions].sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
-  const root = sorted.find(e => e.payload.kind === 'create' && e.payload.revision_no === 1 && e.payload.base_edition_id === '');
-  if (!root) return { edition: null, conflicts: [] };
-  const conflicts = [];
-  let head = root;
-  for (;;) {
-    const children = sorted.filter(e => e.payload.base_edition_id === head.id && e.payload.kind === 'edit'
-      && e.payload.revision_no === head.payload.revision_no + 1
-      && e.payload.agent_id === root.payload.agent_id
-      && e.payload.machine_binding_id === root.payload.machine_binding_id
-      && e.payload.home_workspace_id === root.payload.home_workspace_id);
-    if (!children.length) break;
-    conflicts.push(...children.slice(1).map(e => e.id));
-    head = children[0];
+export function requestedEdition(editions, ownerActorId, agentId) {
+  const byRevision = new Map();
+  for (const e of editions)
+    if (inOwnerScope(e, ownerActorId) && e.payload.agent_id === agentId && e.revision_no === e.payload.revision_no)
+      byRevision.set(e.revision_no, e);
+  let root = null, head = null, previous = null;
+  const chain = [];
+  for (let n = 1; byRevision.has(n); n++) {
+    const e = byRevision.get(n), p = e.payload;
+    const base = n === 1 ? p.base_edition_id === '' : p.base_edition_id === previous.id || (p.kind === 'promote' && p.base_edition_id === '');
+    if (!base || (n > 1 && ['create', 'adopt'].includes(p.kind))) break;
+    if (['create', 'adopt', 'promote'].includes(p.kind)) root = head = e;
+    else if (p.kind === 'edit') {
+      if (!root || p.machine_binding_id !== root.payload.machine_binding_id || p.home_workspace_id !== root.payload.home_workspace_id) break;
+      head = e;
+    } else if (root) break; // a backup belongs only to a workspace that is not yet home
+    chain.push(e.id);
+    previous = e;
   }
-  return { edition: head, conflicts };
+  const ignored = editions.filter(e => inOwnerScope(e, ownerActorId) && e.payload.agent_id === agentId && !chain.includes(e.id)).map(e => e.id);
+  return { edition: head, root, ignored };
+}
+
+/**
+ * Whether the machine's owner session may act on a requested edition, beyond
+ * every existing host check. Returns null or a status reason.
+ *  - create: owner, or a delegate on a binding the owner offers; always local owner approval.
+ *  - adopt: only the owner session describing an agent this machine already hosts.
+ *  - promote: only the target workspace owner; always local owner approval.
+ *  - edit: owner, or a delegate that does not expand access.
+ */
+export function admission({ edition, authority, offeredBindings, knownLocalAgent, applied }) {
+  const p = edition.payload;
+  if (!authority) return 'unauthorised';
+  if (p.kind === 'backup') return 'not_applicable';
+  if ((p.kind === 'adopt' || p.kind === 'promote') && authority !== 'owner') return 'owner_required';
+  if (p.kind === 'adopt' && !knownLocalAgent) return 'unknown_local_agent';
+  if (p.kind === 'create' && authority === 'delegate' && !offeredBindings.has(p.machine_binding_id)) return 'binding_not_offered';
+  if (p.kind === 'edit' && authority === 'delegate' && expandsAccess(applied, p)) return 'owner_approval_required';
+  return null;
+}
+
+/**
+ * Model identifiers reported by the machine are harness-qualified:
+ * "<harness>/<model id>" for an explicit model, or "<harness>" alone when that
+ * harness CLI only supports its own default. An explicit choice never falls
+ * back to the default; an empty model_id never picks an explicit model.
+ */
+export function modelUsable(modelIds, harness, modelId) {
+  return modelIds.includes(modelId === '' ? harness : `${harness}/${modelId}`);
+}
+
+/** Model choices for a selector: [{model_id, label}] with '' for the CLI default. */
+export function modelChoices(modelIds, harness) {
+  return modelIds.flatMap(entry => entry === harness ? [{ model_id: '', label: 'default' }]
+    : entry.startsWith(`${harness}/`) ? [{ model_id: entry.slice(harness.length + 1), label: entry.slice(harness.length + 1) }] : []);
+}
+
+/** Bindings the owner currently offers for delegated drafting. */
+export function offeredBindings(machines, ownerActorId) {
+  const latest = new Map();
+  for (const m of [...machines].sort(newest))
+    if (inOwnerScope(m, ownerActorId) && m.created_by_actor_id === ownerActorId && !m.deleted_at && !latest.has(m.binding_id))
+      latest.set(m.binding_id, m);
+  return new Set([...latest.values()].filter(m => m.payload.offered && m.payload.binding_id === m.binding_id).map(m => m.binding_id));
+}
+
+/** The newest owner-written status of one agent, or null. */
+export function currentStatus(rows, ownerActorId, agentId) {
+  return [...rows].sort(newest).find(r => inOwnerScope(r, ownerActorId) && r.created_by_actor_id === ownerActorId
+    && r.agent_id === agentId && r.payload.agent_id === agentId) ?? null;
 }
 
 /** Exact tags and content of a routine trigger consent (signed by its author). */
-export function consentEvent({ workspaceId, appNpub, recordId, channelId, routineId, versionId, decisionId, bindingId, payloadSha256 }) {
+export function consentEvent({ workspaceId, appNpub, recordId, ownerId, channelId, routineId, versionId, decisionId, bindingId, payloadSha256 }) {
   return {
     kind: TRIGGER_CONSENT_KIND, content: TRIGGER_CONSENT,
     tags: [['workspace', workspaceId.toLowerCase()], ['app', appNpub], ['record', recordId.toLowerCase()],
-      ['channel', channelId.toLowerCase()], ['routine', routineId.toLowerCase()], ['version', versionId.toLowerCase()],
-      ['decision', decisionId.toLowerCase()], ['binding', bindingId.toLowerCase()], ['sha', payloadSha256]],
+      ['owner', ownerId.toLowerCase()], ['channel', channelId.toLowerCase()], ['routine', routineId.toLowerCase()],
+      ['version', versionId.toLowerCase()], ['decision', decisionId.toLowerCase()], ['binding', bindingId.toLowerCase()],
+      ['sha', payloadSha256]],
   };
 }
 
 /**
- * Whether a stored consent enables an execution assignment without a local
- * step. Existing execution checks still apply independently.
+ * Whether a stored consent replaces the local enable of an execution
+ * assignment. It requires a reviewed edition (an existing routine decision)
+ * and leaves every existing execution check in place.
  */
-export function consentEnables(consent, assignment, authority) {
-  return authority !== null && consent.consent === TRIGGER_CONSENT
+export function consentEnables(consent, assignment, authority, ownerActorId) {
+  return authority !== null && consent.consent === TRIGGER_CONSENT && consent.owner_id === ownerActorId
+    && assignment.reviewed === true
+    && consent.channel_id === assignment.channel_id
     && consent.routine_id === assignment.routine_id && consent.version_id === assignment.version_id
     && consent.decision_id === assignment.decision_id && consent.binding_id === assignment.binding_id
     && consent.payload_sha256 === assignment.payload_sha256;

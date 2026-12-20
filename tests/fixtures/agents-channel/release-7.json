@@ -1,6 +1,6 @@
 {
   "manifest_version": 7,
-  "manifest_sha256": "387af586c9e9b8edbb3ff2208618cc7291920cefdec8f71a2f030c92713bff92",
+  "manifest_sha256": "30bd03121ca0f9884c1e34057ee5f2d8f43568cc41e27df25eb3ba054b30cc06",
   "install_from": [
     {
       "manifest_version": 6,
@@ -3052,21 +3052,154 @@
           }
         }
       },
-      "agent_editions": {
-        "profile": "IH",
+      "agent_grants": {
+        "profile": "MR",
         "indexes": [
           [
-            "id"
+            "grantee_id"
           ]
         ],
         "policy": {
-          "mode": "container",
-          "read": "ambulando.agent_read",
-          "insert": "ambulando.agent_write"
+          "mode": "owner_only"
         },
         "columns": {
           "id": {
             "type": "uuid"
+          },
+          "grantee_id": {
+            "type": "uuid",
+            "immutable": true
+          },
+          "can_read": {
+            "type": "bool"
+          },
+          "can_write": {
+            "type": "bool"
+          }
+        }
+      },
+      "agent_machines": {
+        "profile": "MR",
+        "indexes": [
+          [
+            "owner_id",
+            "binding_id"
+          ]
+        ],
+        "policy": {
+          "mode": "owner_or_grant",
+          "owner_column": "owner_id",
+          "grants": {
+            "table": "agent_grants",
+            "grantee_column": "grantee_id",
+            "read_column": "can_read"
+          }
+        },
+        "columns": {
+          "id": {
+            "type": "uuid"
+          },
+          "owner_id": {
+            "type": "uuid",
+            "immutable": true
+          },
+          "binding_id": {
+            "type": "uuid",
+            "immutable": true
+          },
+          "payload": {
+            "type": "json",
+            "max_bytes": 49152,
+            "schema": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "schema",
+                "binding_id",
+                "label",
+                "offered",
+                "model_ids",
+                "models_reported_at"
+              ],
+              "properties": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "ambulando.agent-machine.v1"
+                  ]
+                },
+                "binding_id": {
+                  "type": "string",
+                  "minLength": 36,
+                  "maxLength": 36
+                },
+                "label": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 80
+                },
+                "offered": {
+                  "type": "boolean"
+                },
+                "model_ids": {
+                  "type": "array",
+                  "maxItems": 256,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  }
+                },
+                "models_reported_at": {
+                  "type": "string",
+                  "maxLength": 40
+                }
+              }
+            }
+          }
+        }
+      },
+      "agent_editions": {
+        "profile": "IH",
+        "policy": {
+          "mode": "owner_or_grant",
+          "owner_column": "owner_id",
+          "grants": {
+            "table": "agent_grants",
+            "grantee_column": "grantee_id",
+            "read_column": "can_read",
+            "write_column": "can_write"
+          }
+        },
+        "indexes": [
+          [
+            "owner_id",
+            "agent_id",
+            "revision_no"
+          ]
+        ],
+        "unique": [
+          [
+            "owner_id",
+            "agent_id",
+            "revision_no"
+          ]
+        ],
+        "columns": {
+          "id": {
+            "type": "uuid"
+          },
+          "owner_id": {
+            "type": "uuid",
+            "immutable": true
+          },
+          "agent_id": {
+            "type": "uuid",
+            "immutable": true
+          },
+          "revision_no": {
+            "type": "int",
+            "immutable": true
           },
           "payload": {
             "type": "json",
@@ -3111,6 +3244,7 @@
                   "type": "string",
                   "enum": [
                     "create",
+                    "adopt",
                     "edit",
                     "backup",
                     "promote"
@@ -3147,7 +3281,6 @@
                 },
                 "model_id": {
                   "type": "string",
-                  "minLength": 1,
                   "maxLength": 128
                 },
                 "instructors": {
@@ -3220,108 +3353,30 @@
           }
         }
       },
-      "agent_delegations": {
-        "profile": "MR",
-        "indexes": [
-          [
-            "grantee_id"
-          ]
-        ],
-        "columns": {
-          "id": {
-            "type": "uuid"
-          },
-          "grantee_id": {
-            "type": "uuid",
-            "immutable": true
-          }
-        },
-        "policy": {
-          "mode": "container",
-          "read": "ambulando.agent_read",
-          "approval": {
-            "kind": "grant",
-            "decisions": "agent_decisions"
-          }
-        }
-      },
-      "agent_decisions": {
-        "profile": "MR",
-        "indexes": [
-          [
-            "version_id"
-          ]
-        ],
-        "unique": [
-          [
-            "version_id"
-          ]
-        ],
-        "columns": {
-          "id": {
-            "type": "uuid"
-          },
-          "grant_id": {
-            "type": "uuid",
-            "immutable": true
-          },
-          "version_id": {
-            "type": "uuid",
-            "immutable": true
-          },
-          "payload_sha256": {
-            "type": "text",
-            "max_len": 64,
-            "immutable": true
-          }
-        },
-        "foreign_keys": [
-          {
-            "columns": [
-              "grant_id"
-            ],
-            "table": "agent_delegations",
-            "references": [
-              "id"
-            ],
-            "on_delete": "restrict"
-          },
-          {
-            "columns": [
-              "version_id"
-            ],
-            "table": "agent_editions",
-            "references": [
-              "id"
-            ],
-            "on_delete": "restrict"
-          }
-        ],
-        "policy": {
-          "mode": "container",
-          "read": "ambulando.agent_read",
-          "approval": {
-            "kind": "decision",
-            "grants": "agent_delegations",
-            "versions": "agent_editions"
-          }
-        }
-      },
       "agent_status": {
         "profile": "IH",
         "indexes": [
           [
+            "owner_id",
             "agent_id"
           ]
         ],
         "policy": {
-          "mode": "container",
-          "read": "ambulando.agent_read",
-          "insert": "ambulando.agent_write"
+          "mode": "owner_or_grant",
+          "owner_column": "owner_id",
+          "grants": {
+            "table": "agent_grants",
+            "grantee_column": "grantee_id",
+            "read_column": "can_read"
+          }
         },
         "columns": {
           "id": {
             "type": "uuid"
+          },
+          "owner_id": {
+            "type": "uuid",
+            "immutable": true
           },
           "agent_id": {
             "type": "uuid",
@@ -3408,17 +3463,31 @@
         "profile": "IH",
         "indexes": [
           [
+            "owner_id",
             "decision_id"
           ]
         ],
         "policy": {
-          "mode": "container",
-          "read": "ambulando.routine_read",
-          "insert": "ambulando.routine_write"
+          "mode": "owner_or_grant",
+          "owner_column": "owner_id",
+          "grants": {
+            "table": "agent_grants",
+            "grantee_column": "grantee_id",
+            "read_column": "can_read",
+            "write_column": "can_write"
+          }
         },
         "columns": {
           "id": {
             "type": "uuid"
+          },
+          "owner_id": {
+            "type": "uuid",
+            "immutable": true
+          },
+          "channel_id": {
+            "type": "uuid",
+            "immutable": true
           },
           "routine_id": {
             "type": "uuid",
@@ -3470,8 +3539,11 @@
               "record": {
                 "context": "record_id"
               },
+              "owner": {
+                "column": "owner_id"
+              },
               "channel": {
-                "context": "resource_id"
+                "column": "channel_id"
               },
               "routine": {
                 "column": "routine_id"
@@ -3500,9 +3572,7 @@
       "ambulando.cos_read": "file.read",
       "ambulando.cos_write": "file.write",
       "ambulando.routine_read": "channel.read",
-      "ambulando.routine_write": "channel.write",
-      "ambulando.agent_read": "channel.read",
-      "ambulando.agent_write": "channel.write"
+      "ambulando.routine_write": "channel.write"
     }
   }
 }

@@ -8,7 +8,8 @@ import { randomUUID as id, randomBytes } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { finalizeEvent, generateSecretKey, getPublicKey, nip19 } from 'nostr-tools';
-import { consentEvent } from '../src/app-data/agents-contract.js';
+import { admission, authorAuthority, consentEvent, currentStatus, modelUsable, offeredBindings, ownerDelegates, requestedEdition }
+  from '../src/app-data/agents-contract.js';
 import { checksum } from '../src/app-data/grammar.js';
 import inbox from '../tests/fixtures/routines-channel/shipped-3.json' with { type: 'json' };
 import chief from '../tests/fixtures/routines-channel/shipped-4.json' with { type: 'json' };
@@ -144,48 +145,109 @@ async function exercise(sql) {
   console.log('Storage 7 installed over 6; v6 profile and routine rows unchanged');
 
   const as = role => ctx(role, 7);
-  const insert = (role, table, rowKey, data, c = channel.id) => service.mutate(as(role), table, rowKey,
-    { client_mutation_id: id(), expected_row_version: '0', container_id: c, data }, 'insert');
+  const write = (role, table, rowKey, data, kind = 'insert', version = '0') => service.mutate(as(role), table, rowKey,
+    { client_mutation_id: id(), expected_row_version: version, ...(kind === 'delete' ? {} : { data }) }, kind);
+  const insert = (role, table, rowKey, data) => write(role, table, rowKey, data);
+  const read = (role, table, rowKey) => service.read(as(role), table, rowKey);
+  const unavailable = { code: 'unavailable', status: 404 };
+  const agentId = id(), binding = id();
   const payload = (over = {}) => ({ schema: 'ambulando.agent-edition.v1', agent_id: agentId, revision_no: 1, kind: 'create',
     base_edition_id: '', home_workspace_id: workspace, machine_binding_id: binding, name: 'Researcher', harness: 'claude_code',
     model_id: 'claude-opus-5-5', instructors: [key('owner')], internet: 'off', folders: [], template: { ref: 'ambulando-agent', version: '1' }, ...over });
-  const agentId = id(), binding = id();
+  const edition = (over = {}, owner_id = owner) => {
+    const p = payload(over);
+    return { owner_id, agent_id: p.agent_id, revision_no: p.revision_no, payload: p };
+  };
 
-  // Editions: immutable, closed, channel-write only.
+  // Explicit delegation: an owner-only grants row. Only its grantor sees or revokes it; no self-grant.
+  const grant = id();
+  await assert.rejects(insert('owner', 'agent_grants', id(), { grantee_id: owner, can_read: true, can_write: true }), /self_grant/);
+  await assert.rejects(insert('delegate', 'agent_grants', id(), { grantee_id: actors.delegate.id, can_read: true, can_write: true }), /self_grant/);
+  await insert('owner', 'agent_grants', grant, { grantee_id: actors.delegate.id, can_read: true, can_write: true });
+  for (const role of ['delegate', 'reader', 'writer']) await assert.rejects(read(role, 'agent_grants', grant), unavailable);
+  // Another member's grant opens only that member's own records.
+  await insert('writer', 'agent_grants', id(), { grantee_id: actors.delegate.id, can_read: true, can_write: true });
+  const grants = (await service.query(as('owner'), 'agent_grants', {})).rows;
+  const delegates = ownerDelegates(grants, owner);
+  assert.deepEqual([...delegates], [actors.delegate.id]);
+
+  // Machine offer: written by the owner session only; grantees read it, nobody else does.
+  const offer = id();
+  const offerPayload = { schema: 'ambulando.agent-machine.v1', binding_id: binding, label: 'Mac mini', offered: true,
+    model_ids: ['claude_code/claude-opus-5-5', 'claude_code/claude-sonnet-5-5', 'pi'], models_reported_at: '2026-12-20T00:00:00.000Z' };
+  await insert('owner', 'agent_machines', offer, { owner_id: owner, binding_id: binding, payload: offerPayload });
+  assert.equal((await read('delegate', 'agent_machines', offer)).row.binding_id, binding);
+  for (const role of ['reader', 'writer']) await assert.rejects(read(role, 'agent_machines', offer), unavailable);
+  await assert.rejects(insert('delegate', 'agent_machines', id(), { owner_id: owner, binding_id: id(), payload: { ...offerPayload, binding_id: id() } }), unavailable);
+  await assert.rejects(write('delegate', 'agent_machines', offer, { payload: { ...offerPayload, label: 'x' } }, 'update', '1'), unavailable);
+  await assert.rejects(insert('writer', 'agent_machines', id(), { owner_id: owner, binding_id: binding, payload: offerPayload }), unavailable);
+  // The writer's own spoofed offer is readable by the delegate the writer granted, but is outside the owner's scope.
+  await insert('writer', 'agent_machines', id(), { owner_id: actors.writer.id, binding_id: id(), payload: offerPayload });
+  const offers = (await service.query(as('delegate'), 'agent_machines', {})).rows;
+  assert.equal(offers.length, 2);
+  assert.deepEqual([...offeredBindings(offers, owner)], [binding]);
+
+  // Editions: immutable, closed, owner or write grantee only, revision unique per owner and agent.
   const created = id();
-  await insert('owner', 'agent_editions', created, { payload: payload() });
-  await assert.rejects(insert('reader', 'agent_editions', id(), { payload: payload() }), /unavailable/);
+  await insert('owner', 'agent_editions', created, edition());
+  for (const role of ['reader', 'writer']) {
+    await assert.rejects(read(role, 'agent_editions', created), unavailable);
+    await assert.rejects(insert(role, 'agent_editions', id(), edition({ kind: 'edit', revision_no: 2, base_edition_id: created })), unavailable);
+  }
   for (const bad of [{ purpose: 'x' }, { nsec: 'x' }, { harness: 'autopilot' }, { internet: 'forever' }])
-    await assert.rejects(insert('owner', 'agent_editions', id(), { payload: payload(bad) }), /bad_json|invalid/);
-  await assert.rejects(service.mutate(as('owner'), 'agent_editions', created,
-    { client_mutation_id: id(), expected_row_version: '1', data: { payload: payload({ name: 'x' }) } }, 'update'), /unavailable/);
-
-  // Explicit delegation: only a channel.grants.manage holder, never self, channel-scoped and revocable.
-  const delegation = id();
-  await assert.rejects(insert('writer', 'agent_delegations', id(), { grantee_id: actors.delegate.id }), /unavailable/);
-  await assert.rejects(insert('delegate', 'agent_delegations', id(), { grantee_id: actors.delegate.id }), /unavailable/);
-  await assert.rejects(insert('owner', 'agent_delegations', id(), { grantee_id: owner }), /self_grant/);
-  await insert('owner', 'agent_delegations', delegation, { grantee_id: actors.delegate.id });
-  await assert.rejects(insert('owner', 'agent_delegations', id(), { grantee_id: actors.delegate.id }), /active_grant_exists/);
-  const live = await service.read(as('reader'), 'agent_delegations', delegation);
-  assert.equal(live.row.grantee_id, actors.delegate.id);
-  await assert.rejects(service.read(as('reader'), 'routine_assignments', delegation), /unavailable/);
+    await assert.rejects(insert('owner', 'agent_editions', id(), edition(bad)), /bad_json|invalid/);
+  await assert.rejects(write('owner', 'agent_editions', created, edition({ name: 'x' }), 'update', '1'), /immutable_history|unavailable/);
   const edit = id();
-  await insert('delegate', 'agent_editions', edit, { payload: payload({ kind: 'edit', revision_no: 2, base_edition_id: created, model_id: 'claude-sonnet-5-5' }) });
-  assert.equal((await service.read(as('reader'), 'agent_editions', edit)).row.created_by_actor_id, actors.delegate.id);
+  await insert('delegate', 'agent_editions', edit, edition({ kind: 'edit', revision_no: 2, base_edition_id: created, model_id: 'claude-sonnet-5-5' }));
+  await assert.rejects(insert('owner', 'agent_editions', id(), edition({ kind: 'edit', revision_no: 2, base_edition_id: created })),
+    { code: '23505' }); // the HTTP route answers 422 constraint_violation
+  // Another member cannot occupy the owner's next revision: their row lives in their own scope.
+  await insert('writer', 'agent_editions', id(), edition({ kind: 'edit', revision_no: 3, base_edition_id: edit, internet: 'always' }, actors.writer.id));
+  const third = id();
+  await insert('delegate', 'agent_editions', third, edition({ kind: 'edit', revision_no: 3, base_edition_id: edit, internet: 'always' }));
+  const editions = (await service.query(as('delegate'), 'agent_editions', { where: [{ column: 'owner_id', op: 'eq', value: owner },
+    { column: 'agent_id', op: 'eq', value: agentId }], order: [{ column: 'revision_no', direction: 'asc' }] })).rows;
+  assert.deepEqual(editions.map(e => e.revision_no), [1, 2, 3]);
+  const requested = requestedEdition(editions, owner, agentId);
+  assert.equal(requested.edition.id, third);
+  // The delegate's widening edit reaches the machine but is not applied without the owner.
+  const applied = editions[1].payload;
+  const authority = authorAuthority(requested.edition.created_by_actor_id, owner, delegates);
+  assert.equal(authority, 'delegate');
+  assert.equal(admission({ edition: requested.edition, authority, offeredBindings: offeredBindings(offers, owner), knownLocalAgent: true, applied }),
+    'owner_approval_required');
+  assert.ok(!modelUsable(offerPayload.model_ids, 'claude_code', ''));
+  assert.ok(modelUsable(offerPayload.model_ids, 'claude_code', requested.edition.payload.model_id));
 
-  // Status rows: owner session writes; bounded closed payload.
-  const status = { schema: 'ambulando.agent-status.v1', agent_id: agentId, machine_binding_id: binding, requested_edition_id: edit,
-    requested_revision_no: 2, applied_edition_id: created, applied_revision_no: 1, state: 'applied', reason: '', agent_npub: key('delegate') };
-  await insert('owner', 'agent_status', id(), { agent_id: agentId, payload: status });
-  await assert.rejects(insert('owner', 'agent_status', id(), { agent_id: agentId, payload: { ...status, state: 'running' } }), /bad_json|invalid/);
+  // Migration of an agent the machine already hosts: owner-only adopt, revision 1, no create.
+  const adopted = id(), existing = id();
+  await insert('owner', 'agent_editions', adopted, edition({ agent_id: existing, kind: 'adopt', harness: 'pi', model_id: '' }));
+  const adopt = (await service.query(as('owner'), 'agent_editions', { where: [{ column: 'owner_id', op: 'eq', value: owner },
+    { column: 'agent_id', op: 'eq', value: existing }], order: [{ column: 'revision_no', direction: 'asc' }] })).rows;
+  assert.equal(requestedEdition(adopt, owner, existing).root.id, adopted);
+  assert.equal(admission({ edition: adopt[0], authority: 'owner', offeredBindings: new Set(), knownLocalAgent: true, applied: null }), null);
+  assert.equal(admission({ edition: adopt[0], authority: 'delegate', offeredBindings: new Set(), knownLocalAgent: true, applied: null }), 'owner_required');
+
+  // Status: only the owner session writes it, so grantees cannot spoof it.
+  const status = { schema: 'ambulando.agent-status.v1', agent_id: agentId, machine_binding_id: binding, requested_edition_id: third,
+    requested_revision_no: 3, applied_edition_id: edit, applied_revision_no: 2, state: 'blocked', reason: 'owner_approval_required', agent_npub: key('delegate') };
+  const statusRow = id();
+  await insert('owner', 'agent_status', statusRow, { owner_id: owner, agent_id: agentId, payload: status });
+  await assert.rejects(insert('delegate', 'agent_status', id(), { owner_id: owner, agent_id: agentId, payload: { ...status, state: 'applied' } }), unavailable);
+  await assert.rejects(insert('writer', 'agent_status', id(), { owner_id: owner, agent_id: agentId, payload: status }), unavailable);
+  await assert.rejects(insert('owner', 'agent_status', id(), { owner_id: owner, agent_id: agentId, payload: { ...status, state: 'running' } }), /bad_json|invalid/);
+  await insert('writer', 'agent_status', id(), { owner_id: actors.writer.id, agent_id: agentId, payload: { ...status, state: 'applied' } });
+  const statuses = (await service.query(as('delegate'), 'agent_status', { where: [{ column: 'owner_id', op: 'eq', value: owner },
+    { column: 'agent_id', op: 'eq', value: agentId }], order: [{ column: 'id', direction: 'asc' }] })).rows;
+  assert.equal(currentStatus(statuses, owner, agentId).id, statusRow);
+  await assert.rejects(read('reader', 'agent_status', statusRow), unavailable);
 
   // Trigger consent: the server verifies the author's signature over exact pins.
   const consentRow = (signer, over = {}, signed = {}) => {
     const rowId = id();
-    const pins = { routine_id: proposal.routine_id, version_id: routineEdition, decision_id: id(), binding_id: proposal.assigned_device_id,
-      payload_sha256: digest(proposal), ...over };
-    const template = consentEvent({ workspaceId: workspace, appNpub: app, recordId: rowId, channelId: channel.id,
+    const pins = { owner_id: owner, channel_id: channel.id, routine_id: proposal.routine_id, version_id: routineEdition, decision_id: id(),
+      binding_id: proposal.assigned_device_id, payload_sha256: digest(proposal), ...over };
+    const template = consentEvent({ workspaceId: workspace, appNpub: app, recordId: rowId, ownerId: pins.owner_id, channelId: pins.channel_id,
       routineId: pins.routine_id, versionId: pins.version_id, decisionId: pins.decision_id, bindingId: pins.binding_id,
       payloadSha256: pins.payload_sha256, ...signed });
     const proof = JSON.stringify(finalizeEvent({ ...template, created_at: Math.floor(Date.now() / 1000) }, secrets[signer]));
@@ -194,14 +256,16 @@ async function exercise(sql) {
   for (const signer of ['owner', 'delegate']) {
     const { rowId, data } = consentRow(signer);
     await insert(signer, 'routine_trigger_consents', rowId, data);
-    const row = (await service.read(as('reader'), 'routine_trigger_consents', rowId)).row;
+    const row = (await read('owner', 'routine_trigger_consents', rowId)).row;
     assert.equal(row.created_by_actor_id, actors[signer].id);
+    // No new disclosure to channel readers.
+    for (const role of ['reader', 'writer']) await assert.rejects(read(role, 'routine_trigger_consents', rowId), unavailable);
   }
   { // Signed by someone else than the NIP-98 author.
     const { rowId, data } = consentRow('owner');
     await assert.rejects(insert('delegate', 'routine_trigger_consents', rowId, data), /invalid_signed_envelope/);
   }
-  for (const signed of [{ decisionId: id() }, { channelId: other.id }, { payloadSha256: 'f'.repeat(64) }, { workspaceId: id() }]) {
+  for (const signed of [{ decisionId: id() }, { channelId: other.id }, { ownerId: actors.writer.id }, { payloadSha256: 'f'.repeat(64) }, { workspaceId: id() }]) {
     const { rowId, data } = consentRow('owner', {}, signed);
     await assert.rejects(insert('owner', 'routine_trigger_consents', rowId, data), /signed_envelope_binding_mismatch/);
   }
@@ -213,9 +277,9 @@ async function exercise(sql) {
     const { rowId, data } = consentRow('owner');
     await assert.rejects(insert('owner', 'routine_trigger_consents', rowId, { ...data, consent: 'enable' }), /bad_text|invalid/);
   }
-  { // Read-only members cannot record consent.
-    const { rowId, data } = consentRow('reader');
-    await assert.rejects(insert('reader', 'routine_trigger_consents', rowId, data), /unavailable/);
+  for (const role of ['reader', 'writer']) { // No explicit grant from the owner.
+    const { rowId, data } = consentRow(role);
+    await assert.rejects(insert(role, 'routine_trigger_consents', rowId, data), unavailable);
   }
 
   // Consent replaces only the local activation step. It is not edition review:
@@ -225,14 +289,17 @@ async function exercise(sql) {
     { where: [{ column: 'version_id', op: 'eq', value: routineEdition }], order: [{ column: 'version_id', direction: 'asc' }] });
   assert.equal(decisions.rows.length, 0);
   for (const role of ['owner', 'delegate'])
-    await assert.rejects(insert(role, 'routine_decisions', id(),
-      { grant_id: id(), version_id: routineEdition, payload_sha256: digest(proposal) }), { code: "unavailable", status: 404 });
+    await assert.rejects(service.mutate(as(role), 'routine_decisions', id(), { client_mutation_id: id(), expected_row_version: '0',
+      container_id: channel.id, data: { grant_id: id(), version_id: routineEdition, payload_sha256: digest(proposal) } }, 'insert'), unavailable);
   assert.deepEqual((await service.read(v6('writer'), 'routine_editions', routineEdition)).row, before.row);
 
-  // Revoking the delegation leaves history; consumers re-check it live.
-  await service.mutate(as('owner'), 'agent_delegations', delegation, { client_mutation_id: id(), expected_row_version: '1' }, 'delete');
-  await assert.rejects(service.read(as('reader'), 'agent_delegations', delegation), /unavailable/);
-  assert.equal((await service.read(as('reader'), 'agent_editions', edit)).row.id, edit);
+  // Revoking the grant ends the delegate's access at once; the owner's records remain.
+  await write('owner', 'agent_grants', grant, undefined, 'delete', '1');
+  await assert.rejects(read('delegate', 'agent_editions', edit), unavailable);
+  await assert.rejects(read('delegate', 'agent_machines', offer), unavailable);
+  await assert.rejects(insert('delegate', 'agent_editions', id(), edition({ kind: 'edit', revision_no: 4, base_edition_id: third })), unavailable);
+  assert.equal((await read('owner', 'agent_editions', edit)).row.created_by_actor_id, actors.delegate.id);
+  assert.equal(ownerDelegates((await service.query(as('owner'), 'agent_grants', {})).rows, owner).size, 0);
   assert.deepEqual((await service.read(v6('writer'), 'routine_editions', routineEdition)).row, before.row);
-  console.log('Agents storage 7: editions, explicit delegation, status and signed trigger consents passed');
+  console.log('Agents storage 7: private editions, explicit grants, machine offers, owner status, adoption and signed trigger consents passed');
 }
