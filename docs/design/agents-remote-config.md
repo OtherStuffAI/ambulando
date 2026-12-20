@@ -39,6 +39,17 @@ instructors, workspace roles and generic grants see nothing new.
 rows whose `owner_id` is the workspace owner actor (`inOwnerScope`). Rows owned by anyone else are never shown or
 applied, whoever can read them.
 
+**Private scope, same on every client.** The scope is the existing private access of the workspace owner's records
+plus explicit owner grants. No channel, DM or container rule applies: a DM-only rule would block the owner's first
+create and the grant bootstrap, and channel scope would expose settings to channel readers. Trigger consents bind
+their routine's `channel_id` by column only; that discloses nothing to readers of the channel.
+
+**Bootstrap.** The owner starts alone. With no `agent_grants` row, no delegate and no offer, the owner session
+creates an agent on any enrolled binding it can see in `execution/devices list` (`admission` needs no offer for the
+owner), adopts agents the machine already hosts, writes status, and may then add the first grant. The engine test
+proves this before any grant exists. The Chief of Staff (a delegate) never needs a new binding or directory access:
+it drafts only on an already enrolled binding that the owner offers in `agent_machines`.
+
 ### Explicit delegation (D1, D2)
 
 The workspace owner creates an `agent_grants` row naming another member with `can_read` and `can_write`. The engine

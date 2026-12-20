@@ -215,6 +215,21 @@ async function exercise(sql) {
     return { owner_id, agent_id: p.agent_id, payload: p };
   };
 
+  // The owner starts alone: no agent_grants row, no delegate and no offer exist yet. Owner create and owner status
+  // need neither, and nothing becomes visible to other members.
+  assert.equal((await service.query(as('owner'), 'agent_grants', {})).rows.length, 0);
+  const solo = id(), soloAgent = id();
+  await insert('owner', 'agent_editions', solo, edition({ agent_id: soloAgent }));
+  await insert('owner', 'agent_status', id(), { owner_id: owner, agent_id: soloAgent, payload: { schema: 'ambulando.agent-status.v1',
+    agent_id: soloAgent, machine_binding_id: binding, requested_edition_id: solo, requested_revision_no: 1, applied_edition_id: '',
+    applied_revision_no: 0, state: 'awaiting_local_approval', reason: '', agent_npub: '' } });
+  const soloRows = (await service.query(as('owner'), 'agent_editions', { where: [{ column: 'owner_id', op: 'eq', value: owner }, { column: 'agent_id', op: 'eq', value: soloAgent }] })).rows;
+  const soloChain = requestedEdition(soloRows, owner, soloAgent, { authority: e => authorAuthority(e.created_by_actor_id, owner, new Set()) });
+  assert.equal(soloChain.edition.id, solo);
+  assert.equal(admission({ edition: soloChain.edition, authority: 'owner', offeredBindings: new Set(), knownLocalAgent: false,
+    baseline: soloChain.baseline.payload }), null);
+  for (const role of ['delegate', 'reader', 'writer']) await assert.rejects(read(role, 'agent_editions', solo), unavailable);
+
   // Explicit delegation: an owner-only grants row. Only its grantor sees or revokes it; no self-grant.
   const grant = id();
   await assert.rejects(insert('owner', 'agent_grants', id(), { grantee_id: owner, can_read: true, can_write: true }), /self_grant/);
