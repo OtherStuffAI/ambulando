@@ -1,6 +1,6 @@
 {
   "manifest_version": 7,
-  "manifest_sha256": "30bd03121ca0f9884c1e34057ee5f2d8f43568cc41e27df25eb3ba054b30cc06",
+  "manifest_sha256": "2ab2003e2a4ec6eca74598be63bf9f889925e124aa3c52f420fb3e6860a163f9",
   "install_from": [
     {
       "manifest_version": 6,
@@ -3174,15 +3174,7 @@
         "indexes": [
           [
             "owner_id",
-            "agent_id",
-            "revision_no"
-          ]
-        ],
-        "unique": [
-          [
-            "owner_id",
-            "agent_id",
-            "revision_no"
+            "agent_id"
           ]
         ],
         "columns": {
@@ -3195,10 +3187,6 @@
           },
           "agent_id": {
             "type": "uuid",
-            "immutable": true
-          },
-          "revision_no": {
-            "type": "int",
             "immutable": true
           },
           "payload": {

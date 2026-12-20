@@ -105,13 +105,13 @@ export function channelAgentsDeclaration(base) {
         payload: { type: 'json', max_bytes: 49152, schema: machineSchema() },
       },
     },
-    // Complete immutable settings snapshots. A revision is unique per owner and
-    // agent, so nobody can occupy another owner's next revision.
+    // Complete immutable settings snapshots. No uniqueness: an untrusted write
+    // can never reserve a revision. Order comes from each edition's base and
+    // its server-recorded author and time (see agents-contract.js).
     agent_editions: {
-      profile: 'IH', policy: personal(true),
-      indexes: [['owner_id', 'agent_id', 'revision_no']], unique: [['owner_id', 'agent_id', 'revision_no']],
+      profile: 'IH', policy: personal(true), indexes: [['owner_id', 'agent_id']],
       columns: {
-        id: uuid, owner_id: reference, agent_id: reference, revision_no: { type: 'int', immutable: true },
+        id: uuid, owner_id: reference, agent_id: reference,
         payload: { type: 'json', max_bytes: 16384, schema: editionSchema() },
       },
     },

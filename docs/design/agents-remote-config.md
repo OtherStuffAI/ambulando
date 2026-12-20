@@ -14,7 +14,7 @@ Two pieces only:
 
 Source: `src/app-data/agents-channel.js` (declaration), `src/app-data/agents-contract.js` (reference rules),
 `tests/fixtures/agents-channel/release-7.json` (canonical release, SHA-256
-`30bd03121ca0f9884c1e34057ee5f2d8f43568cc41e27df25eb3ba054b30cc06`) and `tests/fixtures/agents-channel/vectors.json`
+`2ab2003e2a4ec6eca74598be63bf9f889925e124aa3c52f420fb3e6860a163f9`) and `tests/fixtures/agents-channel/vectors.json`
 (shared vectors for native ports). Like the storage 6 builder, these are offline only and absent from `compile.js`.
 
 ## Storage 7 tables
@@ -28,7 +28,7 @@ instructors, workspace roles and generic grants see nothing new.
 | --- | --- | --- | --- |
 | `agent_grants` | MR `owner_only` `{grantee_id, can_read, can_write}` | Its grantor only | Explicit delegation; visible only to the grantor |
 | `agent_machines` | MR `{owner_id, binding_id, payload}` | Owner only | Owner's offer of one enrolled machine, `ambulando.agent-machine.v1` |
-| `agent_editions` | IH `{owner_id, agent_id, revision_no, payload}` | Owner or write grantee | Complete settings snapshot, `ambulando.agent-edition.v1` |
+| `agent_editions` | IH `{owner_id, agent_id, payload}`, no unique | Owner or write grantee | Complete settings snapshot, `ambulando.agent-edition.v1` |
 | `agent_status` | IH `{owner_id, agent_id, payload}` | Owner only | Requested versus applied, `ambulando.agent-status.v1` |
 | `routine_trigger_consents` | IH, signed envelope | Owner or write grantee | Signed consent replacing one local enable |
 
@@ -63,11 +63,27 @@ uniqueness. An empty string means "none" (`base_edition_id` for revision 1; `app
 status) or, for `model_id`, the harness CLI default. Consumers check identifier shapes and uniqueness. There is no
 harness version, skills, purpose, personality, `AGENTS.md`, memory, file content, key or credential.
 
-**Revisions.** `(owner_id, agent_id, revision_no)` is unique, so revisions are linear and no other member can occupy
-the owner's next revision. Each save is a full snapshot with `revision_no` = latest + 1 and `base_edition_id` =
-the latest edition's id. A concurrent save fails with `422 constraint_violation`; the client re-reads, reconciles and
-retries. `requestedEdition` walks revisions from 1 while they are contiguous and correctly based. The latest `create`,
-`adopt` or `promote` is the root. Only `edit`s may follow it, and they keep its binding and home.
+**Revisions (nothing can be reserved).** No storage 7 table declares a unique constraint, so no write can reserve
+an agent or revision. Each save is a full snapshot whose `base_edition_id` names the edition the author read and whose
+`revision_no` is that base's revision + 1 (1 without a base). Rows with any other number, including
+`2147483647`, are ignored and block nothing. `requestedEdition` derives the chain from authoritative data only:
+bases, server-recorded authors (`created_by_actor_id`) and server times (`created_at`).
+
+- **Walk.** It starts without a base. At each step it takes the best eligible child of the current head:
+  1. the applied path (from the owner-written status or the machine's own record);
+  2. a root over a backup;
+  3. the owner over a delegate;
+  4. the earliest server time, then id.
+- **Eligibility.** A child is eligible when it is on the applied path or its author is authorised now; `adopt` and
+  `promote` require the owner.
+- **Roots.** The latest `create`, `adopt` or `promote` on the path is the root. Only `edit`s follow it, keeping its
+  binding and home.
+- **Concurrent saves** become siblings. The owner's save wins; the other is shown as superseded, and its author can
+  re-base it. No save is ever refused for a number another writer already used.
+
+**Revocation.** Revoking a grant never rolls back: applied revisions stay on the path whoever wrote them. Delegate
+editions that were not yet applied are `rejected` (not authorised now). The owner continues from the applied
+revision.
 
 ### Model identifiers
 
@@ -103,9 +119,9 @@ execution check. Recording a consent creates no decision and grants no way to re
 The engine already limits who can write each table. The owner session rechecks authority live at apply time
 (`ownerDelegates`, `authorAuthority`, `admission`) and keeps every existing host check:
 
-1. **Requested edition**: the head of the owner-scoped chain. Unauthorised (for example a revoked delegate's)
-   editions are not applied and show as `blocked` / `unauthorised`. An authorised signed save is the approval for an
-   edit, subject to the checks below.
+1. **Requested edition**: the head of the owner-scoped chain (`requestedEdition`, anchored on the applied edition).
+   Editions whose author is not authorised now are never applied. They show as rejected, and the working revision
+   is kept. An authorised signed save is the approval for an edit, subject to the checks below.
 2. **Create** (`kind:create`, revision 1, this machine's binding): by the owner, or by a delegate only on a binding the
    owner offers (`binding_not_offered`). Always a local owner approval on the machine showing name, harness, model,
    instructors, internet and folders. Then the existing local creation from the template (`AGENTS.md` seeded once),
@@ -116,17 +132,21 @@ The engine already limits who can write each table. The owner session rechecks a
    provider/model, folder, internet and trusted-author operations. On any failure the working revision is kept and
    status is `blocked` with a reason (`harness_unavailable`, `model_unavailable`, `owner_approval_required`, …).
    Nothing is installed, and local files are never touched.
-4. **No widening from delegated rights** (`expandsAccess`): compared with the applied settings, a delegate's edition
+4. **No widening from delegated rights** (`expandsAccess`): compared with the `baseline` (the last edition on the
+   path that was applied or written by the owner), a delegate's edition
    may keep or narrow `internet` (`off < 24h < 7d < always`), `folders` (remove a path or `read_write → read_only`)
    and `instructors` (remove). A new folder, `read_only → read_write`, more internet or a new instructor is blocked
    with `owner_approval_required` until the owner saves it. Owner expansions still pass every existing host check.
+   An owner editor basing a save on a delegate's pending widening must show that widening against the baseline before
+   saving, because the owner's save authorises it.
 5. **Trigger consent** (`consentEnables`): an assignment of a reviewed edition that passed the existing checks starts
    without a local enable only when a consent row in the owner's scope, authored by the owner or a live delegate,
    pins the same channel, routine, version, decision, binding and recomputed edition digest. Otherwise the existing
    local enable remains. Direct `assign` refuses non-human signers, so for a delegate the owner session performs the
    existing `assign` with the consent-pinned `decision_id` under the owner's own authority and checks.
-6. **Model IDs**: the host reports through `models` only identifiers it can use now, again whenever that set changes
-   and at start, and refreshes its `agent_machines` offer to match.
+6. **Model IDs**: the host reports through `models` only identifiers it can use now, at start and whenever that set
+   changes. NStack appends nothing for an unchanged list. The host updates its `agent_machines` offer only when the
+   list, label or `offered` actually changes (compare before writing). There is no other model write.
 
 ## Migration of existing agents
 
@@ -134,7 +154,8 @@ An agent that already runs on a machine joins remote configuration without a new
 The owner session on that machine writes `kind:adopt`, revision 1, `base_edition_id ""`. The edition holds the
 agent's current portable settings only: name, harness, model, trusted authors as instructors, internet, folders and
 the recorded template version (`legacy` if none). The host first persists `agent_id → existing local agent`, so a
-retry reuses the same `agent_id`, and the unique revision prevents a second revision 1. It writes status `applied`
+retry reuses the same `agent_id` and first looks for its own earlier adopt. A duplicate adopt would only be an
+ignored sibling, because the earliest owner root wins. It writes status `applied`
 with the existing `agent_npub`. It generates no key, runs no enrolment, seeds no `AGENTS.md` and copies no files.
 Only the owner may adopt (`owner_required`), and only for an agent the machine already hosts (`unknown_local_agent`).
 Later edits follow the normal rules.
@@ -184,7 +205,8 @@ service. It checks that the storage 6 profile and rows are unchanged. It then ex
 
 - owner-only grants and private visibility;
 - owner-only machine offers and status (grantee and foreign-owner spoofing refused);
-- unique revisions that another member cannot occupy;
+- revisions that nobody can reserve (squatting, maximum integer, wrong numbers, foreign rows);
+- no rollback on revocation, with unapplied delegate edits rejected;
 - widening blocked for delegates;
 - adoption;
 - signed consents (forged, mismatched and ungranted writes refused) that create no review decision;

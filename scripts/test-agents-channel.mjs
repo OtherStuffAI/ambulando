@@ -156,7 +156,7 @@ async function exercise(sql) {
     model_id: 'claude-opus-5-5', instructors: [key('owner')], internet: 'off', folders: [], template: { ref: 'ambulando-agent', version: '1' }, ...over });
   const edition = (over = {}, owner_id = owner) => {
     const p = payload(over);
-    return { owner_id, agent_id: p.agent_id, revision_no: p.revision_no, payload: p };
+    return { owner_id, agent_id: p.agent_id, payload: p };
   };
 
   // Explicit delegation: an owner-only grants row. Only its grantor sees or revokes it; no self-grant.
@@ -187,46 +187,61 @@ async function exercise(sql) {
   assert.equal(offers.length, 2);
   assert.deepEqual([...offeredBindings(offers, owner)], [binding]);
 
-  // Editions: immutable, closed, owner or write grantee only, revision unique per owner and agent.
+  // Editions: immutable, closed, owner or write grantee only. Nothing is unique, so nothing can be reserved.
   const created = id();
   await insert('owner', 'agent_editions', created, edition());
-  for (const role of ['reader', 'writer']) {
+  for (const role of ['reader', 'writer']) { // channel.read / channel.write alone grant nothing here
     await assert.rejects(read(role, 'agent_editions', created), unavailable);
     await assert.rejects(insert(role, 'agent_editions', id(), edition({ kind: 'edit', revision_no: 2, base_edition_id: created })), unavailable);
   }
-  for (const bad of [{ purpose: 'x' }, { nsec: 'x' }, { harness: 'autopilot' }, { internet: 'forever' }])
+  for (const bad of [{ purpose: 'x' }, { nsec: 'x' }, { harness: 'autopilot' }, { internet: 'forever' }, { revision_no: 2147483648 }])
     await assert.rejects(insert('owner', 'agent_editions', id(), edition(bad)), /bad_json|invalid/);
   await assert.rejects(write('owner', 'agent_editions', created, edition({ name: 'x' }), 'update', '1'), /immutable_history|unavailable/);
   const edit = id();
   await insert('delegate', 'agent_editions', edit, edition({ kind: 'edit', revision_no: 2, base_edition_id: created, model_id: 'claude-sonnet-5-5' }));
-  await assert.rejects(insert('owner', 'agent_editions', id(), edition({ kind: 'edit', revision_no: 2, base_edition_id: created })),
-    { code: '23505' }); // the HTTP route answers 422 constraint_violation
-  // Another member cannot occupy the owner's next revision: their row lives in their own scope.
-  await insert('writer', 'agent_editions', id(), edition({ kind: 'edit', revision_no: 3, base_edition_id: edit, internet: 'always' }, actors.writer.id));
+  // Squatting attempts: a widening next revision, the maximum integer, a wrong number and a foreign-scope row.
   const third = id();
   await insert('delegate', 'agent_editions', third, edition({ kind: 'edit', revision_no: 3, base_edition_id: edit, internet: 'always' }));
-  const editions = (await service.query(as('delegate'), 'agent_editions', { where: [{ column: 'owner_id', op: 'eq', value: owner },
-    { column: 'agent_id', op: 'eq', value: agentId }], order: [{ column: 'revision_no', direction: 'asc' }] })).rows;
-  assert.deepEqual(editions.map(e => e.revision_no), [1, 2, 3]);
-  const requested = requestedEdition(editions, owner, agentId);
-  assert.equal(requested.edition.id, third);
-  // The delegate's widening edit reaches the machine but is not applied without the owner.
-  const applied = editions[1].payload;
-  const authority = authorAuthority(requested.edition.created_by_actor_id, owner, delegates);
-  assert.equal(authority, 'delegate');
-  assert.equal(admission({ edition: requested.edition, authority, offeredBindings: offeredBindings(offers, owner), knownLocalAgent: true, applied }),
-    'owner_approval_required');
+  const maxInt = id(), wrong = id();
+  await insert('delegate', 'agent_editions', maxInt, edition({ kind: 'edit', revision_no: 2147483647, base_edition_id: edit }));
+  await insert('delegate', 'agent_editions', wrong, edition({ kind: 'edit', revision_no: 3, base_edition_id: created }));
+  await insert('writer', 'agent_editions', id(), edition({ kind: 'edit', revision_no: 3, base_edition_id: edit, internet: 'always' }, actors.writer.id));
+  // The owner's sibling of an applied revision is still accepted by the engine.
+  const sibling = id();
+  await insert('owner', 'agent_editions', sibling, edition({ kind: 'edit', revision_no: 2, base_edition_id: created, name: 'Sibling' }));
+  const history = async (role, agent = agentId) => (await service.query(as(role), 'agent_editions', { where: [{ column: 'owner_id', op: 'eq', value: owner },
+    { column: 'agent_id', op: 'eq', value: agent }], order: [{ column: 'id', direction: 'asc' }], limit: 200 })).rows;
+  const live = async () => ownerDelegates((await service.query(as('owner'), 'agent_grants', {})).rows, owner);
+  const authorityFrom = set => e => authorAuthority(e.created_by_actor_id, owner, set);
+  // The machine applied the delegate's revision 2; the delegate's widening revision 3 is requested but not applicable.
+  let requested = requestedEdition(await history('delegate'), owner, agentId, { authority: authorityFrom(delegates), appliedEditionId: edit });
+  assert.deepEqual(requested.path, [created, edit, third]);
+  assert.equal(requested.baseline.id, edit);
+  assert.ok(requested.ignored.includes(maxInt) && requested.ignored.includes(wrong) && requested.ignored.includes(sibling));
+  assert.equal(admission({ edition: requested.edition, authority: 'delegate', offeredBindings: offeredBindings(offers, owner),
+    knownLocalAgent: true, baseline: requested.baseline.payload }), 'owner_approval_required');
   assert.ok(!modelUsable(offerPayload.model_ids, 'claude_code', ''));
   assert.ok(modelUsable(offerPayload.model_ids, 'claude_code', requested.edition.payload.model_id));
+  // None of that blocks the owner's next edit, which wins over the delegate's earlier sibling.
+  const ownerThird = id();
+  await insert('owner', 'agent_editions', ownerThird, edition({ kind: 'edit', revision_no: 3, base_edition_id: edit, model_id: 'claude-opus-5-5' }));
+  requested = requestedEdition(await history('owner'), owner, agentId, { authority: authorityFrom(delegates), appliedEditionId: edit });
+  assert.equal(requested.edition.id, ownerThird);
+  assert.equal(admission({ edition: requested.edition, authority: 'owner', offeredBindings: new Set(), knownLocalAgent: true,
+    baseline: requested.baseline.payload }), null);
+  // A delegate edit still pending when the grant is revoked (checked after revocation below).
+  const pending = id();
+  await insert('delegate', 'agent_editions', pending, edition({ kind: 'edit', revision_no: 4, base_edition_id: ownerThird, model_id: 'claude-sonnet-5-5' }));
 
   // Migration of an agent the machine already hosts: owner-only adopt, revision 1, no create.
   const adopted = id(), existing = id();
   await insert('owner', 'agent_editions', adopted, edition({ agent_id: existing, kind: 'adopt', harness: 'pi', model_id: '' }));
-  const adopt = (await service.query(as('owner'), 'agent_editions', { where: [{ column: 'owner_id', op: 'eq', value: owner },
-    { column: 'agent_id', op: 'eq', value: existing }], order: [{ column: 'revision_no', direction: 'asc' }] })).rows;
-  assert.equal(requestedEdition(adopt, owner, existing).root.id, adopted);
-  assert.equal(admission({ edition: adopt[0], authority: 'owner', offeredBindings: new Set(), knownLocalAgent: true, applied: null }), null);
-  assert.equal(admission({ edition: adopt[0], authority: 'delegate', offeredBindings: new Set(), knownLocalAgent: true, applied: null }), 'owner_required');
+  await insert('delegate', 'agent_editions', id(), edition({ agent_id: existing, kind: 'adopt', harness: 'pi', model_id: '' }));
+  const adopt = requestedEdition(await history('owner', existing), owner, existing, { authority: authorityFrom(delegates) });
+  assert.equal(adopt.root.id, adopted);
+  assert.equal(adopt.rejected.length, 1);
+  assert.equal(admission({ edition: adopt.root, authority: 'owner', offeredBindings: new Set(), knownLocalAgent: true, baseline: null }), null);
+  assert.equal(admission({ edition: adopt.root, authority: 'delegate', offeredBindings: new Set(), knownLocalAgent: true, baseline: null }), 'owner_required');
 
   // Status: only the owner session writes it, so grantees cannot spoof it.
   const status = { schema: 'ambulando.agent-status.v1', agent_id: agentId, machine_binding_id: binding, requested_edition_id: third,
@@ -297,9 +312,15 @@ async function exercise(sql) {
   await write('owner', 'agent_grants', grant, undefined, 'delete', '1');
   await assert.rejects(read('delegate', 'agent_editions', edit), unavailable);
   await assert.rejects(read('delegate', 'agent_machines', offer), unavailable);
-  await assert.rejects(insert('delegate', 'agent_editions', id(), edition({ kind: 'edit', revision_no: 4, base_edition_id: third })), unavailable);
+  await assert.rejects(insert('delegate', 'agent_editions', id(), edition({ kind: 'edit', revision_no: 5, base_edition_id: pending })), unavailable);
   assert.equal((await read('owner', 'agent_editions', edit)).row.created_by_actor_id, actors.delegate.id);
-  assert.equal(ownerDelegates((await service.query(as('owner'), 'agent_grants', {})).rows, owner).size, 0);
+  const after = await live();
+  assert.equal(after.size, 0);
+  // No rollback: the applied delegate revision stays on the path. Unapplied delegate edits are rejected.
+  requested = requestedEdition(await history('owner'), owner, agentId, { authority: authorityFrom(after), appliedEditionId: ownerThird });
+  assert.deepEqual(requested.path, [created, edit, ownerThird]);
+  assert.deepEqual(requested.rejected.sort(), [third, pending].sort()); // both unapplied delegate edits
+  assert.equal(requested.edition.id, ownerThird);
   assert.deepEqual((await service.read(v6('writer'), 'routine_editions', routineEdition)).row, before.row);
-  console.log('Agents storage 7: private editions, explicit grants, machine offers, owner status, adoption and signed trigger consents passed');
+  console.log('Agents storage 7: private editions without reservations, explicit grants and revocation, machine offers, owner status, adoption and signed trigger consents passed');
 }

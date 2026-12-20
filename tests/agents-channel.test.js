@@ -21,8 +21,13 @@ const edition = (over = {}) => ({
   template: { ref: 'ambulando-agent', version: '1' }, ...over,
 });
 const OWNER = id(7);
-const row = (n, payload, over = {}) => ({ id: id(n), owner_id: OWNER, revision_no: payload.revision_no,
+const DELEGATE = id(6);
+const row = (n, payload, over = {}) => ({ id: id(n), owner_id: OWNER,
   created_at: `2026-12-20T00:00:0${n}Z`, created_by_actor_id: OWNER, payload, ...over });
+const live = new Set([DELEGATE]);
+const authority = e => authorAuthority(e.created_by_actor_id, OWNER, live);
+const walk = (editions, appliedEditionId = '', who = authority) =>
+  requestedEdition(editions, OWNER, id(1), { authority: who, appliedEditionId });
 
 describe('Agents storage 7', () => {
   it('builds on the exact shipped storage 6, itself reproducible from storage 5', () => {
@@ -66,8 +71,9 @@ describe('Agents storage 7', () => {
     expect(tables.agent_status.policy.grants.write_column).toBeUndefined();
     expect(tables.agent_editions.policy.grants.write_column).toBe('can_write');
     expect(tables.routine_trigger_consents.policy.grants.write_column).toBe('can_write');
-    // Revisions are unique per owner and agent, so no other owner can occupy them.
-    expect(tables.agent_editions.unique).toEqual([['owner_id', 'agent_id', 'revision_no']]);
+    // No uniqueness on untrusted writes: nothing can reserve a revision.
+    for (const name of ADDED) expect(tables[name].unique).toBeUndefined();
+    expect(Object.keys(tables.agent_editions.columns)).toEqual(['id', 'owner_id', 'agent_id', 'payload']);
     for (const name of ADDED) expect(tables[name].policy.read).toBeUndefined();
   });
 
@@ -126,38 +132,93 @@ describe('Agents contract rules', () => {
     for (const other of ['v', 'x', 'y', 'z']) expect(authorAuthority(other, 'o', delegates)).toBe(null);
   });
 
-  it('follows the linear revision chain in the owner scope only', () => {
+  it('follows authoritative bases in the owner scope only', () => {
     const root = row(1, edition());
     const a = row(2, edition({ kind: 'edit', revision_no: 2, base_edition_id: id(1), model_id: 'a' }));
     const moved = row(3, edition({ kind: 'edit', revision_no: 3, base_edition_id: id(2), machine_binding_id: id(9) }));
     const foreign = row(4, edition({ kind: 'edit', revision_no: 3, base_edition_id: id(2) }), { owner_id: id(8) });
-    expect(requestedEdition([moved, a, root, foreign], OWNER, id(1))).toEqual({ edition: a, root, ignored: [id(3)] });
-    expect(requestedEdition([a], OWNER, id(1)).edition).toBe(null);
+    const result = walk([moved, a, root, foreign]);
+    expect([result.edition, result.root, result.ignored]).toEqual([a, root, [id(3)]]);
+    expect(walk([a]).edition).toBe(null);
     const stale = row(3, edition({ kind: 'edit', revision_no: 3, base_edition_id: id(1) }));
-    expect(requestedEdition([root, a, stale], OWNER, id(1)).edition).toBe(a);
+    expect(walk([root, a, stale]).edition).toBe(a);
+    const orphan = row(4, edition({ kind: 'edit', revision_no: 1, base_edition_id: '' }), { created_by_actor_id: OWNER });
+    expect(walk([root, orphan]).edition).toBe(root);
     expect(payloadDigest(root.payload)).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('lets nothing reserve a revision, including the maximum integer', () => {
+    const root = row(1, edition());
+    const squat = [2, 3, 2147483647].map((revision_no, i) => row(5 + i, edition({ kind: 'edit', revision_no, base_edition_id: id(1),
+      internet: 'always' }), { created_by_actor_id: DELEGATE }));
+    const ownerEdit = row(9, edition({ kind: 'edit', revision_no: 2, base_edition_id: id(1), name: 'Owner' }));
+    // The delegate's earlier revision 2 loses to the owner's later sibling; wrong numbers are ignored.
+    const result = walk([root, ...squat, ownerEdit]);
+    expect(result.edition).toBe(ownerEdit);
+    expect(result.ignored.sort()).toEqual([id(5), id(6), id(7)].sort());
+    // Rows a revoked or foreign author left behind reserve nothing either.
+    const revoked = e => (e.created_by_actor_id === OWNER ? 'owner' : null);
+    const next = row(8, edition({ kind: 'edit', revision_no: 3, base_edition_id: id(9) }));
+    expect(walk([root, ...squat, ownerEdit, next], '', revoked).edition).toBe(next);
+  });
+
+  it('keeps the applied revision after revocation and rejects pending edits', () => {
+    const root = row(1, edition());
+    const appliedEdit = row(2, edition({ kind: 'edit', revision_no: 2, base_edition_id: id(1), model_id: 'm' }), { created_by_actor_id: DELEGATE });
+    const pending = row(3, edition({ kind: 'edit', revision_no: 3, base_edition_id: id(2), model_id: 'p' }), { created_by_actor_id: DELEGATE });
+    const revoked = e => (e.created_by_actor_id === OWNER ? 'owner' : null);
+    const result = walk([root, appliedEdit, pending], id(2), revoked);
+    expect([result.edition, result.baseline, result.rejected]).toEqual([appliedEdit, appliedEdit, [id(3)]]);
+    // Without the applied anchor the revoked author's edits are rejected, never applied.
+    expect(walk([root, appliedEdit, pending], '', revoked)).toMatchObject({ edition: root, rejected: [id(2)] });
+    // The owner continues from the applied revision.
+    const owner = row(4, edition({ kind: 'edit', revision_no: 3, base_edition_id: id(2), model_id: 'o' }));
+    expect(walk([root, appliedEdit, pending, owner], id(2), revoked).edition).toBe(owner);
+    // Applied history beats a later owner sibling, so nothing rolls back.
+    const sibling = row(5, edition({ kind: 'edit', revision_no: 2, base_edition_id: id(1) }));
+    expect(walk([root, appliedEdit, sibling], id(2), revoked).path).toEqual([id(1), id(2)]);
+  });
+
+  it('measures delegated widening from the last owner-authorised settings', () => {
+    const root = row(1, edition({ internet: 'off' }));
+    const widen = row(2, edition({ kind: 'edit', revision_no: 2, base_edition_id: id(1), internet: 'always' }), { created_by_actor_id: DELEGATE });
+    let result = walk([root, widen], id(1));
+    expect(result.baseline).toBe(root);
+    expect(admission({ edition: result.edition, authority: 'delegate', offeredBindings: new Set(), baseline: result.baseline.payload }))
+      .toBe('owner_approval_required');
+    const narrow = row(3, edition({ kind: 'edit', revision_no: 3, base_edition_id: id(2), internet: 'off', model_id: 'x' }), { created_by_actor_id: DELEGATE });
+    result = walk([root, widen, narrow], id(1));
+    expect(admission({ edition: result.edition, authority: 'delegate', offeredBindings: new Set(), baseline: result.baseline.payload })).toBe(null);
+    const ownerOk = row(4, edition({ kind: 'edit', revision_no: 3, base_edition_id: id(2), internet: 'always' }));
+    const keep = row(5, edition({ kind: 'edit', revision_no: 4, base_edition_id: id(4), internet: 'always', model_id: 'y' }), { created_by_actor_id: DELEGATE });
+    result = walk([root, widen, ownerOk, keep], id(1));
+    expect([result.edition, result.baseline]).toEqual([keep, ownerOk]);
+    expect(admission({ edition: keep, authority: 'delegate', offeredBindings: new Set(), baseline: ownerOk.payload })).toBe(null);
   });
 
   it('adopts existing agents and promotes backups without a second create', () => {
     const adopt = row(1, edition({ kind: 'adopt' }));
     const edit = row(2, edition({ kind: 'edit', revision_no: 2, base_edition_id: id(1) }));
     const late = row(3, edition({ kind: 'create', revision_no: 3, base_edition_id: id(2) }));
-    expect(requestedEdition([adopt, edit, late], OWNER, id(1))).toEqual({ edition: edit, root: adopt, ignored: [id(3)] });
+    expect(walk([adopt, edit, late])).toMatchObject({ edition: edit, root: adopt, ignored: [id(3)] });
+    const delegated = row(4, edition({ kind: 'adopt' }), { created_by_actor_id: DELEGATE });
+    expect(walk([delegated]).rejected).toEqual([id(4)]);
     const backup = row(1, edition({ kind: 'backup' }));
     const refresh = row(2, edition({ kind: 'backup', revision_no: 2, base_edition_id: id(1) }));
-    expect(requestedEdition([backup, refresh], OWNER, id(1)).edition).toBe(null);
-    const promote = row(3, edition({ kind: 'promote', revision_no: 3, base_edition_id: '' }));
+    expect(walk([backup, refresh]).edition).toBe(null);
+    const promote = row(3, edition({ kind: 'promote', revision_no: 3, base_edition_id: id(2) }));
     const after = row(4, edition({ kind: 'edit', revision_no: 4, base_edition_id: id(3) }));
     const backupAfter = row(5, edition({ kind: 'backup', revision_no: 5, base_edition_id: id(4) }));
-    expect(requestedEdition([backup, refresh, promote, after, backupAfter], OWNER, id(1)))
-      .toEqual({ edition: after, root: promote, ignored: [id(5)] });
+    expect(walk([backup, refresh, promote, after, backupAfter])).toMatchObject({ edition: after, root: promote, ignored: [id(5)] });
+    const fresh = row(6, edition({ kind: 'promote', revision_no: 1, base_edition_id: '' }));
+    expect(walk([backup, refresh, fresh]).edition).toBe(fresh);
   });
 
   it('admits each kind only with the authority it needs', () => {
     const offered = new Set([id(3)]);
-    const applied = edition();
-    const check = (over, authority, extra = {}) => admission({ edition: { payload: edition(over) }, authority,
-      offeredBindings: offered, knownLocalAgent: false, applied, ...extra });
+    const baseline = edition();
+    const check = (over, who, extra = {}) => admission({ edition: { payload: edition(over) }, authority: who,
+      offeredBindings: offered, knownLocalAgent: false, baseline, ...extra });
     expect(check({}, null)).toBe('unauthorised');
     expect(check({}, 'delegate')).toBe(null);
     expect(check({ machine_binding_id: id(9) }, 'delegate')).toBe('binding_not_offered');
@@ -168,8 +229,11 @@ describe('Agents contract rules', () => {
     expect(check({ kind: 'promote' }, 'delegate')).toBe('owner_required');
     expect(check({ kind: 'backup' }, 'owner')).toBe('not_applicable');
     expect(check({ kind: 'edit', internet: 'always' }, 'delegate')).toBe('owner_approval_required');
-    expect(check({ kind: 'edit', instructors: [...applied.instructors, applied.instructors[0].replace('vq', 'vr')] }, 'delegate'))
+    expect(check({ kind: 'edit', folders: [...baseline.folders, { path: '/new', mode: 'read_only' }] }, 'delegate')).toBe('owner_approval_required');
+    expect(check({ kind: 'edit', folders: [{ path: '/agents/researcher', mode: 'read_only' }] }, 'delegate')).toBe(null);
+    expect(check({ kind: 'edit', instructors: [...baseline.instructors, baseline.instructors[0].replace('vq', 'vr')] }, 'delegate'))
       .toBe('owner_approval_required');
+    expect(check({ kind: 'edit' }, 'delegate', { baseline: null })).toBe('owner_approval_required');
     expect(check({ kind: 'edit', internet: 'always' }, 'owner')).toBe(null);
     expect(check({ kind: 'edit', model_id: 'other', folders: [] }, 'delegate')).toBe(null);
   });

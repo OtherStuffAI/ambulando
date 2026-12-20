@@ -46,54 +46,89 @@ export function authorAuthority(authorActorId, ownerActorId, delegates) {
 /** Rows outside the workspace owner's records are never shown or applied. */
 export const inOwnerScope = (row, ownerActorId) => row.owner_id === ownerActorId;
 
+const ROOTS = ['create', 'adopt', 'promote'];
+const OWNER_ONLY = ['adopt', 'promote'];
+
 /**
- * The requested edition of one agent in one workspace. `editions` are rows
- * ({id, owner_id, revision_no, created_at, payload}). Revisions are unique per
- * owner and agent, so the chain is linear: it runs from revision 1 while each
- * revision is contiguous, self-consistent and names its predecessor as base
- * (a promote may also use "" for "the machine's applied settings"). The latest
- * create, adopt or promote is the root; only edits may follow it, and they
- * keep its machine binding and home. The result never contains a backup.
+ * The requested edition of one agent in one workspace, from rows
+ * ({id, owner_id, created_by_actor_id, created_at, payload}) and:
+ *  - `authority(edition)`: 'owner' | 'delegate' | null for its author now;
+ *  - `appliedEditionId`: the applied edition from the owner-written status
+ *    (or the machine's own record), '' if none.
+ *
+ * Nothing is reserved. An edition's revision is its base's revision + 1
+ * (1 with no base); any other number is ignored, so huge or future numbers
+ * block nothing. The walk starts with no base and repeatedly takes the best
+ * child of the current head: the applied path first (never rolled back when a
+ * delegation is revoked), then a root over a backup, then owner over delegate,
+ * then the earliest server time and id. A child is eligible only when it is on
+ * the applied path or its author is authorised now (adopt and promote: owner
+ * only). Pending children whose author is not authorised now are `rejected`;
+ * other non-chosen rows are `ignored`.
+ *
+ * `baseline` is the last edition on the path that was applied or written by the
+ * owner: the reference for "no widening without owner authority".
  */
-export function requestedEdition(editions, ownerActorId, agentId) {
-  const byRevision = new Map();
-  for (const e of editions)
-    if (inOwnerScope(e, ownerActorId) && e.payload.agent_id === agentId && e.revision_no === e.payload.revision_no)
-      byRevision.set(e.revision_no, e);
-  let root = null, head = null, previous = null;
-  const chain = [];
-  for (let n = 1; byRevision.has(n); n++) {
-    const e = byRevision.get(n), p = e.payload;
-    const base = n === 1 ? p.base_edition_id === '' : p.base_edition_id === previous.id || (p.kind === 'promote' && p.base_edition_id === '');
-    if (!base || (n > 1 && ['create', 'adopt'].includes(p.kind))) break;
-    if (['create', 'adopt', 'promote'].includes(p.kind)) root = head = e;
-    else if (p.kind === 'edit') {
-      if (!root || p.machine_binding_id !== root.payload.machine_binding_id || p.home_workspace_id !== root.payload.home_workspace_id) break;
-      head = e;
-    } else if (root) break; // a backup belongs only to a workspace that is not yet home
-    chain.push(e.id);
-    previous = e;
+export function requestedEdition(editions, ownerActorId, agentId, { authority, appliedEditionId = '' }) {
+  const scoped = editions.filter(e => inOwnerScope(e, ownerActorId) && e.payload.agent_id === agentId);
+  const byId = new Map(scoped.map(e => [e.id, e]));
+  const trusted = new Set();
+  for (let a = byId.get(appliedEditionId); a && !trusted.has(a.id); a = byId.get(a.payload.base_edition_id)) trusted.add(a.id);
+  const allowed = e => {
+    if (trusted.has(e.id)) return true;
+    const who = authority(e);
+    return who === 'owner' || (who === 'delegate' && !OWNER_ONLY.includes(e.payload.kind));
+  };
+  const follows = (head, root, e) => {
+    const p = e.payload;
+    if (p.revision_no !== (head ? head.payload.revision_no + 1 : 1)) return false;
+    if (!head) return ROOTS.includes(p.kind) || p.kind === 'backup';
+    if (head.payload.kind === 'backup') return p.kind === 'backup' || p.kind === 'promote';
+    return p.kind === 'edit' && p.machine_binding_id === root.payload.machine_binding_id
+      && p.home_workspace_id === root.payload.home_workspace_id;
+  };
+  const rank = e => [trusted.has(e.id) ? 0 : 1, e.payload.kind === 'backup' ? 1 : 0, authority(e) === 'owner' ? 0 : 1];
+  const better = (a, b) => {
+    const [x, y] = [rank(a), rank(b)];
+    for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return x[i] - y[i];
+    return a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id);
+  };
+  const rejected = new Set(), path = [];
+  let head = null, root = null;
+  for (;;) {
+    const children = scoped.filter(e => e.payload.base_edition_id === (head ? head.id : '') && !path.includes(e) && follows(head, root, e));
+    for (const e of children) if (!allowed(e)) rejected.add(e.id);
+    const next = children.filter(allowed).sort(better)[0];
+    if (!next) break;
+    path.push(next);
+    head = next;
+    if (ROOTS.includes(next.payload.kind)) root = next;
   }
-  const ignored = editions.filter(e => inOwnerScope(e, ownerActorId) && e.payload.agent_id === agentId && !chain.includes(e.id)).map(e => e.id);
-  return { edition: head, root, ignored };
+  const edition = root ? path[path.length - 1] : null;
+  const baseline = [...path].reverse().find(e => root && path.indexOf(e) >= path.indexOf(root)
+    && (trusted.has(e.id) || authority(e) === 'owner')) ?? null;
+  const onPath = new Set(path.map(e => e.id));
+  return { edition, root, baseline, path: path.map(e => e.id), rejected: [...rejected],
+    ignored: scoped.filter(e => !onPath.has(e.id) && !rejected.has(e.id)).map(e => e.id) };
 }
 
 /**
  * Whether the machine's owner session may act on a requested edition, beyond
- * every existing host check. Returns null or a status reason.
+ * every existing host check. Returns null or a status reason. `baseline` is
+ * the settings last applied or authorised by the owner (requestedEdition).
  *  - create: owner, or a delegate on a binding the owner offers; always local owner approval.
  *  - adopt: only the owner session describing an agent this machine already hosts.
  *  - promote: only the target workspace owner; always local owner approval.
- *  - edit: owner, or a delegate that does not expand access.
+ *  - edit: owner, or a delegate that does not widen folders, internet or instructors.
  */
-export function admission({ edition, authority, offeredBindings, knownLocalAgent, applied }) {
+export function admission({ edition, authority, offeredBindings, knownLocalAgent, baseline }) {
   const p = edition.payload;
   if (!authority) return 'unauthorised';
   if (p.kind === 'backup') return 'not_applicable';
   if ((p.kind === 'adopt' || p.kind === 'promote') && authority !== 'owner') return 'owner_required';
   if (p.kind === 'adopt' && !knownLocalAgent) return 'unknown_local_agent';
   if (p.kind === 'create' && authority === 'delegate' && !offeredBindings.has(p.machine_binding_id)) return 'binding_not_offered';
-  if (p.kind === 'edit' && authority === 'delegate' && expandsAccess(applied, p)) return 'owner_approval_required';
+  if (p.kind === 'edit' && authority === 'delegate' && (!baseline || expandsAccess(baseline, p))) return 'owner_approval_required';
   return null;
 }
 
