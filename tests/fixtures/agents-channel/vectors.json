@@ -830,6 +830,229 @@
       }
     },
     {
+      "name": "revoked grantee max-int",
+      "note": "a grantee squats the maximum revision while authorised, then is revoked: the applied edit stays, the squat reserves nothing and the owner continues from the chain head",
+      "owner_id": "a7777777-7777-4777-8777-777777777777",
+      "agent_id": "a1111111-1111-4111-8111-111111111111",
+      "delegates": [],
+      "applied_edition_id": "b1111111-1111-4111-8111-111111111111",
+      "editions": [
+        {
+          "id": "b0000000-0000-4000-8000-000000000000",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:01Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 1,
+            "kind": "create",
+            "base_edition_id": "",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b1111111-1111-4111-8111-111111111111",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "created_at": "2026-12-20T00:00:02Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2,
+            "kind": "edit",
+            "base_edition_id": "b0000000-0000-4000-8000-000000000000",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b2222222-2222-4222-8222-222222222222",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "created_at": "2026-12-20T00:00:03Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2147483647,
+            "kind": "edit",
+            "base_edition_id": "b1111111-1111-4111-8111-111111111111",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b3333333-3333-4333-8333-333333333333",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a6666666-6666-4666-8666-666666666666",
+          "created_at": "2026-12-20T00:00:04Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 3,
+            "kind": "edit",
+            "base_edition_id": "b1111111-1111-4111-8111-111111111111",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b4444444-4444-4444-8444-444444444444",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:05Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 3,
+            "kind": "edit",
+            "base_edition_id": "b1111111-1111-4111-8111-111111111111",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        },
+        {
+          "id": "b5555555-5555-4555-8555-555555555555",
+          "owner_id": "a7777777-7777-4777-8777-777777777777",
+          "created_by_actor_id": "a7777777-7777-4777-8777-777777777777",
+          "created_at": "2026-12-20T00:00:06Z",
+          "payload": {
+            "schema": "ambulando.agent-edition.v1",
+            "agent_id": "a1111111-1111-4111-8111-111111111111",
+            "revision_no": 2147483647,
+            "kind": "edit",
+            "base_edition_id": "b1111111-1111-4111-8111-111111111111",
+            "home_workspace_id": "a2222222-2222-4222-8222-222222222222",
+            "machine_binding_id": "a3333333-3333-4333-8333-333333333333",
+            "name": "Researcher",
+            "harness": "claude_code",
+            "model_id": "",
+            "instructors": [
+              "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d"
+            ],
+            "internet": "off",
+            "folders": [
+              {
+                "path": "/agents/researcher",
+                "mode": "read_write"
+              }
+            ],
+            "template": {
+              "ref": "ambulando-agent",
+              "version": "1"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "edition": "b4444444-4444-4444-8444-444444444444",
+        "path": [
+          "b0000000-0000-4000-8000-000000000000",
+          "b1111111-1111-4111-8111-111111111111",
+          "b4444444-4444-4444-8444-444444444444"
+        ],
+        "rejected": [
+          "b3333333-3333-4333-8333-333333333333"
+        ],
+        "conflicts": [],
+        "ignored": [
+          "b2222222-2222-4222-8222-222222222222",
+          "b5555555-5555-4555-8555-555555555555"
+        ],
+        "baseline": "b4444444-4444-4444-8444-444444444444",
+        "next": {
+          "base_edition_id": "b4444444-4444-4444-8444-444444444444",
+          "revision_no": 4
+        }
+      }
+    },
+    {
       "name": "revoke before applied",
       "note": "a revoked delegate edition that was never applied is rejected; the owner chain stands",
       "owner_id": "a7777777-7777-4777-8777-777777777777",

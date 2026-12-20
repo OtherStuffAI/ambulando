@@ -308,6 +308,9 @@ async function exercise(sql) {
   // A delegate edit still pending when the grant is revoked (checked after revocation below).
   const pending = id();
   await insert('delegate', 'agent_editions', pending, edition({ kind: 'edit', revision_no: 4, base_edition_id: ownerThird, model_id: 'claude-sonnet-5-5' }));
+  // While still authorised, the grantee also tries to squat the maximum revision on the current head.
+  const grantSquat = id();
+  await insert('delegate', 'agent_editions', grantSquat, edition({ kind: 'edit', revision_no: 2147483647, base_edition_id: ownerThird }));
 
   // Migration of an agent the machine already hosts: owner-only adopt, revision 1, no create.
   const adopted = id(), existing = id();
@@ -411,6 +414,17 @@ async function exercise(sql) {
   assert.deepEqual(requested.path, [created, edit, ownerThird]);
   assert.deepEqual(requested.rejected.sort(), [third, pending].sort()); // both unapplied delegate edits
   assert.equal(requested.edition.id, ownerThird);
+  // The revoked grantee's maximum-revision row reserves nothing: the next save comes from the valid chain head, the
+  // owner can write the same numbers the grantee used, and the owner's edit becomes the requested edition.
+  assert.ok(requested.ignored.includes(grantSquat) && !requested.path.includes(grantSquat));
+  assert.deepEqual(nextEdition(requested), { base_edition_id: ownerThird, revision_no: 4 });
+  const ownerFourth = id();
+  await insert('owner', 'agent_editions', ownerFourth, edition({ kind: 'edit', revision_no: 4, base_edition_id: ownerThird, name: 'Owner after revoke' }));
+  await insert('owner', 'agent_editions', id(), edition({ kind: 'edit', revision_no: 2147483647, base_edition_id: ownerThird }));
+  requested = requestedEdition(await history('owner'), owner, agentId, { authority: authorityFrom(after), appliedEditionId: ownerThird });
+  assert.equal(requested.edition.id, ownerFourth);
+  assert.ok(requested.rejected.includes(pending) && requested.ignored.includes(grantSquat));
+  assert.deepEqual(nextEdition(requested), { base_edition_id: ownerFourth, revision_no: 5 });
   assert.deepEqual((await service.read(v6('writer'), 'routine_editions', routineEdition)).row, before.row);
   console.log('Agents storage 7: private editions without reservations, explicit grants and revocation, machine offers, owner status, adoption and signed trigger consents passed');
 }
