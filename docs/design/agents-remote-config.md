@@ -210,11 +210,18 @@ Every current Mac host pins the storage 6 digest. Installing storage 7 before ho
 1. NStack: `models` path, list projection and the storage 7 release pin (accepted alongside 6).
 2. Mac host release accepting storage 6 or 7, reporting `model_ids` and implementing the rules above, on every
    machine enrolled in the workspace.
-3. The owner installs storage 7 over 6 (preview, then install with the exact digest). The Mac app enables
-   installation only when `activationReady` holds for the workspace's `execution/devices list`: every non-revoked
-   machine has reported `model_ids`. Only the storage 6 and 7 host release reports them, so this proves every live
-   machine runs it. Legacy channel-ledger bindings (not in the device directory) must be retired or re-enrolled
-   first.
+3. The owner stages and approves storage 7 over 6 in the typed workspace with the existing `RoutinesSchema.swift`
+   pattern, never core installation. The app verifies the installed version 6 and digest through capabilities,
+   stages with `PUT /manifest` (`expected_manifest_version` 6), then approves with `POST /manifest/approve` and the
+   exact digest. Staging permanently reserves version 7 for that release: the same release is idempotent, and any
+   other candidate is refused (`409`). So stage only after the release is final and step 2 is complete, and never
+   stage on a live workspace for testing. The Mac app offers staging only when `activationReady` holds for the
+   workspace's `execution/devices list`: every non-revoked machine has reported `model_ids`. Only the storage 6 and 7
+   host release reports them, so this proves every live machine runs it. Legacy channel-ledger bindings (not in the
+   device directory) must be retired or re-enrolled first.
+4. Machines sign device envelopes with the currently approved digest only: storage 6 until approval, storage 7
+   after. A host keeps both pinned digests and switches on the approved version it reads, so it never signs a staged
+   but unapproved release.
 
 Storage 7 cannot be uninstalled. Disable it by stopping clients writing. Standard (non-E1, non-sync-encrypted) typed
 channel workspaces only; others fail closed.
@@ -227,8 +234,9 @@ bun run test tests/agents-channel.test.js tests/routines-channel.test.js
 NSTACK_TOWER_REPO=/path/to/tower bun --no-env-file scripts/test-agents-channel.mjs   # PostgreSQL 16 on PATH
 ```
 
-The engine script installs storages 1–7 on a disposable password-protected loopback cluster through the real App Data
-service. It checks that the storage 6 profile and rows are unchanged. It then exercises:
+The engine script stages and approves storages 1–7 on a disposable password-protected loopback cluster through the real
+App Data service. It enrols a machine under storage 6 and shows that it signs only the approved digest before staging,
+after staging and after approval of storage 7, and that staging reserves version 7. It checks that the storage 6 profile and rows are unchanged. It then exercises:
 
 - owner-only grants and private visibility;
 - owner-only machine offers and status (grantee and foreign-owner spoofing refused);

@@ -4,11 +4,11 @@
 // Usage: NSTACK_TOWER_REPO=<tower checkout> bun --no-env-file scripts/test-agents-channel.mjs
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { randomUUID as id, randomBytes } from 'node:crypto';
+import { createHash, randomUUID as id, randomBytes } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { finalizeEvent, generateSecretKey, getPublicKey, nip19 } from 'nostr-tools';
-import { admission, authorAuthority, consentEvent, currentStatus, modelUsable, offeredBindings, ownerDelegates, requestedEdition }
+import { activationReady, admission, authorAuthority, consentEvent, currentStatus, modelUsable, offeredBindings, ownerDelegates, requestedEdition }
   from '../src/app-data/agents-contract.js';
 import { checksum } from '../src/app-data/grammar.js';
 import inbox from '../tests/fixtures/routines-channel/shipped-3.json' with { type: 'json' };
@@ -19,6 +19,7 @@ import seven from '../tests/fixtures/agents-channel/release-7.json' with { type:
 import first from '../src/app-data/generated/ambulando-app-data.release.v5.2.json' with { type: 'json' };
 import second from '../src/app-data/generated/ambulando-app-data.release.v5.3.json' with { type: 'json' };
 
+const unavailableError = { code: 'unavailable', status: 404 };
 const root = resolve(process.env.NSTACK_TOWER_REPO);
 const tower = path => import(resolve(root, path));
 const { default: postgres } = await tower('node_modules/postgres/src/index.js');
@@ -26,9 +27,12 @@ Object.assign(process.env, {
   ADMIN_NPUB: nip19.npubEncode(randomBytes(32).toString('hex')),
   SUPERBASED_DIRECT_HTTPS_URL: 'https://127.0.0.1:1', STORAGE_S3_ENDPOINT_PUBLIC: 'http://127.0.0.1:1',
   STORAGE_S3_ACCESS_KEY: 'fixture', STORAGE_S3_SECRET_KEY: 'fixture', DB_USER: 'fixture', DB_PASSWORD: 'fixture', GRAPH_ENABLED: 'false',
+  // Unreachable default; the platform pool is set to the disposable cluster below.
+  DB_HOST: '127.0.0.1', DB_PORT: '1', GRAPH_DB_HOST: '127.0.0.1', GRAPH_DB_PORT: '1',
 });
 const { ensureRuntimeSchema } = await tower('src/schema/ensure-runtime-schema.ts');
 const { closeAppData } = await tower('src/app-data/connections.ts');
+const { setDb } = await tower('src/db.ts');
 const service = await tower('src/app-data/service.ts');
 const { digest } = await tower('src/app-data/manifest.ts');
 const { requireReadPair } = await tower('src/app-data/read-profile.ts');
@@ -57,6 +61,7 @@ async function fixture() {
   const url = admin.replace(/postgres$/, 'agents');
   execFileSync('createdb', ['-h', '127.0.0.1', '-p', String(port), '-U', 'postgres', 'agents'], { env: { ...process.env, PGPASSWORD: password } });
   const sql = postgres(url, { max: 8, onnotice() {} });
+  setDb(sql);
   try {
     const { splitSqlStatements } = await tower('src/schema/sql-statements.ts');
     const schema = file => Bun.file(resolve(root, 'src/schema', file)).text();
@@ -135,9 +140,44 @@ async function exercise(sql) {
     return { ...rest, eligible: ['active', 'paused', 'archived'].flatMap(state => ['assign', 'claim', 'complete'].map(a => eligible({ state }, a))) }; };
   assert.deepEqual(subject(7, seven.manifest_sha256), subject(6, six.manifest_sha256));
   assert.equal(executionSubject('ambulando', 7, six.manifest_sha256, 'routine_decisions'), undefined);
+  // Rollout: an enrolled machine signs exactly the approved digest, before staging, after staging and after approval.
+  const { manageDevices, deviceRequest } = await tower('src/app-data/execution-devices.ts');
+  const { executionDigest } = await tower('src/app-data/execution.ts');
+  const machine = generateSecretKey(), machineHex = getPublicKey(machine), machineNpub = nip19.npubEncode(machineHex);
+  const now = () => Math.floor(Date.now() / 1000);
+  const { nonce } = await manageDevices(manager, { intent: { action: 'challenge' } });
+  const enroll = { action: 'enroll', device_suite: 'nostr-v1', public_key: machineHex, name: 'Fixture Mac', nonce,
+    verified_fingerprint: createHash('sha256').update(Buffer.from(machineHex, 'hex')).digest('hex') };
+  const enrolled = await manageDevices(manager, { intent: enroll,
+    proof: finalizeEvent({ kind: 27236, created_at: now(), tags: [], content: executionDigest(manager, key('tower'), enroll) }, machine) });
+  const machineBinding = enrolled.devices.find(d => d.signer_npub === machineNpub).binding_id;
+  const report = (sha, model_ids) => {
+    const intent = { binding_id: machineBinding, nonce: randomBytes(32).toString('hex'), manifest_sha256: sha, path: 'models', body: { model_ids } };
+    return deviceRequest(workspace, app, { intent, proof: finalizeEvent({ kind: 27236, created_at: now(), tags: [],
+      content: digest(['nstack.device.v1', key('tower'), workspace, app, machineNpub, intent]) }, machine) });
+  };
+  const listed = async () => (await manageDevices(manager, { intent: { action: 'list' } })).devices;
+  assert.ok(!activationReady(await listed()), 'a machine that never reported blocks storage 7');
+  await report(six.manifest_sha256, ['claude_code/claude-opus-5-5']);
+  await assert.rejects(report(seven.manifest_sha256, ['pi']), unavailableError);
+  assert.ok(activationReady(await listed()));
   await service.stage(manager, { manifest: seven.manifest, expected_manifest_version: 6 });
+  // Staging approves nothing: the machine still signs storage 6 only.
+  await report(six.manifest_sha256, ['claude_code/claude-sonnet-5-5']);
+  await assert.rejects(report(seven.manifest_sha256, ['pi']), unavailableError);
+  // Staging permanently reserves version 7: the same release is idempotent, any other candidate is refused.
+  await service.stage(manager, { manifest: seven.manifest, expected_manifest_version: 6 });
+  const other7 = structuredClone(seven.manifest);
+  other7.tables.agent_status.columns.payload.max_bytes += 1;
+  await assert.rejects(service.stage(manager, { manifest: other7, expected_manifest_version: 6 }), e => e.status === 409);
   await assert.rejects(service.approve(manager, { manifest_version: 7 }), /manifest_digest_mismatch/);
+  await assert.rejects(service.approve(manager, { manifest_version: 7, manifest_sha256: digest(other7) }), /manifest_digest_mismatch/);
   await service.approve(manager, { manifest_version: 7, manifest_sha256: seven.manifest_sha256 });
+  // After approval the same machine must sign storage 7; its storage 6 signature fails closed.
+  await assert.rejects(report(six.manifest_sha256, ['pi']), unavailableError);
+  const upgradedReport = await report(seven.manifest_sha256, ['claude_code/claude-sonnet-5-5', 'pi']);
+  assert.deepEqual((await listed()).find(d => d.binding_id === machineBinding).model_ids, upgradedReport.model_ids);
+  console.log('Rollout: machine signs only the approved digest across stage (6) and approve (7); version 7 reserved by staging');
   for (const header of [6, 7]) requireReadPair(await service.capabilities(ctx('writer', header)), 'ambulando',
     header === 6 ? pin(six) : pin(seven), pin(seven));
   assert.deepEqual((await service.read(v6('writer'), 'routine_editions', routineEdition)).row, before.row);
