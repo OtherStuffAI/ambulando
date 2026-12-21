@@ -19,43 +19,42 @@ Source: `src/app-data/agents-channel.js` (declaration), `src/app-data/agents-con
 
 ## Storage 7 tables
 
-Storage 6 tables, verbs, policies and the legacy read profile are unchanged. Every new table uses the existing
-App Data `owner_or_grant` policy (personal delegated records) with the app-owned grants table `agent_grants`. A row is
-visible only to the actor named in `owner_id` and to actors holding a live grant **from that owner**. Channel readers,
-instructors, workspace roles and generic grants see nothing new.
+Storage 6 tables, verbs, policies and the legacy read profile are unchanged. The v7 manifest retains
+`owner_or_grant` declarations. Deploy the designation-aware NStack policy before enabling delegated edits.
+It resolves agent access through the current workspace Chief of Staff assignment. Only routine consent uses
+the separate owner grant.
 
 | Table | Profile | Who writes | Purpose |
 | --- | --- | --- | --- |
-| `agent_grants` | MR `owner_only` `{grantee_id, can_read, can_write}` | Its grantor only | Explicit delegation; visible only to the grantor |
+| `agent_grants` | MR `owner_only` `{grantee_id, can_read, can_write}` | Its grantor only | Routine consent permission visible only to the grantor |
 | `agent_machines` | MR `{owner_id, binding_id, payload}` | Owner only | Owner's offer of one enrolled machine, `ambulando.agent-machine.v1` |
-| `agent_editions` | IH `{owner_id, agent_id, payload}`, no unique | Owner or write grantee | Complete settings snapshot, `ambulando.agent-edition.v1` |
+| `agent_editions` | IH `{owner_id, agent_id, payload}`, no unique | Owner or current Chief of Staff | Complete settings snapshot, `ambulando.agent-edition.v1` |
 | `agent_status` | IH `{owner_id, agent_id, payload}` | Owner only | Requested versus applied, `ambulando.agent-status.v1` |
 | `routine_trigger_consents` | IH, signed envelope | Owner or write grantee | Signed consent replacing one local enable |
 
 `agent_machines` and `agent_status` declare no `write_column`, so a grant can never let anyone else write them.
-`agent_editions` and `routine_trigger_consents` accept writes from grantees whose grant has `can_write`.
+Only `routine_trigger_consents` accepts delegated writes through `can_write`.
 
 **Workspace scope.** Any member may keep rows under their *own* `owner_id`, so clients and the machine only ever use
 rows whose `owner_id` is the workspace owner actor (`inOwnerScope`). Rows owned by anyone else are never shown or
 applied, whoever can read them.
 
 **Private scope, same on every client.** The scope is the existing private access of the workspace owner's records
-plus explicit owner grants. No channel, DM or container rule applies: a DM-only rule would block the owner's first
-create and the grant bootstrap, and channel scope would expose settings to channel readers. Trigger consents bind
+plus the current designation for agent records. No channel, DM or container rule applies: a DM-only rule would block the owner's first
+create and delegation, and channel scope would expose settings to channel readers. Trigger consents bind
 their routine's `channel_id` by column only; that discloses nothing to readers of the channel.
 
 **Bootstrap.** The owner starts alone. With no `agent_grants` row, no delegate and no offer, the owner session
 creates an agent on any enrolled binding it can see in `execution/devices list` (`admission` needs no offer for the
-owner), adopts agents the machine already hosts, writes status, and may then add the first grant. The engine test
+owner), adopts agents the machine already hosts, writes status, and may offer a machine for drafting. The engine test
 proves this before any grant exists. The Chief of Staff (a delegate) never needs a new binding or directory access:
 it drafts only on an already enrolled binding that the owner offers in `agent_machines`.
 
-### Explicit delegation (D1, D2)
+### Chief of Staff authority
 
-The workspace owner creates an `agent_grants` row naming another member with `can_read` and `can_write`. The engine
-refuses self-grants, lets only the grantor see or tombstone it, and resets synced delegated rows when it changes.
-`ownerDelegates` accepts only live grants created by the workspace owner with both flags, to a current workspace member; the member set is required (no member set, no delegates). That is the **only** Chief
-of Staff signal. Instructors never gain settings rights, and nobody else can delegate or re-delegate.
+Resolve the current verified `ambulando.chief_of_staff.assignment` File head for the operation’s workspace and owner to a current member actor. Pass that single head to `ownerDelegates`. Missing, stale or revoked assignments confer no editing rights. Never prompt for a second designation. Recheck before applying pending work.
+
+Keep the version 7 manifest unchanged. NStack must evaluate the current designation for agent editions, machines and status. Never synthesize a grant. Routine consent retains its own permission check.
 
 A delegate drafts only for machines the owner offers. The owner session on each machine keeps one `agent_machines`
 row per binding (`offered`, a label, and a copy of the machine's latest signed `model_ids`). The generic machine
@@ -109,9 +108,9 @@ bases, server-recorded authors (`created_by_actor_id`) and server times (`create
   row at `2147483647` changes nothing. An edition whose base is not the head it extends is stale: a surfaced conflict,
   or ignored.
 - **Shared vectors.** `tests/fixtures/agents-channel/vectors.json` `selection` (chain, outcome lists and next save),
-  `status_selection` (forged status), `access_rules` (folders and instructors), `delegates` (current-member grants only) and `consent_dedup` (exact assignment). Every client consumes them.
+  `status_selection` (forged status), `access_rules` (folders and instructors), `delegates` (routine consent grants only) and `consent_dedup` (exact assignment). Every client consumes them.
 
-**Revocation.** Revoking a grant never rolls back: applied revisions stay on the path whoever wrote them. Delegate
+**Revocation.** Removing the Chief of Staff designation never rolls back: applied revisions stay on the path whoever wrote them. Delegate
 editions that were not yet applied are `rejected` (not authorised now). The owner continues from the applied
 revision.
 
@@ -192,7 +191,7 @@ The engine already limits who can write each table. The owner session rechecks a
    - the assignment is the current one in the ledger (made through existing human assign rights) and passed the
      existing checks;
    - a consent row in the owner's scope, authored by the owner or a live explicit delegate who is still a workspace
-     member (`ownerDelegates` with current members), pins the same channel, routine, version, decision, binding and
+     member (`routineConsentDelegates` with current members), pins the same channel, routine, version, decision, binding and
      recomputed edition digest;
    - for a delegate, the delegate did not write that edition.
 
@@ -217,9 +216,9 @@ Later edits follow the normal rules.
 
 ## Multiple workspaces and portability (Phase 4, spec rows 16–19)
 
-No further schema is needed. Each workspace has its own owner scope, grants and revision sequence per agent.
+No further schema is needed. Each workspace has its own owner scope, designation and revision sequence per agent.
 
-- **Memberships** (row 16): joining another workspace changes nothing at home. Each workspace keeps its own grants.
+- **Memberships** (row 16): joining another workspace changes nothing at home. Each workspace keeps its own designation.
 - **Back up / refresh** (row 17): in another workspace where the agent is a member, that workspace's owner or their
   delegate saves `kind:backup` under that owner, with `home_workspace_id` = the current home and the applied portable
   settings. A refresh is the next revision, based on the previous backup. Machines never apply backups. Clients show

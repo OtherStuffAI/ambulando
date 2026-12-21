@@ -77,13 +77,27 @@ export function expandsAccess(applied, next) {
 }
 
 /**
- * Actor ids explicitly delegated by the workspace owner: live agent_grants rows
- * created by the owner with can_read and can_write, whose grantee is a current
- * workspace member. `memberActorIds` (a Set of the current members' actor ids)
- * is required: without it nobody is a delegate (fail closed).
+ * Trusted caller verifies the unique assignment File head, writer and envelope.
+ * Compare its payload with the operation's current head and workspace members.
+ * Never derive this context from an edition or a client-supplied grant.
  */
-export function ownerDelegates(grants, ownerActorId, memberActorIds) {
-  if (!(memberActorIds instanceof Set)) throw new Error('ownerDelegates requires the current workspace member actor ids');
+export function ownerDelegates(head, scope) {
+  const p = head?.payload;
+  const actor = p?.assigned_actor_id;
+  const member = scope?.members?.get(actor);
+  if (!actor || !member || member.kind !== 'agent' || !member.npub || member.npub !== p.assigned_npub
+    || !scope.workspaceId || p.workspace_id !== scope.workspaceId || !scope.appNpub || p.app_npub !== scope.appNpub
+    || !scope.ownerNpub || p.workspace_owner_npub !== scope.ownerNpub || member.npub === scope.ownerNpub
+    || p.schema !== 'ambulando.chief_of_staff.assignment' || p.schema_version !== 1
+    || !Number.isSafeInteger(p.assignment_revision) || p.assignment_revision < 1
+    || !scope.currentVersionId || head.versionId !== scope.currentVersionId
+    || head.verified !== true || head.revoked_at || head.deleted_at) return new Set();
+  return new Set([actor]);
+}
+
+/** Independent v7 trigger consent permission. Never use this set for agent edits. */
+export function routineConsentDelegates(grants, ownerActorId, memberActorIds) {
+  if (!(memberActorIds instanceof Set)) throw new Error('routineConsentDelegates requires the current workspace member actor ids');
   return new Set(grants.filter(g => g.created_by_actor_id === ownerActorId && !g.deleted_at && g.can_read && g.can_write
     && memberActorIds.has(g.grantee_id)).map(g => g.grantee_id));
 }
@@ -250,7 +264,7 @@ const CONSENT_PINS = ['channel_id', 'routine_id', 'version_id', 'decision_id', '
  * runs every existing execution check as the assigned executor. The pinned
  * digest fixes the reviewed edition, including exactly its approved triggers.
  *
- * `authority` must come from ownerDelegates with current members.
+ * `authority` must come from routineConsentDelegates with current members.
  * `assignment`: {current, channel_id, routine_id, version_id, decision_id,
  * binding_id, payload_sha256, edition_author_actor_id}, read by the host from
  * the ledger head and the reviewed edition.

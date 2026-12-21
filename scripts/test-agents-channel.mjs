@@ -72,7 +72,9 @@ async function fixture() {
     await sql.unsafe(`ALTER ROLE nstack_app_owner LOGIN PASSWORD '${password}'; ALTER ROLE nstack_app_runtime LOGIN PASSWORD '${password}'`);
     process.env.NSTACK_APP_DATA_PROVISIONER_URL = url.replace('//postgres:', '//nstack_app_owner:');
     process.env.NSTACK_APP_DATA_RUNTIME_URL = url.replace('//postgres:', '//nstack_app_runtime:');
-    await exercise(sql);
+    const storage = await tower('src/services/storage.ts');
+    storage.enableInMemoryStorageForTest();
+    try { await exercise(sql); } finally { storage.resetInMemoryStorageForTest(); }
   } finally {
     await closeAppData();
     await sql.end();
@@ -91,7 +93,7 @@ async function exercise(sql) {
   const app = key('app');
   const owner = actors.owner.id;
   const [ws] = await sql`INSERT INTO flightdeck_pg_workspaces(tower_service_npub,workspace_service_npub,workspace_owner_npub,app_npub,name,created_by_actor_id)
-      VALUES(${key('tower')},${key('service')},${key('owner')},${key('routing')},'Agents fixture',${owner}) RETURNING id`;
+      VALUES(${key('tower')},${key('service')},${key('owner')},${app},'Agents fixture',${owner}) RETURNING id`;
   for (const role of ['owner', 'delegate', 'writer', 'reader'])
     await sql`INSERT INTO flightdeck_pg_workspace_memberships(workspace_id,actor_id,role,created_by_actor_id)
       VALUES(${ws.id},${actors[role].id},'member',${owner}) ON CONFLICT DO NOTHING`;
@@ -226,26 +228,32 @@ async function exercise(sql) {
     baseline: soloChain.baseline.payload }), null);
   for (const role of ['delegate', 'reader', 'writer']) await assert.rejects(read(role, 'agent_editions', solo), unavailable);
 
-  // Explicit delegation: an owner-only grants row. Only its grantor sees or revokes it; no self-grant.
-  const grant = id();
-  await assert.rejects(insert('owner', 'agent_grants', id(), { grantee_id: owner, can_read: true, can_write: true }), /self_grant/);
-  await assert.rejects(insert('delegate', 'agent_grants', id(), { grantee_id: actors.delegate.id, can_read: true, can_write: true }), /self_grant/);
-  await insert('owner', 'agent_grants', grant, { grantee_id: actors.delegate.id, can_read: true, can_write: true });
-  for (const role of ['delegate', 'reader', 'writer']) await assert.rejects(read(role, 'agent_grants', grant), unavailable);
-  // Another member's grant opens only that member's own records.
-  await insert('writer', 'agent_grants', id(), { grantee_id: actors.delegate.id, can_read: true, can_write: true });
-  const grants = (await service.query(as('owner'), 'agent_grants', {})).rows;
-  const memberIds = async () => new Set((await sql`SELECT actor_id::text FROM flightdeck_pg_workspace_memberships WHERE workspace_id=${ws.id}`)
-    .map(r => r.actor_id));
-  const delegates = ownerDelegates(grants, owner, await memberIds());
-  assert.deepEqual([...delegates], [actors.delegate.id]);
-  // A grantee who is not a current member is never a delegate, whatever grant remains.
-  const withoutDelegate = await memberIds();
-  withoutDelegate.delete(actors.delegate.id);
-  assert.equal(ownerDelegates(grants, owner, withoutDelegate).size, 0);
-  assert.throws(() => ownerDelegates(grants, owner), /member/);
+  const members = new Map((await sql`SELECT a.id, a.kind, a.npub FROM flightdeck_pg_workspace_memberships m
+    JOIN flightdeck_pg_actors a ON a.id=m.actor_id WHERE m.workspace_id=${ws.id}`).map(r => [r.id, r]));
+  const operation = { workspaceId: ws.id, ownerNpub: key('owner'), appNpub: app, members };
 
-  // Machine offer: written by the owner session only; grantees read it, nobody else does.
+  const head = { verified: true, payload: {
+    schema: 'ambulando.chief_of_staff.assignment', schema_version: 1, assignment_revision: 1,
+    workspace_id: ws.id, workspace_owner_npub: key('owner'), app_npub: app,
+    assigned_actor_id: actors.delegate.id, assigned_npub: key('delegate') } };
+  const chief_of_staff = { kind: 'assignment', schema_version: 1, workspace_id: ws.id, app_npub: app };
+  const [assignmentChannel] = await sql`INSERT INTO flightdeck_pg_channels(workspace_id,scope_id,name,kind,created_by_actor_id,metadata)
+    VALUES(${ws.id},${scope.id},'Assignment','channel',${owner},${sql.json({ system_key: 'ambulando.chief_of_staff', chief_of_staff })}) RETURNING *`;
+  Object.assign(head.payload, { updated_by_actor_id: owner, updated_by_npub: key('owner') });
+  const bytes = new TextEncoder().encode(JSON.stringify({ envelope_version: 1, encryption: { mode: 'none' }, payload: head.payload }));
+  const [object] = await sql`INSERT INTO v4_storage_objects(owner_npub,created_by_npub,content_type,storage_path,completed_at,size_bytes,sha256_hex)
+    VALUES(${key('owner')},${key('owner')},'application/vnd.ambulando.chief-of-staff-assignment+json',${id()},now(),${bytes.length},${createHash('sha256').update(bytes).digest('hex')}) RETURNING *`;
+  await (await tower('src/services/storage.ts')).writeAuthorizedStorageBytes(object, bytes);
+  const file = await (await tower('src/services/flightdeck-pg-api.ts')).createFlightDeckPgFile({
+    workspaceId: ws.id, channel: assignmentChannel, actorId: owner, storageObjectId: object.id, metadata: { chief_of_staff } }, sql);
+  head.versionId = operation.currentVersionId = file.current_version_id;
+  const delegates = ownerDelegates(head, operation);
+  assert.deepEqual([...delegates], [actors.delegate.id]);
+  const withoutDelegate = new Map(members);
+  withoutDelegate.delete(actors.delegate.id);
+  assert.equal(ownerDelegates(head, { ...operation, members: withoutDelegate }).size, 0);
+
+  // Machine offer: written by the owner session only; the Chief of Staff reads it, nobody else does.
   const offer = id();
   const offerPayload = { schema: 'ambulando.agent-machine.v1', binding_id: binding, label: 'Mac mini', offered: true,
     model_ids: ['claude_code/claude-opus-5-5', 'claude_code/claude-sonnet-5-5', 'pi'], models_reported_at: '2026-12-20T00:00:00.000Z' };
@@ -255,13 +263,13 @@ async function exercise(sql) {
   await assert.rejects(insert('delegate', 'agent_machines', id(), { owner_id: owner, binding_id: id(), payload: { ...offerPayload, binding_id: id() } }), unavailable);
   await assert.rejects(write('delegate', 'agent_machines', offer, { payload: { ...offerPayload, label: 'x' } }, 'update', '1'), unavailable);
   await assert.rejects(insert('writer', 'agent_machines', id(), { owner_id: owner, binding_id: binding, payload: offerPayload }), unavailable);
-  // The writer's own spoofed offer is readable by the delegate the writer granted, but is outside the owner's scope.
+  // The designation covers only the workspace owner's offers.
   await insert('writer', 'agent_machines', id(), { owner_id: actors.writer.id, binding_id: id(), payload: offerPayload });
   const offers = (await service.query(as('delegate'), 'agent_machines', {})).rows;
-  assert.equal(offers.length, 2);
+  assert.equal(offers.length, 1);
   assert.deepEqual([...offeredBindings(offers, owner)], [binding]);
 
-  // Editions: immutable, closed, owner or write grantee only. Nothing is unique, so nothing can be reserved.
+  // Editions: immutable, closed, owner or current Chief of Staff only. Nothing is unique, so nothing can be reserved.
   const created = id();
   await insert('owner', 'agent_editions', created, edition());
   for (const role of ['reader', 'writer']) { // channel.read / channel.write alone grant nothing here
@@ -285,7 +293,6 @@ async function exercise(sql) {
   await insert('owner', 'agent_editions', sibling, edition({ kind: 'edit', revision_no: 2, base_edition_id: created, name: 'Sibling' }));
   const history = async (role, agent = agentId) => (await service.query(as(role), 'agent_editions', { where: [{ column: 'owner_id', op: 'eq', value: owner },
     { column: 'agent_id', op: 'eq', value: agent }], order: [{ column: 'id', direction: 'asc' }], limit: 200 })).rows;
-  const live = async () => ownerDelegates((await service.query(as('owner'), 'agent_grants', {})).rows, owner, await memberIds());
   const authorityFrom = set => e => authorAuthority(e.created_by_actor_id, owner, set);
   // The machine applied the delegate's revision 2; the delegate's widening revision 3 is requested but not applicable.
   let requested = requestedEdition(await history('delegate'), owner, agentId, { authority: authorityFrom(delegates), appliedEditionId: edit });
@@ -308,7 +315,7 @@ async function exercise(sql) {
   assert.deepEqual(nextEdition(requested), { base_edition_id: ownerThird, revision_no: 4 });
   assert.equal(admission({ edition: requested.edition, authority: 'owner', offeredBindings: new Set(), knownLocalAgent: true,
     baseline: requested.baseline.payload }), null);
-  // A delegate edit still pending when the grant is revoked (checked after revocation below).
+  // A delegate edit still pending when the designation is revoked (checked after revocation below).
   const pending = id();
   await insert('delegate', 'agent_editions', pending, edition({ kind: 'edit', revision_no: 4, base_edition_id: ownerThird, model_id: 'claude-sonnet-5-5' }));
   // While still authorised, the grantee also tries to squat the maximum revision on the current head.
@@ -350,6 +357,18 @@ async function exercise(sql) {
     const proof = JSON.stringify(finalizeEvent({ ...template, created_at: Math.floor(Date.now() / 1000) }, secrets[signer]));
     return { rowId, data: { ...pins, consent: template.content, proof } };
   };
+  const denied = consentRow('delegate');
+  await assert.rejects(insert('delegate', 'routine_trigger_consents', denied.rowId, denied.data), unavailable);
+  // Routine consent only: an owner-only grants row. Only its grantor sees or revokes it; no self-grant.
+  const grant = id();
+  await assert.rejects(insert('owner', 'agent_grants', id(), { grantee_id: owner, can_read: true, can_write: true }), /self_grant/);
+  await assert.rejects(insert('delegate', 'agent_grants', id(), { grantee_id: actors.delegate.id, can_read: true, can_write: true }), /self_grant/);
+  await insert('owner', 'agent_grants', grant, { grantee_id: actors.delegate.id, can_read: true, can_write: true });
+  for (const role of ['delegate', 'reader', 'writer']) await assert.rejects(read(role, 'agent_grants', grant), unavailable);
+  // Legacy grants must never disclose another member's agent records.
+  await insert('writer', 'agent_grants', id(), { grantee_id: actors.delegate.id, can_read: true, can_write: true });
+  const grants = (await service.query(as('owner'), 'agent_grants', {})).rows;
+  assert.equal(ownerDelegates(grants, operation).size, 0);
   for (const signer of ['owner', 'delegate']) {
     const { rowId, data } = consentRow(signer);
     await insert(signer, 'routine_trigger_consents', rowId, data);
@@ -420,13 +439,15 @@ async function exercise(sql) {
   await decide(routineEdition, proposal);
   await service.mutate(as('owner'), 'routine_assignments', reviewer, { client_mutation_id: id(), expected_row_version: '1' }, 'delete');
 
-  // Revoking the grant ends the delegate's access at once; the owner's records remain.
-  await write('owner', 'agent_grants', grant, undefined, 'delete', '1');
+  // Revocation invalidates pending edits even while the storage grant remains.
+  const after = ownerDelegates(head, { ...operation, currentVersionId: id() });
+  await sql`UPDATE flightdeck_pg_files SET archived_at=now() WHERE id=${file.id}`;
   await assert.rejects(read('delegate', 'agent_editions', edit), unavailable);
   await assert.rejects(read('delegate', 'agent_machines', offer), unavailable);
   await assert.rejects(insert('delegate', 'agent_editions', id(), edition({ kind: 'edit', revision_no: 5, base_edition_id: pending })), unavailable);
   assert.equal((await read('owner', 'agent_editions', edit)).row.created_by_actor_id, actors.delegate.id);
-  const after = await live();
+
+  await write('owner', 'agent_grants', grant, undefined, 'delete', '1');
   assert.equal(after.size, 0);
   // No rollback: the applied delegate revision stays on the path. Unapplied delegate edits are rejected.
   requested = requestedEdition(await history('owner'), owner, agentId, { authority: authorityFrom(after), appliedEditionId: ownerThird });
@@ -445,5 +466,5 @@ async function exercise(sql) {
   assert.ok(requested.rejected.includes(pending) && requested.ignored.includes(grantSquat));
   assert.deepEqual(nextEdition(requested), { base_edition_id: ownerFourth, revision_no: 5 });
   assert.deepEqual((await service.read(v6('writer'), 'routine_editions', routineEdition)).row, before.row);
-  console.log('Agents storage 7: private editions without reservations, explicit grants and revocation, machine offers, owner status, adoption and signed trigger consents passed');
+  console.log('Agents storage 7: private editions without reservations, Chief of Staff assignment and revocation, machine offers, owner status, adoption and signed trigger consents passed');
 }

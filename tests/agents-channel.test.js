@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import Ajv from 'ajv';
 import { agentsRelease, channelAgentsDeclaration, STORAGE_SIX } from '../src/app-data/agents-channel.js';
 import { admission, authorAuthority, consentEnables, consentEvent, currentStatus, expandsAccess, modelChoices, modelUsable, offeredBindings,
-  dedupeConsents, nextEdition, ownerDelegates, payloadDigest, requestedEdition, settingsProblem } from '../src/app-data/agents-contract.js';
+  dedupeConsents, nextEdition, ownerDelegates, routineConsentDelegates, payloadDigest, requestedEdition, settingsProblem } from '../src/app-data/agents-contract.js';
 import { channelRoutinesDeclaration } from '../src/app-data/routines-channel.js';
 import { checksum } from '../src/app-data/grammar.js';
 import five from './fixtures/routines-channel/shipped-5.json';
@@ -149,7 +149,27 @@ describe('Agents contract rules', () => {
       expect([v.name, currentStatus(v.rows, v.owner_id, v.agent_id)?.id ?? '']).toEqual([v.name, v.expected]);
   });
 
-  it('recognises only the owner and grants the owner issued', () => {
+  it('requires the verified current workspace Chief of Staff for delegated edits', () => {
+    const scope = { workspaceId: 'w', ownerNpub: 'owner', appNpub: 'app', currentVersionId: 'v2',
+      members: new Map([['r', { kind: 'agent', npub: 'agent' }], ['s', { kind: 'human', npub: 'human' }]]) };
+    const payload = { schema: 'ambulando.chief_of_staff.assignment', schema_version: 1, workspace_id: 'w',
+      workspace_owner_npub: 'owner', app_npub: 'app', assigned_actor_id: 'r', assigned_npub: 'agent', assignment_revision: 2 };
+    const head = { payload, verified: true, versionId: 'v2' };
+    const resolve = value => ownerDelegates(value, scope);
+    expect([...resolve(head)]).toEqual(['r']);
+    expect(authorAuthority('o', 'o', resolve(null))).toBe('owner');
+    expect(resolve([{ created_by_actor_id: 'o', grantee_id: 'r', can_read: true, can_write: true }]).size).toBe(0);
+    for (const patch of [{ workspace_id: 'foreign' }, { workspace_owner_npub: 'other' }, { app_npub: 'other' },
+      { assigned_actor_id: 'left' }, { assigned_npub: 'other' }, { assigned_actor_id: null },
+      { assigned_actor_id: 's', assigned_npub: 'human' }, { assignment_revision: 0 }]) {
+      expect(resolve({ ...head, payload: { ...payload, ...patch } }).size).toBe(0);
+    }
+    for (const patch of [{ verified: false }, { versionId: 'v1' }, { revoked_at: 'now' }, { deleted_at: 'now' }])
+      expect(resolve({ ...head, ...patch }).size).toBe(0);
+    expect(ownerDelegates(head, { ...scope, members: undefined }).size).toBe(0);
+  });
+
+  it('keeps routine consent grants independent of agent editing', () => {
     const grants = [
       { grantee_id: 'r', created_by_actor_id: 'o', can_read: true, can_write: true, deleted_at: null },
       { grantee_id: 'v', created_by_actor_id: 'o', can_read: true, can_write: false, deleted_at: null },
@@ -157,14 +177,14 @@ describe('Agents contract rules', () => {
       { grantee_id: 'y', created_by_actor_id: 'o', can_read: true, can_write: true, deleted_at: '2026-12-20T00:00:00Z' },
     ];
     const members = new Set(['o', 'r', 'v', 'x', 'y']);
-    const delegates = ownerDelegates(grants, 'o', members);
+    const delegates = routineConsentDelegates(grants, 'o', members);
     expect([...delegates]).toEqual(['r']);
     // Membership is mandatory: no member set, no delegates (fail closed).
-    expect(() => ownerDelegates(grants, 'o')).toThrow(/member/);
-    expect(() => ownerDelegates(grants, 'o', ['o', 'r'])).toThrow(/member/);
+    expect(() => routineConsentDelegates(grants, 'o')).toThrow(/member/);
+    expect(() => routineConsentDelegates(grants, 'o', ['o', 'r'])).toThrow(/member/);
     // A grantee who left the workspace is no longer a delegate.
-    expect(ownerDelegates(grants, 'o', new Set(['o'])).size).toBe(0);
-    expect([...ownerDelegates(grants, 'o', new Set(['o', 'r']))]).toEqual(['r']);
+    expect(routineConsentDelegates(grants, 'o', new Set(['o'])).size).toBe(0);
+    expect([...routineConsentDelegates(grants, 'o', new Set(['o', 'r']))]).toEqual(['r']);
     expect(authorAuthority('o', 'o', delegates)).toBe('owner');
     expect(authorAuthority('r', 'o', delegates)).toBe('delegate');
     for (const other of ['v', 'x', 'y', 'z']) expect(authorAuthority(other, 'o', delegates)).toBe(null);
@@ -326,7 +346,7 @@ describe('Agents contract rules', () => {
   it('counts only current workspace members as delegates per the shared vectors', () => {
     expect(vectors.delegates.map(v => v.name)).toEqual(expect.arrayContaining(['removed member keeps no active grant', 'member set missing']));
     for (const v of vectors.delegates) {
-      const run = () => [...ownerDelegates(v.grants, v.owner_id, v.members === null ? undefined : new Set(v.members))].sort();
+      const run = () => [...routineConsentDelegates(v.grants, v.owner_id, v.members === null ? undefined : new Set(v.members))].sort();
       if (v.expected === 'error') expect(run, v.name).toThrow(/member/);
       else expect([v.name, run()]).toEqual([v.name, [...v.expected].sort()]);
     }

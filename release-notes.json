@@ -6200,6 +6200,12 @@
       "label": "Agents approval contract",
       "notes": [],
       "noUserVisibleChanges": true
+    },
+    {
+      "buildNumber": 2801,
+      "label": "Chief of Staff agent editing rules",
+      "notes": [],
+      "noUserVisibleChanges": true
     }
   ]
 }
