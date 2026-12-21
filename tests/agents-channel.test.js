@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import Ajv from 'ajv';
 import { agentsRelease, channelAgentsDeclaration, STORAGE_SIX } from '../src/app-data/agents-channel.js';
 import { admission, authorAuthority, consentEnables, consentEvent, currentStatus, expandsAccess, modelChoices, modelUsable, offeredBindings,
-  activationReady, dedupeConsents, nextEdition, ownerDelegates, payloadDigest, requestedEdition, settingsProblem } from '../src/app-data/agents-contract.js';
+  dedupeConsents, nextEdition, ownerDelegates, payloadDigest, requestedEdition, settingsProblem } from '../src/app-data/agents-contract.js';
 import { channelRoutinesDeclaration } from '../src/app-data/routines-channel.js';
 import { checksum } from '../src/app-data/grammar.js';
 import five from './fixtures/routines-channel/shipped-5.json';
@@ -335,9 +335,5 @@ describe('Agents contract rules', () => {
   it('deduplicates consents by exact assignment per the shared vectors', () => {
     expect(vectors.consent_dedup.length).toBe(10);
     for (const v of vectors.consent_dedup) expect([v.name, dedupeConsents(v.consents).map(c => c.id)]).toEqual([v.name, v.expected]);
-  });
-
-  it('allows storage 7 only once every live machine runs a host that accepts it', () => {
-    for (const v of vectors.activation_ready) expect([v.name, activationReady(v.devices)]).toEqual([v.name, v.ready]);
   });
 });

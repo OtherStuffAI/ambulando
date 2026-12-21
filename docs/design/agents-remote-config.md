@@ -247,10 +247,12 @@ Every current Mac host pins the storage 6 digest. Installing storage 7 before ho
    stages with `PUT /manifest` (`expected_manifest_version` 6), then approves with `POST /manifest/approve` and the
    exact digest. Staging permanently reserves version 7 for that release: the same release is idempotent, and any
    other candidate is refused (`409`). So stage only after the release is final and step 2 is complete, and never
-   stage on a live workspace for testing. The Mac app offers staging only when `activationReady` holds for the
-   workspace's `execution/devices list`: every non-revoked machine has reported `model_ids`. Only the storage 6 and 7
-   host release reports them, so this proves every live machine runs it. Legacy channel-ledger bindings (not in the
-   device directory) must be retired or re-enrolled first.
+   stage on a live workspace for testing. Approval requires only the owner's authority, the exact digest and the
+   schema checks above. It does not require every machine to have reported `model_ids` or be online and current:
+   failed, offline or outdated devices never block it. Machine eligibility is checked where a machine is targeted:
+   an operation addressed to a machine needs that machine live, enrolled and running a host that accepts the
+   approved storage version. Legacy channel-ledger bindings (not in the device directory) are not targetable until
+   re-enrolled.
 4. Machines sign device envelopes with the currently approved digest only: storage 6 until approval, storage 7
    after. A host keeps both pinned digests and switches on the approved version it reads, so it never signs a staged
    but unapproved release.

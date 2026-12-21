@@ -8,7 +8,7 @@ import { createHash, randomUUID as id, randomBytes } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { finalizeEvent, generateSecretKey, getPublicKey, nip19 } from 'nostr-tools';
-import { activationReady, admission, authorAuthority, consentEvent, currentStatus, dedupeConsents, modelUsable, nextEdition, offeredBindings, ownerDelegates, requestedEdition }
+import { admission, authorAuthority, consentEvent, currentStatus, dedupeConsents, modelUsable, nextEdition, offeredBindings, ownerDelegates, requestedEdition }
   from '../src/app-data/agents-contract.js';
 import { checksum } from '../src/app-data/grammar.js';
 import inbox from '../tests/fixtures/routines-channel/shipped-3.json' with { type: 'json' };
@@ -157,10 +157,8 @@ async function exercise(sql) {
       content: digest(['nstack.device.v1', key('tower'), workspace, app, machineNpub, intent]) }, machine) });
   };
   const listed = async () => (await manageDevices(manager, { intent: { action: 'list' } })).devices;
-  assert.ok(!activationReady(await listed()), 'a machine that never reported blocks storage 7');
   await report(six.manifest_sha256, ['claude_code/claude-opus-5-5']);
   await assert.rejects(report(seven.manifest_sha256, ['pi']), unavailableError);
-  assert.ok(activationReady(await listed()));
   await service.stage(manager, { manifest: seven.manifest, expected_manifest_version: 6 });
   // Staging approves nothing: the machine still signs storage 6 only.
   await report(six.manifest_sha256, ['claude_code/claude-sonnet-5-5']);
@@ -177,14 +175,13 @@ async function exercise(sql) {
   await assert.rejects(report(six.manifest_sha256, ['pi']), unavailableError);
   const upgradedReport = await report(seven.manifest_sha256, ['claude_code/claude-sonnet-5-5', 'pi']);
   assert.deepEqual((await listed()).find(d => d.binding_id === machineBinding).model_ids, upgradedReport.model_ids);
-  // A revoked machine can no longer report and its models disappear; it never blocks activation.
+  // A revoked machine can no longer report and its models disappear.
   const stray = await manageDevices(manager, { intent: { action: 'challenge' } });
   const revokedKey = generateSecretKey(), secondHex = getPublicKey(revokedKey);
   const enrollSecond = { ...enroll, public_key: secondHex, name: 'Revoked Mac', nonce: stray.nonce,
     verified_fingerprint: createHash('sha256').update(Buffer.from(secondHex, 'hex')).digest('hex') };
   const secondBinding = (await manageDevices(manager, { intent: enrollSecond, proof: finalizeEvent({ kind: 27236, created_at: now(), tags: [],
     content: executionDigest(manager, key('tower'), enrollSecond) }, revokedKey) })).devices.find(d => d.signer_npub === nip19.npubEncode(secondHex)).binding_id;
-  assert.ok(!activationReady(await listed()), 'a live machine that never reported blocks storage 7');
   await manageDevices(manager, { intent: { action: 'revoke', binding_id: secondBinding } });
   const revokedReport = intent => deviceRequest(workspace, app, { intent, proof: finalizeEvent({ kind: 27236, created_at: now(), tags: [],
     content: digest(['nstack.device.v1', key('tower'), workspace, app, nip19.npubEncode(secondHex), intent]) }, revokedKey) });
@@ -192,7 +189,6 @@ async function exercise(sql) {
     path: 'models', body: { model_ids: ['pi'] } }), unavailableError);
   const revokedRow = (await listed()).find(d => d.binding_id === secondBinding);
   assert.deepEqual([revokedRow.revoked, revokedRow.model_ids, revokedRow.models_reported_at], [true, null, null]);
-  assert.ok(activationReady(await listed()), 'a revoked machine never blocks activation');
   console.log('Rollout: machine signs only the approved digest across stage (6) and approve (7); version 7 reserved by staging; revoked machine refused');
   for (const header of [6, 7]) requireReadPair(await service.capabilities(ctx('writer', header)), 'ambulando',
     header === 6 ? pin(six) : pin(seven), pin(seven));

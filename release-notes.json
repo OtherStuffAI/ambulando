@@ -6194,6 +6194,12 @@
         "Choose apps from links, files and workspace offers. Edit names and thumbnails, reorder cards, archive or remove apps without deleting their data.",
         "Personal choices sync privately across workspaces on the same service. Review conflicting changes before saving."
       ]
+    },
+    {
+      "buildNumber": 2800,
+      "label": "Agents approval contract",
+      "notes": [],
+      "noUserVisibleChanges": true
     }
   ]
 }

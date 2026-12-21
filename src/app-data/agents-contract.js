@@ -277,13 +277,3 @@ export function dedupeConsents(consents) {
   }
   return [...seen.values()];
 }
-
-/**
- * Storage 7 may be installed only when every live machine in the workspace runs
- * a host that accepts storage 6 and 7. Only such hosts report model_ids, so
- * every non-revoked device must have reported (models_reported_at not null).
- */
-export function activationReady(devices) {
-  const live = devices.filter(d => !d.revoked);
-  return live.every(d => typeof d.models_reported_at === 'string' && d.models_reported_at !== '');
-}

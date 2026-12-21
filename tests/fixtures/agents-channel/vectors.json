@@ -330,41 +330,6 @@
       "codex": []
     }
   },
-  "activation_ready": [
-    {
-      "name": "all live machines report",
-      "devices": [
-        {
-          "revoked": false,
-          "models_reported_at": "2026-12-20T00:00:00.000Z"
-        },
-        {
-          "revoked": true,
-          "models_reported_at": null
-        }
-      ],
-      "ready": true
-    },
-    {
-      "name": "a live v6-only host",
-      "devices": [
-        {
-          "revoked": false,
-          "models_reported_at": "2026-12-20T00:00:00.000Z"
-        },
-        {
-          "revoked": false,
-          "models_reported_at": null
-        }
-      ],
-      "ready": false
-    },
-    {
-      "name": "no machines",
-      "devices": [],
-      "ready": true
-    }
-  ],
   "selection": [
     {
       "name": "empty",
