@@ -1,5 +1,7 @@
+import { installChatDisclosure } from './chat-disclosure.js';
 // Compare the renderer's source, never DOM modified by storage-image hydration.
 export function installStableHtml(Alpine) {
+  installChatDisclosure(Alpine);
   Alpine.directive('stable-html', (el, { expression }, { effect, evaluateLater }) => {
     const evaluate = evaluateLater(expression);
     let source;

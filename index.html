@@ -4631,7 +4631,12 @@
                           <small>Anyone who receives this link can join.</small>
                         </div>
                       </template>
-                      <div class="chat-post-markdown" x-show="!$store.chat.isWorkroomAnnouncement(msg) && !$store.chat.isHangCallInvitation(msg)" x-stable-html="$store.chat.renderMarkdown(msg.body)"></div>
+                      <div x-chat-disclosure="msg?.record_id">
+                        <div class="chat-preview-window">
+                          <div class="chat-post-markdown" x-show="!$store.chat.isWorkroomAnnouncement(msg) && !$store.chat.isHangCallInvitation(msg)" x-stable-html="$store.chat.renderMarkdown(msg.body)"></div>
+                        </div>
+                        <button type="button" hidden class="chat-preview-toggle"></button>
+                      </div>
 
                       <div class="chat-file-attachment-list" x-show="$store.chat.standaloneChatFileAttachments(msg).length > 0">
                         <template x-for="attachment in $store.chat.standaloneChatFileAttachments(msg)" :key="attachment.storage_object_id">
@@ -4909,7 +4914,12 @@
                             <small>Anyone who receives this link can join.</small>
                           </div>
                         </template>
-                        <div class="chat-post-markdown" x-show="!$store.chat.isHangCallInvitation($store.chat.getThreadParentMessage())" x-stable-html="$store.chat.renderMarkdown($store.chat.getThreadParentMessage()?.body || '')"></div>
+                        <div x-chat-disclosure="$store.chat.getThreadParentMessage()?.record_id">
+                          <div class="chat-preview-window">
+                            <div class="chat-post-markdown" x-show="!$store.chat.isHangCallInvitation($store.chat.getThreadParentMessage())" x-stable-html="$store.chat.renderMarkdown($store.chat.getThreadParentMessage()?.body || '')"></div>
+                          </div>
+                          <button type="button" hidden class="chat-preview-toggle"></button>
+                        </div>
                       </div>
                       <button
                         type="button"
@@ -5017,7 +5027,12 @@
                             <small>Anyone who receives this link can join.</small>
                           </div>
                         </template>
-                        <div class="chat-post-markdown" x-show="!$store.chat.isHangCallInvitation(reply)" x-stable-html="$store.chat.renderMarkdown(reply.body)"></div>
+                        <div x-chat-disclosure="reply?.record_id">
+                          <div class="chat-preview-window">
+                            <div class="chat-post-markdown" x-show="!$store.chat.isHangCallInvitation(reply)" x-stable-html="$store.chat.renderMarkdown(reply.body)"></div>
+                          </div>
+                          <button type="button" hidden class="chat-preview-toggle"></button>
+                        </div>
                       </div>
                       <button
                         type="button"
@@ -6775,7 +6790,12 @@
                           <div class="thread-msg-header"><span class="chat-sender" x-text="$store.chat.getSenderName(message.sender_npub)"></span><span class="chat-time" x-text="message.updated_at ? new Date(message.updated_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''"></span></div>
                           <div class="thread-msg-text">
                             <template x-if="$store.chat.isWorkroomAnnouncement(message)"><div class="chat-workroom-announcement-card" x-data="{ card: $store.chat.workroomMessageCard(message) }"><div class="chat-workroom-announcement-heading"><strong x-text="`Workroom Started: ${card.title}, by ${card.starter}.`"></strong><span class="workroom-status-chip" x-text="card.status"></span></div><p class="chat-workroom-announcement-goal" x-show="card.goal" x-text="`Goal: ${card.goal}`"></p><button type="button" class="chat-workroom-enter-card" x-show="$store.chat.workroomsEnabled && card.roomId" @click.stop="$store.chat.openWorkroomDetail(card.roomId)"><span>Enter</span><strong x-text="card.title"></strong></button><a class="chat-workroom-enter-card" x-show="$store.chat.workroomsEnabled && !card.roomId && card.link" :href="card.link" target="_blank" rel="noreferrer" @click.stop><span>Enter</span><strong x-text="card.title"></strong></a></div></template>
-                            <div class="chat-post-markdown" x-show="!$store.chat.isWorkroomAnnouncement(message)" x-stable-html="$store.chat.renderMarkdown(message.body || '')"></div>
+                            <div x-chat-disclosure="message?.record_id">
+                              <div class="chat-preview-window">
+                                <div class="chat-post-markdown" x-show="!$store.chat.isWorkroomAnnouncement(message)" x-stable-html="$store.chat.renderMarkdown(message.body || '')"></div>
+                              </div>
+                              <button type="button" hidden class="chat-preview-toggle"></button>
+                            </div>
                           </div>
                           <div class="audio-attachment-list" x-show="(message.attachments || []).length > 0"><template x-for="attachment in (message.attachments || []).filter(item => item.kind === 'audio')" :key="attachment.audio_note_record_id"><button type="button" class="audio-card" @click="$store.chat.playAudioAttachment(attachment)"><div class="audio-card-main"><div class="audio-card-title" x-text="$store.chat.getAudioAttachmentPreview(attachment)"></div><div class="audio-card-meta"><span>Voice note</span><span x-text="$store.chat.getAudioAttachmentNote(attachment)?.duration_seconds ? $store.chat.formatAudioDuration($store.chat.getAudioAttachmentNote(attachment).duration_seconds) : ''"></span></div></div></button></template></div>
                         </div>

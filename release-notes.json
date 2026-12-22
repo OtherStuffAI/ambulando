@@ -6207,6 +6207,7 @@
       "notes": [],
       "noUserVisibleChanges": true
     },
-    { "buildNumber": 2802, "label": "Routine step data schema compatibility", "notes": [], "noUserVisibleChanges": true }
+    { "buildNumber": 2802, "label": "Routine step data schema compatibility", "notes": [], "noUserVisibleChanges": true },
+    { "buildNumber": 2804, "label": "Expandable chat replies", "notes": ["Use See more to read long messages inline. Copy keeps the full Markdown."] }
   ]
 }
