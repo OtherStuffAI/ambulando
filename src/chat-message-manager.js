@@ -1,3 +1,4 @@
+import { workroomVisibleParticipantNpubs } from './workroom-creation-manager.js';
 import { persistNewThreadDraft, clearNewThreadDraft, restoreNewThreadDraft, prepareNewThreadDraftClear, flushNewThreadDrafts } from './new-thread-drafts.js';
 import { inlineCounterState } from './text-attachments.js';
 import { withCanvasChatOrigin } from './canvas/chat-references.js';
@@ -317,7 +318,14 @@ function isRepairableTowerPgDmAuthorizationFailure(error) {
     && (!error?.requiredPermission || error.requiredPermission === 'channel.write');
 }
 
-async function createTowerPgMessageWithLazyDmRepair(store, localRow, channel, options = {}) {
+function plainMentionBody(body, removed) {
+  for (const { label, type, npub } of removed) {
+    body = body.replaceAll(`@[${label}](mention:${type}:${npub})`, () => `@${label}`);
+  }
+  return body;
+}
+
+async function createTowerPgMessageWithLazyDmRepair(store, localRow, channel, options = {}, automatic = false) {
   const context = resolveTowerPgWorkspaceContext(store);
   const assertSource = () => {
     const current = resolveTowerPgWorkspaceContext(store);
@@ -338,6 +346,36 @@ async function createTowerPgMessageWithLazyDmRepair(store, localRow, channel, op
     return await createMessage();
   } catch (error) {
     assertSource();
+    const payload = error?.payload || error?.cause?.payload;
+    const fields = (payload?.error || payload)?.details?.fields;
+    const mentions = localRow.pg_metadata?.mentions;
+    if (!automatic && error?.status === 400 && error.code === 'validation_error' && mentions?.length
+      && Array.isArray(fields) && fields.some(field =>
+        field.path === 'metadata.mentions' && field.code === 'inaccessible_actor')) {
+      // The server does not identify the actor. Keep locally confirmed participants.
+      const visible = new Set(workroomVisibleParticipantNpubs(channel, {
+        baseParticipants: store.getChannelParticipants?.(channel) || [],
+        groups: [...(store.currentWorkspaceGroups || []), ...(store.groups || [])],
+        channelGrants: store.getSelectedDirectChannelGrantRows?.(localRow.channel_id) || store.channelGrantRows || [],
+        workspaceMembers: store.pgWorkspaceMembers,
+        sessionNpub: store.session?.npub,
+      }));
+      const kept = mentions.length === 1 ? [] : mentions.filter(m => visible.has(m.npub));
+      const body = plainMentionBody(localRow.body, mentions.filter(m => !kept.includes(m)));
+      if (body === localRow.body) throw error;
+      const pg_metadata = { ...localRow.pg_metadata, mentions: kept };
+      // Only a definitive rejection allows replacing the frozen command.
+      const db = getWorkspaceDb();
+      await db.transaction('rw', db.chat_messages, async () => {
+        const row = await db.chat_messages.get(localRow.record_id);
+        assertSource();
+        if (!row || row.pg_record_type || row.body !== localRow.body
+          || row.sender_npub !== localRow.sender_npub || row.record_state === 'deleted') throw error;
+        await db.chat_messages.update(row.record_id, { body, pg_metadata, pg_create_command: undefined });
+      });
+      Object.assign(localRow, { body, pg_metadata, pg_create_command: undefined });
+      return createMessage();
+    }
     const targetNpub = resolveAgentDmTargetNpub(channel, store.botNpub, store.session?.npub);
     if (
       !isAgentDmChannel(channel, targetNpub, store.session?.npub)
@@ -2716,7 +2754,7 @@ export const chatMessageManagerMixin = {
       this.error = 'Canvas context is unavailable. Reopen this chat before sending.';
       return false;
     }
-    const body = pgMode && this.canvasChatEmbedded && !retrySourceMessage
+    let body = pgMode && this.canvasChatEmbedded && !retrySourceMessage
       ? withCanvasChatOrigin(plainBody, this.canvasChatOrigin, location.origin, this.currentWorkspace?.workspaceId)
       : plainBody;
     const retryMentions = retrySourceMessage?.pg_metadata?.mentions || retrySourceMessage?.metadata?.mentions;
@@ -2730,9 +2768,8 @@ export const chatMessageManagerMixin = {
           this.workspaceOwnerNpub,
         ])
       : candidateMentions;
-    if (pgMode && canonicalMentions.length !== candidateMentions.length) {
-      this.error = 'A selected mention is no longer a current workspace member. Remove it and select the current identity.';
-      return false;
+    if (pgMode && !retrySourceMessage && canonicalMentions.length !== candidateMentions.length) {
+      body = plainMentionBody(body, candidateMentions.filter(m => !canonicalMentions.includes(m)));
     }
     let channelWriteFields = null;
     let attachments = retrySourceMessage
@@ -2848,7 +2885,7 @@ export const chatMessageManagerMixin = {
         if (!isSendWorkspaceCurrent()) throw new Error('Workspace changed before message could be sent');
         accepted = {
           ...localRow,
-          ...await createTowerPgMessageWithLazyDmRepair(this, localRow, channel),
+          ...await createTowerPgMessageWithLazyDmRepair(this, localRow, channel, {}, options.automatic),
           pg_client_record_id: localRow.record_id,
           pg_reconciliation_pending: true,
         };
@@ -3016,7 +3053,7 @@ export const chatMessageManagerMixin = {
       this.error = 'Canvas context is unavailable. Reopen this chat before sending.';
       return false;
     }
-    const body = pgMode && this.canvasChatEmbedded && !retrySourceMessage
+    let body = pgMode && this.canvasChatEmbedded && !retrySourceMessage
       ? withCanvasChatOrigin(plainBody, this.canvasChatOrigin, location.origin, this.currentWorkspace?.workspaceId)
       : plainBody;
     const retryMentions = retrySourceMessage?.pg_metadata?.mentions || retrySourceMessage?.metadata?.mentions;
@@ -3030,11 +3067,10 @@ export const chatMessageManagerMixin = {
           this.workspaceOwnerNpub,
         ])
       : candidateMentions;
-    if (pgMode && canonicalMentions.length !== candidateMentions.length) {
-      this.error = 'A selected mention is no longer a current workspace member. Remove it and select the current identity.';
-      return false;
+    if (pgMode && !retrySourceMessage && canonicalMentions.length !== candidateMentions.length) {
+      body = plainMentionBody(body, candidateMentions.filter(m => !canonicalMentions.includes(m)));
     }
-    const branchAgentDirectRecipientNpub = canonicalMentions.length === 0
+    const branchAgentDirectRecipientNpub = candidateMentions.length === 0
       ? String(this.getActiveThreadRecord?.()?.pg_metadata?.inherited_agent_recipient_npub || '').trim()
       : '';
     let pgParentMessage = null;
@@ -3149,7 +3185,7 @@ export const chatMessageManagerMixin = {
         const parentMessage = pgParentMessage || this.getThreadParentMessage();
         let accepted = {
           ...localRow,
-          ...await createTowerPgMessageWithLazyDmRepair(this, localRow, channel, { parentMessage }),
+          ...await createTowerPgMessageWithLazyDmRepair(this, localRow, channel, { parentMessage }, options.automatic),
           pg_client_record_id: localRow.record_id,
           pg_reconciliation_pending: true,
         };
@@ -3351,7 +3387,24 @@ export const chatMessageManagerMixin = {
     return (this.messageResendPendingIds || []).includes(String(recordId || '').trim());
   },
 
-  async resendFailedMessage(recordId) {
+  async discardFailedMessage(recordId) {
+    const key = getCurrentWorkspaceDbKey();
+    if (!key || this.isMessageResendPending(recordId)) return false;
+    const db = getWorkspaceDb();
+    const removed = await db.transaction('rw', db.chat_messages, async () => {
+      const row = await db.chat_messages.get(recordId);
+      if (key !== getCurrentWorkspaceDbKey() || !this.canResendMessage(row)) return false;
+      await db.chat_messages.delete(recordId);
+      return true;
+    });
+    if (removed && key === getCurrentWorkspaceDbKey()) {
+      this.messages = (this.messages || []).filter(m => m.record_id !== recordId);
+      if (this.activeThreadId === recordId) this.closeThread({ syncRoute: false });
+    }
+    return removed;
+  },
+
+  async resendFailedMessage(recordId, automatic = false) {
     if (!getCurrentWorkspaceDbKey()) return false;
     // Read the outbox first: the rendered row may predate command preparation.
     const message = await getMessageById(recordId);
@@ -3366,6 +3419,7 @@ export const chatMessageManagerMixin = {
         body: message.body,
         clientRequestId: message.pg_client_request_id,
         retrySourceMessage: message,
+        automatic,
         replaceRecordId: normalizedId,
         threadTitle: message.pg_thread_title,
       };
@@ -3401,7 +3455,7 @@ export const chatMessageManagerMixin = {
       for (const message of candidates) {
         const recordId = String(message?.record_id || '').trim();
         if (!recordId || this.isMessageResendPending(recordId)) continue;
-        const ok = await this.resendFailedMessage(recordId);
+        const ok = await this.resendFailedMessage(recordId, true);
         if (ok) sent += 1;
         else failed += 1;
       }

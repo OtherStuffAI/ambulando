@@ -6207,6 +6207,11 @@
       "notes": [],
       "noUserVisibleChanges": true
     },
-    { "buildNumber": 2802, "label": "Routine step data schema compatibility", "notes": [], "noUserVisibleChanges": true }
+    { "buildNumber": 2802, "label": "Routine step data schema compatibility", "notes": [], "noUserVisibleChanges": true },
+    {
+      "buildNumber": 2803,
+      "label": "Chat mention fallback and failed drafts",
+      "notes": ["Send inaccessible mentions as plain text and discard failed messages beside Resend."]
+    }
   ]
 }

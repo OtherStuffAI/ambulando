@@ -2125,8 +2125,9 @@ describe('sendMessage', () => {
     }
   });
 
-  it('blocks a retired selected mention when the current PG actor roster is loaded', async () => {
+  it('sends a retired selected mention as text when the current PG actor roster is loaded', async () => {
     isTowerPgBackendMode.mockReturnValue(true);
+    openWorkspaceDb('chat-retired');
     const retired = 'npub1retired';
     const current = 'npub1current';
     const token = `@[Example Agent](mention:agent:${retired})`;
@@ -2148,9 +2149,10 @@ describe('sendMessage', () => {
       },
     });
 
-    expect(await fn()).toBe(false);
-    expect(store.error).toContain('no longer a current workspace member');
-    expect(createTowerPgMessageFromLocal).not.toHaveBeenCalled();
+    createTowerPgMessageFromLocal.mockImplementation(async (_, row) => ({ ...row, record_id: 'sent' }));
+    await fn();
+    expect(createTowerPgMessageFromLocal.mock.calls[0][1].body).toBe('@Example Agent');
+    await deleteWorkspaceDb('chat-retired');
   });
 
   it('does nothing with empty input and no drafts', async () => {
@@ -3790,6 +3792,48 @@ describe('chat message actions menu', () => {
     expect(fn({ ...failed, sync_status: 'synced' })).toBe(false);
     expect(fn({ ...failed, pg_record_type: 'message' })).toBe(false);
     expect(fn({ ...failed, pg_client_request_id: 'different' })).toBe(false);
+  });
+
+  it('retries a definitive inaccessible actor rejection as literal text with the same ID', async () => {
+    const key = 'chat-mention-fallback';
+    openWorkspaceDb(key);
+    isTowerPgBackendMode.mockReturnValue(true);
+    try {
+      const failed = { record_id: 'failed', pg_client_request_id: 'failed', pg_backend: true,
+        channel_id: 'channel', body: '@[NStack](mention:agent:npub1agent)', sender_npub: 'viewer',
+        pg_metadata: { mentions: [{ type: 'agent', npub: 'npub1agent', label: 'NStack' }] },
+        sync_status: 'failed', record_state: 'active' };
+      await upsertMessage(failed);
+      createTowerPgMessageFromLocal.mockRejectedValueOnce(Object.assign(new Error('rejected'), {
+        status: 400, code: 'validation_error',
+        payload: { error: { details: { fields: [{ path: 'metadata.mentions', code: 'inaccessible_actor' }] } } },
+      })).mockImplementationOnce(async (_, row) => ({ ...row, record_id: 'sent', sync_status: 'synced' }));
+      const { store } = bindMethod('resendFailedMessage', { session: { npub: 'viewer' }, messages: [failed],
+        selectedChannelId: 'channel', channels: [{ record_id: 'channel', scope_id: 'scope' }] });
+      expect(await store.resendFailedMessage('failed')).toBe(true);
+      expect(createTowerPgMessageFromLocal.mock.calls[1][1]).toMatchObject({
+        body: '@NStack', pg_metadata: { mentions: [] }, pg_client_request_id: 'failed',
+      });
+    } finally {
+      await deleteWorkspaceDb(key);
+    }
+  });
+
+  it('discards a failed draft and prevents a subsequent retry', async () => {
+    const key = 'chat-discard-failure';
+    openWorkspaceDb(key);
+    isTowerPgBackendMode.mockReturnValue(true);
+    try {
+      const failed = { record_id: 'failed', pg_client_request_id: 'failed', pg_backend: true,
+        channel_id: 'channel', body: 'draft', sender_npub: 'viewer', sync_status: 'failed', record_state: 'active' };
+      await upsertMessage(failed);
+      const { store } = bindMethod('discardFailedMessage', { session: { npub: 'viewer' }, messages: [failed] });
+      expect(await store.discardFailedMessage('failed')).toBe(true);
+      expect(store.messages).toEqual([]);
+      expect(await store.resendFailedMessage('failed')).toBe(false);
+    } finally {
+      await deleteWorkspaceDb(key);
+    }
   });
 
   it('retries body, mentions, and original attachment IDs with the same command identity', async () => {
