@@ -25786,3 +25786,18 @@ button.task-desc-toggle:focus-visible {
 .apps-launch :is(img,span) { display:grid; place-items:center; width:56px; height:56px; border-radius:14px; object-fit:cover; background:var(--bg); font-size:1.4rem; }
 .apps-library small { display:block; opacity:.8; }
 .apps-library iframe { width:100%; height:60vh; border:0; }
+
+.chat-preview-window {
+  max-height: var(--preview-height, none);
+  overflow: clip;
+  display: flow-root;
+}
+
+.chat-preview-toggle {
+  background: none;
+  border: 0;
+  color: var(--primary);
+  cursor: pointer;
+  font-weight: 600;
+  padding: 6px 0;
+}

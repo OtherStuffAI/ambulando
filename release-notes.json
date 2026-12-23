@@ -6212,6 +6212,7 @@
       "buildNumber": 2803,
       "label": "Chat mention fallback and failed drafts",
       "notes": ["Send inaccessible mentions as plain text and discard failed messages beside Resend."]
-    }
+    },
+    { "buildNumber": 2804, "label": "Expandable chat replies", "notes": ["Use See more to read long messages inline. Copy keeps the full Markdown."] }
   ]
 }
