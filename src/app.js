@@ -8711,6 +8711,7 @@ export function initApp() {
         this.scopes,
         this.groups,
         this.pgWorkspaceMembers,
+        this.workspaceAgents,
         this.addressBookPeople,
         this.workroomParticipants,
         this.channelGrants,
@@ -8776,7 +8777,7 @@ export function initApp() {
         durableLabels.set(cleanNpub, cleanLabel);
       };
       for (const member of (this.pgWorkspaceMembers || [])) {
-        rememberLabel(member?.npub || member?.user_npub || member?.member_npub, member?.display_name || member?.label || member?.name);
+        rememberLabel(member?.npub || member?.user_npub || member?.member_npub, this.workspaceAgentLabel?.(member) || member?.display_name || member?.label || member?.name);
       }
       for (const person of (this.addressBookPeople || [])) rememberLabel(person?.npub, person?.label || person?.name);
       for (const message of [...(this.messages || []), ...(this.threadReplies || [])]) {
@@ -8849,7 +8850,7 @@ export function initApp() {
         }
         add(
           member?.npub || member?.user_npub || member?.member_npub,
-          member?.display_name || member?.label || member?.name,
+          this.workspaceAgentLabel?.(member) || member?.display_name || member?.label || member?.name,
           String(kind || '').toLowerCase() === 'agent' ? 'Agent' : 'User',
           kind,
           true,

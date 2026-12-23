@@ -774,3 +774,22 @@ it('offers canonical roster agents in the actual channel-visible composer before
     expect.objectContaining({ id: 'npub1currentagent', type: 'agent' }),
   ]));
 });
+
+it('uses the visible workspace agent name without relay access or admitting stale agents', async () => {
+  const store = await createStore();
+  Object.defineProperty(store, 'currentWorkspace', { value: { workspaceId: 'here', pgBackendMode: true } });
+  store.pgWorkspaceMembers = [{ npub: 'bot', kind: 'agent', display_name: '' }];
+  store.workspaceAgents = [
+    { workspace_id: 'away', agent_npub: 'bot', display_name: 'Wrong', is_visible: true },
+    { workspace_id: 'here', agent_npub: 'old', display_name: 'Retired', is_visible: true },
+    { workspace_id: 'here', agent_npub: 'bot', display_name: 'Pilot', is_visible: true },
+  ];
+  store.resolveChatProfile = vi.fn();
+  expect(store.getSenderName('bot')).toBe('Pilot');
+  expect(store.buildMentionPeople()).toEqual([expect.objectContaining({ type: 'agent', id: 'bot', label: 'Pilot' })]);
+  expect(store.resolveChatProfile).not.toHaveBeenCalled();
+  store.syncEnc = { enabled: true };
+  expect(store.workspaceAgentLabel(store.pgWorkspaceMembers[0])).toBeNull();
+  store.pgWorkspaceMembers[0].display_name = 'Updated';
+  expect(store.getSenderName('bot')).toBe('Updated');
+});

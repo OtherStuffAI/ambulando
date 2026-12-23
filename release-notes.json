@@ -6213,6 +6213,7 @@
       "label": "Chat mention fallback and failed drafts",
       "notes": ["Send inaccessible mentions as plain text and discard failed messages beside Resend."]
     },
-    { "buildNumber": 2804, "label": "Expandable chat replies", "notes": ["Use See more to read long messages inline. Copy keeps the full Markdown."] }
+    { "buildNumber": 2804, "label": "Expandable chat replies", "notes": ["Use See more to read long messages inline. Copy keeps the full Markdown."] },
+    { "buildNumber": 2805, "label": "Agent names", "notes": ["Mentions can use a visible workspace agent’s saved name when its member profile is blank and relays are unavailable."] }
   ]
 }
