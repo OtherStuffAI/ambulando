@@ -393,12 +393,24 @@ export const peopleProfilesManagerMixin = {
     return this.chatProfiles[npub] || (npub === rawNpub ? null : this.chatProfiles[rawNpub]);
   },
 
+  // Only enrich current agent members. A connection never grants visibility.
+  workspaceAgentLabel(member) {
+    if (member?.kind !== 'agent' || !member.npub) return null;
+    const name = readableIdentityLabel(member.display_name, member.name);
+    if (name) return name;
+    const workspaceId = this.currentWorkspace?.workspaceId || this.workspaceId;
+    if (!workspaceId || this.syncEncEnabled || this.syncEnc?.enabled) return null;
+    const agent = this.workspaceAgents?.find(row => row.workspace_id === workspaceId
+      && row.agent_npub === member.npub && row.is_visible && !row.archived_at);
+    return readableIdentityLabel(agent?.display_name);
+  },
+
   // DM recipients are exact identities; delegated signing-key display aliases do not apply.
   getExactSenderName(rawNpub) {
     const npub = canonicalProfileNpub(rawNpub);
     const member = this.pgWorkspaceMembers?.find(member => canonicalProfileNpub(member.npub) === npub);
     const profile = this.chatProfiles?.[npub];
-    const name = readableIdentityLabel(this.getCachedPerson(npub)?.label, profile?.display_name, profile?.name, member?.display_name);
+    const name = readableIdentityLabel(this.getCachedPerson(npub)?.label, profile?.display_name, profile?.name, this.workspaceAgentLabel?.(member), member?.display_name);
     if (isFullNpubCandidate(npub)) this.resolveChatProfile(npub, { exact: true });
     return name || 'Unknown person';
   },
@@ -410,7 +422,7 @@ export const peopleProfilesManagerMixin = {
     const cached = this.getCachedPersonForSender(rawNpub);
     const member = this.pgWorkspaceMembers?.find(member => canonicalProfileNpub(member.npub) === npub);
     const profile = this.getProfileForSender(rawNpub);
-    const profileName = readableIdentityLabel(cached?.label, profile?.display_name, profile?.name, member?.display_name);
+    const profileName = readableIdentityLabel(cached?.label, profile?.display_name, profile?.name, this.workspaceAgentLabel?.(member), member?.display_name);
     if (profileName) return profileName;
 
     if (isFullNpubCandidate(rawNpubCandidate) && rawNpubCandidate !== npub) {
