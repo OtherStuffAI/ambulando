@@ -87,3 +87,16 @@ installation, profile negotiation, row preservation, rollback, approval,
 device settings, deduplication and concurrent claims. It calls services below
 HTTP authentication. Signed transport, real S3 and client activation remain
 separate verification steps.
+
+## Local execution candidate, storage 10
+
+Run `node scripts/local-routines-manifest.mjs` to emit the offline successor
+of the exact storage 9 release. Compare the output with
+`tests/fixtures/routines-channel/release-10.json` before staging. The candidate
+adds mutable channel declarations and append-only channel history. Each payload
+is a JSON string containing the application record. Its encoded size, including
+JSON escaping, must fit 65,536 bytes. Channel write access alone conveys no
+execution authority. The designated host checks owner signatures and revisions.
+
+The browser does not sync or display these two families. Keep this generator
+outside the runtime registry until the client supports the approved schema.
